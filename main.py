@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -382,6 +383,9 @@ class WhisperTrpgPlugin(Star):
     ) -> tuple[str, str, str, str]:
         """解析命令目标群友：若消息中 @ 了其他群友则支持代车/代查/代拉入队，否则默认为发言者本人。
 
+        兼容 OneBot `[At:qq]`、`[CQ:at,qq=...]`、`@群名片` 及纯文本 `@自己 随机` 等多种消息格式，
+        确保清理后的参数不会残留 `@` 文本而误触发快捷定制分支。
+
         Returns:
             (target_user_id, target_user_name, operator_name, cleaned_rest)
         """
@@ -392,6 +396,10 @@ class WhisperTrpgPlugin(Star):
         target_id = sender_id
         target_name = sender_name
         cleaned = rest.strip()
+        has_at_segment = False
+
+        # 先剥离所有平台序列化出的 [At:xxx] / [CQ:at,qq=xxx] 占位符
+        cleaned = re.sub(r"\[(?:At|CQ:at)[^\]]*\]", " ", cleaned, flags=re.IGNORECASE)
 
         for seg in event.get_messages():
             if not isinstance(seg, At):
@@ -399,15 +407,42 @@ class WhisperTrpgPlugin(Star):
             qq = str(seg.qq or "").strip()
             if not qq or qq == self_id or qq.lower() == "all":
                 continue
+            has_at_segment = True
             target_id = qq
             raw_at_name = str(getattr(seg, "name", "") or "").strip().lstrip("@")
-            target_name = raw_at_name or qq
-            # 清理纯文本参数里可能附带的 @昵称 或 @QQ，避免干扰后续规则/职业/描述解析
-            for token in (f"@{raw_at_name}", f"@{qq}"):
+            if qq == sender_id:
+                target_name = raw_at_name or sender_name
+            else:
+                target_name = raw_at_name or qq
+            for token in (f"@{raw_at_name}", f"@{qq}", f"@{sender_name}"):
                 if token and token != "@":
                     cleaned = cleaned.replace(token, " ")
-            cleaned = " ".join(cleaned.split())
             break
+
+        cleaned = " ".join(cleaned.split())
+        # 兜底清理：若带了 At 组件但群名片与 At.name 不一致，或用户手打了 `@昵称 随机/定制`
+        if cleaned.startswith("@"):
+            parts = cleaned.split(maxsplit=1)
+            at_token = parts[0]
+            tail = parts[1].strip() if len(parts) > 1 else ""
+            tail_head = tail.split(maxsplit=1)[0].lower() if tail else ""
+            known_actions = {
+                "随机",
+                "random",
+                "roll",
+                "定制",
+                "自定义",
+                "custom",
+                "查看",
+                "show",
+            }
+            if (
+                has_at_segment
+                or at_token in (f"@{sender_name}", f"@{sender_id}")
+                or tail_head in known_actions
+                or not tail
+            ):
+                cleaned = tail
 
         return target_id, target_name, sender_name, cleaned
 

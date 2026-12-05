@@ -1483,6 +1483,15 @@ class TrpgOrchestrator:
             sheet.owner_user_id = user_id
             sheet.owner_name = user_name or user_id
             sheet.status = CharacterStatus.ACTIVE
+            # 随行队友不套用主角专属的“脑内低语”设定
+            sheet.background = (
+                f"与主角结伴踏入《{scenario_title}》的{sheet.race}{sheet.occupation}，"
+                "带着各自的执念与本领，在险境中彼此照应。"
+            )
+            sheet.traits = [
+                "并肩协同直觉" if t in ("异界低语契约", "脑内杂音共鸣体") else t
+                for t in sheet.traits
+            ]
             sheet = await self._storage.save_character(sheet)
 
             # 若该群友已在开团前集结队列，同步刷新其绑定角色卡 ID
@@ -1547,6 +1556,7 @@ class TrpgOrchestrator:
                     scenario_title=scenario_title,
                     scenario_summary=scenario_summary,
                     opening_scene=opening_scene,
+                    is_companion=True,
                 )
                 if not raw_data:
                     llm_error = "模型未返回有效 JSON 格式的角色设定"

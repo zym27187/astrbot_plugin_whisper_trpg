@@ -510,7 +510,18 @@ class CharacterCardRenderer:
             f"{character.race}  ·  {character.occupation}  ·  {character.age}岁"
             f"  ｜  {rule_system_label(character.rule_system)}{extra_tag}"
         )
-        draw.text((text_left, y + 112), subtitle, fill=theme.text_secondary, font=f_sub)
+        max_sub_w = (width - pad - 24) - text_left
+        sub_font = f_sub
+        if draw.textlength(subtitle, font=sub_font) > max_sub_w:
+            sub_font = self._load_font(15)
+        if draw.textlength(subtitle, font=sub_font) > max_sub_w:
+            sub_font = self._load_font(13)
+        if draw.textlength(subtitle, font=sub_font) > max_sub_w:
+            trimmed = subtitle
+            while trimmed and draw.textlength(trimmed + "…", font=sub_font) > max_sub_w:
+                trimmed = trimmed[:-1]
+            subtitle = (trimmed + "…") if trimmed else subtitle
+        draw.text((text_left, y + 112), subtitle, fill=theme.text_secondary, font=sub_font)
         y += header_h + gap
 
         # ---------------- 2. 核心状态进度条 ----------------

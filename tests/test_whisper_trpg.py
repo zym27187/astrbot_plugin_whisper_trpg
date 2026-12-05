@@ -1683,3 +1683,72 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
         assert any("一团一卡" in m[1].text for m in messenger.sent)
     finally:
         await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_companion_card_prompt_isolation_and_no_whisper_leak(tmp_path: Path) -> None:
+    """验证随机与定制队友卡不泄露主角专属脑内低语设定，也不带硬编码撞衫穿搭示例。"""
+    storage = TrpgStorage(tmp_path / "comp_iso.db")
+    backend = FakeLlmBackend(
+        responses=[
+            json.dumps(
+                {
+                    "name": "铁砧",
+                    "race": "矮人",
+                    "occupation": "锻炉牧师",
+                    "appearance": "赤铜胡须编成双辫，身披暗红锻炉纹罩袍与厚重链甲。",
+                    "personality": "豪爽护短，总爱拿铁锤敲盾牌壮胆。",
+                    "background": "受北境商队雇佣护送补给抵达流星镇，听闻星夜庭异变决定与小队同行。",
+                    "attributes": {"STR": 15, "DEX": 10, "CON": 14, "INT": 10, "WIS": 14, "CHA": 10},
+                    "skills": {"宗教": 3, "医药": 4},
+                    "traits": ["钢铁意志", "炉火祝福"],
+                    "flaws": ["固执认死理"],
+                    "inventory": ["战锤", "锻炉圣徽", "链甲", "麦酒壶"],
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:77801"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        await orchestrator.select_scenario(umo, "星夜庭")
+
+        # 1. 随机队友卡不调用 LLM，且不含主角专属脑内低语
+        await orchestrator.create_user_random_character(umo, "u1", "我都还没睡饱")
+        assert len(backend.calls) == 0
+        comp_rand = await storage.get_latest_character(
+            umo,
+            CharacterStatus.ACTIVE,
+            role_type=generate_random_character(umo, RuleSystem.DND5E_LITE).role_type.__class__.COMPANION,
+            owner_user_id="u1",
+        )
+        assert comp_rand is not None
+        assert "低语" not in comp_rand.background
+        assert "异界低语契约" not in comp_rand.traits
+
+        # 2. 定制队友卡明确标示独立队友身份，不含主角低语要求或固定穿搭撞衫示例
+        await orchestrator.create_user_custom_character(
+            umo, "u2", "老王", "扛着大锤的矮人牧师"
+        )
+        assert len(backend.calls) == 1
+        sys_prompt = backend.calls[0]["system_prompt"]
+        assert "群友操控的独立随行队友" in sys_prompt
+        assert "不要】给队友写“脑内低语" in sys_prompt
+        assert "墨黑兜帽旅袍" not in sys_prompt
+    finally:
+        await orchestrator.shutdown()
