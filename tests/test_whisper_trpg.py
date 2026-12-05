@@ -1514,3 +1514,41 @@ async def test_persona_localization_prompt_and_chassis_alignment(tmp_path: Path)
         assert "墨黑兜帽旅袍" in pov_prefix
     finally:
         await orchestrator.shutdown()
+
+
+def test_expanded_occupation_pools_and_aliases() -> None:
+    """验证扩充后的三套规则职业池（D&D 13 职业 / COC 12 职业 / Freeform 8 模板）及别名均可正常建卡。"""
+    from astrbot_plugin_whisper_trpg.rules import (
+        _COC_OCCUPATIONS,
+        _DND_CLASSES,
+        _DND_RACES,
+        _DND_SKILL_ATTR_MAP,
+        _FREEFORM_ARCHETYPES,
+    )
+
+    assert len(_DND_CLASSES) == 13
+    assert len(_DND_RACES) >= 9
+    assert len(_COC_OCCUPATIONS) == 12
+    assert len(_FREEFORM_ARCHETYPES) == 8
+
+    for cls_name, (_, _, prof_skills, _) in _DND_CLASSES.items():
+        for sk in prof_skills:
+            assert sk in _DND_SKILL_ATTR_MAP, f"D&D 技能缺少属性映射: {sk}"
+        sheet = generate_random_character("g_pool", RuleSystem.DND5E_LITE, occupation_hint=cls_name)
+        assert sheet.occupation == cls_name
+        assert sheet.hp_max >= 8 and sheet.ac >= 10 and sheet.skills and sheet.inventory
+
+    for occ_name in _COC_OCCUPATIONS:
+        sheet = generate_random_character("g_pool", RuleSystem.COC7_LITE, occupation_hint=occ_name)
+        assert sheet.occupation == occ_name
+        assert sheet.hp_max >= 8 and sheet.skills and sheet.inventory
+
+    for arch_name in _FREEFORM_ARCHETYPES:
+        sheet = generate_random_character("g_pool", RuleSystem.FREEFORM, occupation_hint=arch_name)
+        assert sheet.occupation == arch_name
+        assert sheet.traits and sheet.flaws and sheet.inventory
+
+    # 验证常见中文别名可正确命中目标职业
+    assert generate_random_character("g_pool", RuleSystem.DND5E_LITE, occupation_hint="诗人").occupation == "吟游诗人"
+    assert generate_random_character("g_pool", RuleSystem.DND5E_LITE, occupation_hint="圣骑士").occupation == "圣武士"
+    assert generate_random_character("g_pool", RuleSystem.COC7_LITE, occupation_hint="侦探").occupation == "私家侦探"
