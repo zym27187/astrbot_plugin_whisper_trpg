@@ -11,6 +11,7 @@ from astrbot_plugin_whisper_trpg.card_renderer import CharacterCardRenderer
 from astrbot_plugin_whisper_trpg.dice import perform_check, roll_expression
 from astrbot_plugin_whisper_trpg.llm_client import TrpgLlmService, extract_json_object
 from astrbot_plugin_whisper_trpg.models import (
+    BotPersonaProfile,
     CampaignPhase,
     CharacterStatus,
     CheckOutcome,
@@ -72,6 +73,16 @@ class FakeMessenger:
 
     async def send(self, group_umo: str, payload: ReplyPayload) -> None:
         self.sent.append((group_umo, payload))
+
+
+class FakePersonaProvider:
+    """模拟 AstrBot 当前会话生效人格的测试替身。"""
+
+    def __init__(self, profile: BotPersonaProfile | None) -> None:
+        self._profile = profile
+
+    async def get_active_persona(self, group_umo: str) -> BotPersonaProfile | None:
+        return self._profile
 
 
 def test_dice_expression_and_multi_rule_checks() -> None:
@@ -265,6 +276,7 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
         messenger=messenger,
         config=OrchestratorConfig(
             pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
             whisper_collect_seconds=1,
             idle_auto_advance_seconds=0,
             max_whispers_per_turn=5,
@@ -389,6 +401,7 @@ async def test_wizard_dm_only_summary_and_error_recovery(tmp_path: Path) -> None
         messenger=messenger,
         config=OrchestratorConfig(
             pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
             whisper_collect_seconds=30,
             summary_interval_turns=2,
             enable_card_image=False,
@@ -541,6 +554,7 @@ async def test_pov_preset_actions_and_autonomous_timeout_with_circuit_breaker(
         messenger=messenger,
         config=OrchestratorConfig(
             pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
             whisper_collect_seconds=1,
             idle_auto_advance_seconds=1,
             max_consecutive_auto_turns=2,
@@ -582,5 +596,128 @@ async def test_pov_preset_actions_and_autonomous_timeout_with_circuit_breaker(
         assert "守夜人老周" in c_after.world_state.npcs
         # 群友干预后熔断计数已归零，最新播报应恢复自动推进倒计时提示
         assert "1 秒内无人干预" in messenger.sent[-1][1].text
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_astrbot_persona_binding_and_scenario_adaptation(tmp_path: Path) -> None:
+    """验证主角自动关联 AstrBot 当前人格（含外貌）、手动微调与开团模组微调及 POV 注入。"""
+    persona = BotPersonaProfile(
+        persona_id="elaina",
+        name="灰之魔女·伊蕾娜",
+        system_prompt=(
+            "你是银色长发、紫灰色眼眸、头戴三角帽与黑色长袍的年轻旅行魔女伊蕾娜。"
+            "性格机智爱吐槽、略微自恋且对金钱敏感，说话带点优雅又毒舌的调侃感。"
+        ),
+    )
+    storage = TrpgStorage(tmp_path / "persona.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 1. 随机车卡时从 AstrBot 人格提炼角色档案
+            json.dumps(
+                {
+                    "name": "伊蕾娜",
+                    "race": "人类",
+                    "occupation": "旅行学者",
+                    "appearance": "披肩银灰长发、紫灰色眼眸，身着黑色长袍与精致胸针，神情带着几分从容与自得。",
+                    "personality": "机智优雅又略带毒舌自恋，对报酬和奇闻格外敏锐",
+                    "background": "周游各地的年轻旅行者，近来旅途中脑海里莫名多出了一群爱出主意的杂音。",
+                    "traits": ["博闻强识", "优雅嘴炮"],
+                    "flaws": ["看见亮闪闪的酬金就走不动道"],
+                    "inventory": ["皮面旅行日记", "胸针", "便携煤油灯"],
+                },
+                ensure_ascii=False,
+            ),
+            # 2. 玩家手动 /trpg 微调
+            json.dumps(
+                {
+                    "occupation": "民俗旅者",
+                    "appearance": "披肩银灰长发束成低马尾、紫灰色眼眸，外披耐雨深灰斗篷。",
+                    "background": "听说老钟楼悬赏丰厚，顺路接下委托前来一探究竟。",
+                    "adaptation_note": "束起银发换上防雨深灰斗篷，以民俗旅者身份接下悬赏。",
+                    "bonus_item": "黄铜怀表",
+                },
+                ensure_ascii=False,
+            ),
+            # 3. 开团时按《午夜钟楼的第七声》自动微调
+            json.dumps(
+                {
+                    "occupation": "受雇民俗调查员",
+                    "appearance": "标志性的银灰长发被雨水微微打湿，紫灰色眼眸在手电光下熠熠生辉，身着贴合暴雨夜的深灰防雨风衣与旧皮靴。",
+                    "background": "因钟表匠之女开出的可观旅费委托，在暴雨夜孤身踏入圣奥古斯丁旧钟楼。",
+                    "adaptation_note": "保留银发紫眸特征，换上暴雨夜防雨风衣，以受雇民俗调查员身份入局。",
+                    "bonus_item": "防风火柴盒",
+                },
+                ensure_ascii=False,
+            ),
+            # 4. 开团序幕：POV 生成预设行动（用于验证 system_prompt 完整携带了人格与外貌）
+            json.dumps(
+                {
+                    "reaction": "早知道雨这么大就该多收一倍旅费……好吧，既然来了就先看看。",
+                    "proposed_actions": [
+                        "先用强光手电扫一遍忏悔室的泥脚印",
+                        "拎起风衣下摆轻步摸上二楼齿轮间",
+                        "掏出委托信对照门厅石碑找线索",
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    renderer = CharacterCardRenderer(output_dir=tmp_path / "renders")
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=renderer,
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            use_astrbot_persona=True,
+            adapt_persona_to_scenario=True,
+            idle_auto_advance_seconds=0,
+            enable_card_image=True,
+        ),
+        persona_provider=FakePersonaProvider(persona),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:40001"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+
+        # 1. 随机车卡自动继承当前人格（姓名 + 外貌 + 人格标签）
+        char_res = await orchestrator.create_random_character(umo, "coc")
+        assert "伊蕾娜" in char_res.text
+        assert "灰之魔女·伊蕾娜" in char_res.text
+        if char_res.image_path is not None:
+            assert char_res.image_path.is_file()
+
+        # 2. 手动微调
+        tweak_res = await orchestrator.tweak_character(umo, "束起头发换上防雨斗篷")
+        assert "已完成主角设定微调" in tweak_res.text
+
+        await orchestrator.confirm_character(umo)
+
+        # 3. 开团自动按模组世界观微调并推送
+        opened = await orchestrator.start_campaign(umo, "午夜钟楼")
+        assert "主角入戏微调（关联人格：灰之魔女·伊蕾娜）" in opened.text
+        assert "早知道雨这么大" in opened.text
+
+        # 校验持久化后的角色卡保留原人格且外貌与道具完成模组微调
+        active_char = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+        assert active_char is not None
+        assert active_char.name == "伊蕾娜"
+        assert active_char.persona_name == "灰之魔女·伊蕾娜"
+        assert "银灰长发" in active_char.appearance
+        assert "防雨风衣" in active_char.appearance
+        assert "防风火柴盒" in active_char.inventory
+
+        # 校验 POV LLM 收到的 system_prompt 中注入了原人格提示词与微调后外貌
+        pov_call = backend.calls[-1]
+        assert pov_call["role"] == "pov"
+        assert "银色长发、紫灰色眼眸" in pov_call["system_prompt"]
+        assert "防雨风衣" in pov_call["system_prompt"]
     finally:
         await orchestrator.shutdown()

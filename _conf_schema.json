@@ -26,13 +26,13 @@
   "default_rule_system": {
     "description": "默认车卡与检定规则体系",
     "type": "string",
-    "default": "coc7_lite",
+    "default": "dnd5e_lite",
     "options": [
+      "dnd5e_lite",
       "coc7_lite",
-      "freeform",
-      "dnd5e_lite"
+      "freeform"
     ],
-    "hint": "coc7_lite=克苏鲁精简版（d100 + SAN）；freeform=2d6 通用叙事；dnd5e_lite=西幻精简版（d20）。"
+    "hint": "dnd5e_lite=西幻精简版（d20，默认）；coc7_lite=克苏鲁精简版（d100 + SAN）；freeform=2d6 通用叙事。"
   },
   "default_target_umo": {
     "description": "默认跑团群聊会话标识（unified_msg_origin）",
@@ -100,11 +100,30 @@
     "default": "",
     "hint": "留空则自动探测插件目录、AstrBot 数据目录及系统内置中文字体（支持 .ttf / .otf / .ttc）。"
   },
+  "use_astrbot_persona": {
+    "description": "主角自动关联 AstrBot 当前使用人格",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，车卡与跑团第一视角会自动继承当前群聊生效的 AstrBot 人格（含性格、口吻与外貌设定）。"
+  },
+  "override_persona_id": {
+    "description": "指定跑团主角人格（可选覆盖）",
+    "type": "string",
+    "default": "",
+    "hint": "留空则自动读取当前群聊正在使用的 AstrBot 人格；如需为跑团固定指定某个人格可在此选择。",
+    "_special": "select_persona"
+  },
+  "adapt_persona_to_scenario": {
+    "description": "开团时按模组世界观微调主角设定",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，开团时会保留人格核心与关键外貌特征，同时根据模组时代/题材温和微调服饰、身份切入点与背景缘由。"
+  },
   "bot_persona_hint": {
-    "description": "Bot 主角基础底色提示",
+    "description": "Bot 主角备用底色提示",
     "type": "string",
     "default": "你是一名被迫卷入未知冒险的吐槽役主角，脑海里总回响着一群吵闹但偶尔靠谱的神秘低语。",
-    "hint": "注入给 Bot 第一视角 LLM 的基础口吻设定，会与当前角色卡的性格与理智值叠加。"
+    "hint": "当未启用或未读取到 AstrBot 人格时作为备用人设；关联人格后也会作为跑团互动基调叠加。"
   },
   "summary_interval_turns": {
     "description": "滚动剧情摘要触发间隔（回合）",

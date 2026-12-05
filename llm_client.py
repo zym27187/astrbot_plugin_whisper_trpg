@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .models import (
+    BotPersonaProfile,
     CampaignState,
     CharacterSheet,
     CheckRequest,
@@ -226,6 +227,9 @@ def _format_character_snapshot(character: CharacterSheet) -> str:
             "rule_system": character.rule_system.value,
             "occupation": character.occupation,
             "race": character.race,
+            "appearance": character.appearance,
+            "persona_name": character.persona_name,
+            "scenario_adaptation": character.scenario_adaptation,
             "hp": f"{character.hp}/{character.hp_max}",
             "san": f"{character.san}/{character.san_max}",
             "mp": f"{character.mp}/{character.mp_max}",
@@ -284,22 +288,128 @@ class TrpgLlmService:
         )
         return extract_json_object(raw_retry), raw_retry
 
+    def _build_pov_persona_prefix(self, character: CharacterSheet) -> str:
+        """构建注入给 Bot 第一视角 LLM 的人格与外貌基座提示词。"""
+        parts: list[str] = []
+        if character.persona_prompt.strip():
+            persona_title = character.persona_name or character.name
+            parts.append(
+                f"【你当前的本体人格设定（{persona_title}，请严格保持其中的性格、口癖、称呼与外貌认知）】\n"
+                f"{character.persona_prompt.strip()[:2000]}"
+            )
+        if self._bot_persona_hint:
+            parts.append(f"【跑团第一视角补充基调】\n{self._bot_persona_hint}")
+        if character.appearance.strip():
+            parts.append(f"【你当前的外貌设定】{character.appearance.strip()}")
+        if character.scenario_adaptation.strip():
+            parts.append(f"【本局模组适配微调】{character.scenario_adaptation.strip()}")
+        return "\n\n".join(parts)
+
+    async def extract_character_from_persona(
+        self,
+        *,
+        umo: str,
+        rule_system: RuleSystem,
+        persona: BotPersonaProfile,
+        occupation_hint: str = "",
+    ) -> dict[str, Any]:
+        """从 AstrBot 当前使用人格中提炼主角姓名、外貌、性格、背景与适配装备（不篡改核心人设）。"""
+        system_prompt = (
+            "你是资深 TRPG 车卡助手。请严格忠实于下方给定的 Bot 人格设定，提炼出适合跑团角色卡的结构化档案。\n"
+            f"当前规则：{rule_system_label(rule_system)}。\n"
+            "【重要】必须完整保留原人格的姓名/称呼、外貌特征（发色、瞳色、衣着、体态等）与核心性格口癖，不要凭空替换成路人名字。\n"
+            "严格只输出一个 JSON 对象：\n"
+            "- name: 主角姓名（优先使用原人格中的角色名）\n"
+            "- race: 种族（尊重原人格设定，未提及则填 人类）\n"
+            "- occupation: 契合原人格与当前规则的身份/职业\n"
+            "- appearance: 40~120字的外貌设定摘要（忠实提取原人格中的外貌描写；若原人格未写外貌则结合人设合理补全）\n"
+            "- personality: 一句话核心性格与口吻特征\n"
+            "- background: 60~130字背景故事，自然保留原人格设定并融入“脑海里能听见群友低语”的伏笔\n"
+            "- traits: 2~3个贴合人格的特质短语列表\n"
+            "- flaws: 1~2个贴合人格的弱点短语列表\n"
+            "- inventory: 3~5件贴合该人格的随身物品列表"
+        )
+        occ_line = f"\n额外职业偏好：{occupation_hint}" if occupation_hint.strip() else ""
+        user_prompt = (
+            f"人格名称：{persona.name}\n"
+            f"人格设定原文：\n{persona.system_prompt[:2500]}{occ_line}"
+        )
+        parsed, _ = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return parsed or {}
+
+    async def adapt_character_to_scenario(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        scenario_title: str,
+        opening_scene: str,
+        scenario_summary: str = "",
+    ) -> dict[str, Any]:
+        """开团时按模组世界观对主角身份/着装外貌/入场背景做温和微调，同时严格保留核心人格与外貌特征。"""
+        system_prompt = (
+            "你是资深 TRPG 守秘人与人设顾问。现在要把一个已关联 Bot 本体人格的主角放入一部新模组中。\n"
+            "请在不改变主角姓名、核心性格与标志性外貌特征（如发色、瞳色、容貌气质）的前提下，"
+            "针对模组时代背景与题材做温和的【入戏微调】（例如调整着装服饰、模组内身份切入点、卷入本案的原因）。\n"
+            "严格只输出一个 JSON 对象：\n"
+            "- occupation: 适配模组后的简短身份/职业（可保留原身份或温和调整）\n"
+            "- appearance: 50~140字微调后的外貌设定（保留原外貌核心特征 + 融入适配当前模组的服饰/细节）\n"
+            "- background: 70~150字微调后的入场背景（说明主角为何来到此地）\n"
+            "- adaptation_note: 30~70字简明微调说明（向群友展示主角为本模组做的装扮与身份微调）\n"
+            "- bonus_item: 可选，1件贴合该模组的随身小道具名称（不需要则填空字符串）"
+        )
+        user_prompt = (
+            f"【主角当前设定】\n"
+            f"姓名：{character.name}｜种族：{character.race}｜职业：{character.occupation}\n"
+            f"关联人格：{character.persona_name or '无'}\n"
+            f"当前外貌：{character.appearance or '未特别注明'}\n"
+            f"性格：{character.personality}\n"
+            f"背景：{character.background}\n"
+            f"原人格参考：{character.persona_prompt[:1200] if character.persona_prompt else '无'}\n\n"
+            f"【即将游玩的模组】\n"
+            f"标题：《{scenario_title}》\n"
+            f"简介：{scenario_summary or '无'}\n"
+            f"开场场景：{opening_scene[:500]}"
+        )
+        parsed, _ = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return parsed or {}
+
     async def generate_custom_character(
         self,
         *,
         umo: str,
         rule_system: RuleSystem,
         description: str,
+        persona: BotPersonaProfile | None = None,
     ) -> dict[str, Any]:
-        """根据玩家自然语言描述生成定制角色卡 JSON。"""
+        """根据玩家自然语言描述（可叠加当前 AstrBot 人格基底）生成定制角色卡 JSON。"""
+        persona_rule = (
+            "本次车卡关联了 Bot 当前使用的人格，请以该人格的姓名、核心外貌和性格为默认基底，"
+            "将用户的定制描述作为身份、装扮或能力上的微调与侧重。\n"
+            if persona is not None
+            else ""
+        )
         system_prompt = (
-            "你是资深 TRPG 车卡助手。请根据玩家的角色设定，严格输出一个 JSON 对象，不要包含额外说明。\n"
+            "你是资深 TRPG 车卡助手。请根据设定严格输出一个 JSON 对象，不要包含额外说明。\n"
+            f"{persona_rule}"
             f"当前规则：{rule_system_label(rule_system)}。\n"
             "输出字段：\n"
             "- name: 角色中文姓名\n"
+            "- race: 种族\n"
             "- occupation: 职业或身份\n"
+            "- appearance: 40~120字的外貌设定（发色、瞳色、服饰、气质等）\n"
             "- personality: 一句话性格（有趣、带一点弱点）\n"
-            "- background: 60~120字背景故事，自然融入“脑海中会响起陌生人低语”的伏笔\n"
+            "- background: 60~130字背景故事，自然融入“脑海中会响起陌生人低语”的伏笔\n"
             "- attributes: 属性字典（COC用 STR/CON/DEX/APP/POW/SIZ/INT/EDU 范围为35~75的5倍数；"
             "DND用 STR/DEX/CON/INT/WIS/CHA 范围为8~16；FREEFORM用 体魄/机敏/洞察/口才 范围为-1~2）\n"
             "- skills: 技能字典（COC给6~10个常用技能值25~70；DND给4~6个熟练技能加值1~5；FREEFORM留空）\n"
@@ -307,7 +417,12 @@ class TrpgLlmService:
             "- flaws: 1~2个弱点短语列表\n"
             "- inventory: 3~5件贴合身份的随身物品列表"
         )
-        user_prompt = f"玩家角色描述：{description}"
+        persona_block = (
+            f"【Bot 当前使用人格（{persona.name}）】\n{persona.system_prompt[:2000]}\n\n"
+            if persona is not None
+            else ""
+        )
+        user_prompt = f"{persona_block}玩家定制/微调描述：{description}"
         parsed, _ = await self._complete_json(
             role="dm",
             umo=umo,
@@ -379,7 +494,7 @@ class TrpgLlmService:
     ) -> PovSceneProposal:
         """由 Bot 第一视角 LLM 面对当前场景生成即时心理反应与 3 个预设行动选项。"""
         system_prompt = (
-            f"{self._bot_persona_hint}\n"
+            f"{self._build_pov_persona_prefix(character)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
             "DM 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
             "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】供脑海里的群友挑选（群友也可以无视这些预设自行下令）。\n"
@@ -439,7 +554,7 @@ class TrpgLlmService:
             or "（暂无预设选项，请自行决定一个合理行动）"
         )
         system_prompt = (
-            f"{self._bot_persona_hint}\n"
+            f"{self._build_pov_persona_prefix(character)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
             "等待了一段时间后，你脑海里的群友低语难得一片寂静，没有人给你出主意或干预。\n"
             "请结合你的角色卡性格、当前理智/体力状态和眼前危局，**自主从你刚才列出的预设行动中选择最符合你当下心境的一项**（也可以略作细节发挥），果断行动推进剧情！\n"
@@ -484,7 +599,7 @@ class TrpgLlmService:
         """Bot 第一视角整合群友脑内低语，产出内心独白与最终行动宣言。"""
         whisper_lines = "\n".join(f"- [{w.user_name}]: {w.content}" for w in whispers)
         system_prompt = (
-            f"{self._bot_persona_hint}\n"
+            f"{self._build_pov_persona_prefix(character)}\n\n"
             "你现在是一场跑团里的【第一视角主角本人】。你的脑海里不断响起一群“脑内低语”（群友们给你的指挥建议）。\n"
             "请结合你的角色卡性格、当前理智/体力状态、所处危局，认真听取这些低语：\n"
             "1. 如果低语意见一致，顺势采纳并按你自己的口吻执行；\n"

@@ -12,7 +12,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 
 from .card_renderer import CharacterCardRenderer
 from .llm_client import AstrBotLlmBackend, TrpgLlmService
-from .models import RuleSystem
+from .models import BotPersonaProfile, RuleSystem
 from .orchestrator import OrchestratorConfig, ReplyPayload, TrpgOrchestrator
 from .rules import parse_rule_system
 from .scenarios import ScenarioRepository
@@ -32,6 +32,89 @@ class _AstrBotGroupMessenger:
         if payload.image_path is not None and payload.image_path.is_file():
             chain.file_image(str(payload.image_path))
         await self._context.send_message(group_umo, chain)
+
+
+class _AstrBotPersonaProvider:
+    """读取 AstrBot 当前会话正在使用人格（含外貌与性格提示词）的适配器。"""
+
+    def __init__(self, context: Context, override_persona_id: str = "") -> None:
+        self._context = context
+        self._override_persona_id = override_persona_id.strip()
+
+    @staticmethod
+    def _extract_profile(persona: Any, fallback_id: str = "") -> BotPersonaProfile | None:
+        if persona is None:
+            return None
+        if isinstance(persona, dict):
+            name = str(persona.get("name") or fallback_id or "").strip()
+            prompt = str(persona.get("prompt") or persona.get("system_prompt") or "").strip()
+        else:
+            name = str(getattr(persona, "name", None) or getattr(persona, "persona_id", None) or fallback_id or "").strip()
+            prompt = str(getattr(persona, "prompt", None) or getattr(persona, "system_prompt", None) or "").strip()
+        if not name and not prompt:
+            return None
+        return BotPersonaProfile(
+            persona_id=fallback_id or name,
+            name=name or fallback_id,
+            system_prompt=prompt,
+        )
+
+    async def get_active_persona(self, group_umo: str) -> BotPersonaProfile | None:
+        pm = getattr(self._context, "persona_manager", None)
+        if pm is None:
+            return None
+
+        # 1. 若插件配置中显式指定了覆盖人格，优先按 ID 获取
+        if self._override_persona_id:
+            getter = getattr(pm, "get_persona_v3_by_id", None)
+            if callable(getter):
+                profile = self._extract_profile(
+                    getter(self._override_persona_id),
+                    fallback_id=self._override_persona_id,
+                )
+                if profile is not None:
+                    return profile
+
+        # 2. 解析当前会话对话绑定的人格 ID
+        conv_persona_id: str | None = None
+        cm = getattr(self._context, "conversation_manager", None)
+        if cm is not None:
+            try:
+                curr_cid = await cm.get_curr_conversation_id(group_umo)
+                if curr_cid:
+                    conv = await cm.get_conversation(group_umo, curr_cid)
+                    if conv is not None:
+                        conv_persona_id = getattr(conv, "persona_id", None)
+            except Exception as exc:
+                logger.debug("读取会话 conversation_persona_id 失败: %s", exc)
+
+        # 3. 优先调用 AstrBot 4.x PersonaManager.resolve_selected_persona
+        resolver = getattr(pm, "resolve_selected_persona", None)
+        if callable(resolver):
+            try:
+                platform_name = group_umo.split(":", 1)[0] if ":" in group_umo else ""
+                selected_id, persona_obj, _, _ = await resolver(
+                    umo=group_umo,
+                    conversation_persona_id=conv_persona_id,
+                    platform_name=platform_name,
+                )
+                profile = self._extract_profile(
+                    persona_obj, fallback_id=str(selected_id or "")
+                )
+                if profile is not None:
+                    return profile
+            except Exception as exc:
+                logger.debug("resolve_selected_persona 调用失败，尝试回退默认人格: %s", exc)
+
+        # 4. 兜底使用 get_default_persona_v3
+        default_getter = getattr(pm, "get_default_persona_v3", None)
+        if callable(default_getter):
+            try:
+                persona_obj = await default_getter(group_umo)
+                return self._extract_profile(persona_obj)
+            except Exception as exc:
+                logger.debug("get_default_persona_v3 调用失败: %s", exc)
+        return None
 
 
 @register(
@@ -84,10 +167,12 @@ class WhisperTrpgPlugin(Star):
         orch_cfg = OrchestratorConfig(
             pov_mode=str(config.get("pov_mode", "dual_llm") or "dual_llm"),
             default_rule_system=parse_rule_system(
-                str(config.get("default_rule_system", RuleSystem.COC7_LITE.value)),
-                default=RuleSystem.COC7_LITE,
+                str(config.get("default_rule_system", RuleSystem.DND5E_LITE.value)),
+                default=RuleSystem.DND5E_LITE,
             ),
             default_target_umo=str(config.get("default_target_umo", "") or ""),
+            use_astrbot_persona=bool(config.get("use_astrbot_persona", True)),
+            adapt_persona_to_scenario=bool(config.get("adapt_persona_to_scenario", True)),
             whisper_collect_seconds=max(
                 5, int(config.get("whisper_collect_seconds", 35) or 35)
             ),
@@ -114,6 +199,10 @@ class WhisperTrpgPlugin(Star):
             max_reroll_count=max(0, int(config.get("max_reroll_count", 3) or 3)),
         )
         self._orch_cfg = orch_cfg
+        persona_provider = _AstrBotPersonaProvider(
+            context,
+            override_persona_id=str(config.get("override_persona_id", "") or ""),
+        )
         self.orchestrator = TrpgOrchestrator(
             storage=storage,
             llm_service=llm_service,
@@ -121,6 +210,7 @@ class WhisperTrpgPlugin(Star):
             renderer=renderer,
             messenger=_AstrBotGroupMessenger(context),
             config=orch_cfg,
+            persona_provider=persona_provider,
         )
 
     async def initialize(self) -> None:
@@ -186,10 +276,11 @@ class WhisperTrpgPlugin(Star):
             "  /trpg 回溯        撤回上一回合（防翻车读档）\n"
             "  /trpg 战报        生成本局精彩战报回顾\n"
             "  /trpg 结束        结束当前跑团并归档战报\n\n"
-            "📜 主角车卡（含 Pillow 角色卡图片）：\n"
-            "  /trpg 车卡 随机 [coc/dnd/free] [职业]  一键随机车卡\n"
-            "  /trpg 车卡 定制 <自然语言描述>          AI 配点定制车卡\n"
-            "  /trpg 车卡 向导                        3 步交互向导车卡\n"
+            "📜 主角车卡（自动关联 AstrBot 当前人格与外貌，含 Pillow 角色卡图片）：\n"
+            "  /trpg 车卡 随机 [coc/dnd/free] [职业]  基于当前人格一键随机车卡\n"
+            "  /trpg 车卡 定制 <自然语言描述>          基于当前人格定制微调车卡\n"
+            "  /trpg 车卡 向导                        3 步交互向导车卡（支持直接继承人格）\n"
+            "  /trpg 微调 <外貌/身份微调描述>          按模组需求微调当前主角设定\n"
             "  /trpg 车卡 确认                        锁定草稿为主角卡\n"
             "  /trpg 角色卡                           查看当前主角角色卡\n\n"
             "🌀 群友脑内低语指挥与实况干预：\n"
@@ -245,6 +336,11 @@ class WhisperTrpgPlugin(Star):
 
         if sub in ("角色卡", "人物卡", "sheet", "卡面"):
             payload = await self.orchestrator.get_character_payload(umo)
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("微调", "tweak", "adapt"):
+            payload = await self.orchestrator.tweak_character(umo, rest)
             yield self._build_event_result(event, payload)
             return
 

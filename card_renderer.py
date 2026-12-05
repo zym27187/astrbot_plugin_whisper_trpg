@@ -321,11 +321,23 @@ class CharacterCardRenderer:
         probe = Image.new("RGB", (width, 100), theme.bg)
         pdraw = ImageDraw.Draw(probe)
 
+        appearance_lines = (
+            self._wrap_text(pdraw, f"外貌：{character.appearance}", f_body, inner_w - 48)
+            if character.appearance
+            else []
+        )
         personality_lines = self._wrap_text(
             pdraw, f"性格：{character.personality or '神秘莫测'}", f_body, inner_w - 48
         )
         background_lines = self._wrap_text(
             pdraw, f"背景：{character.background or '暂无详细背景记录。'}", f_body, inner_w - 48
+        )
+        adapt_lines = (
+            self._wrap_text(
+                pdraw, f"模组微调：{character.scenario_adaptation}", f_body, inner_w - 48
+            )
+            if character.scenario_adaptation
+            else []
         )
 
         # 计算各区块高度
@@ -363,7 +375,12 @@ class CharacterCardRenderer:
             ) + 14
         tags_h += 12
 
-        bio_lines_count = len(personality_lines) + len(background_lines)
+        bio_lines_count = (
+            len(appearance_lines)
+            + len(personality_lines)
+            + len(background_lines)
+            + len(adapt_lines)
+        )
         bio_h = 56 + bio_lines_count * 30 + 26
         footer_h = 46
 
@@ -442,9 +459,10 @@ class CharacterCardRenderer:
 
         # 姓名与副标题
         draw.text((pad + 38, y + 60), character.name, fill=theme.text_primary, font=f_title)
+        persona_tag = f"  ｜  人格：{character.persona_name}" if character.persona_name else ""
         subtitle = (
             f"{character.race}  ·  {character.occupation}  ·  {character.age}岁"
-            f"  ｜  {rule_system_label(character.rule_system)}"
+            f"  ｜  {rule_system_label(character.rule_system)}{persona_tag}"
         )
         draw.text((pad + 38, y + 112), subtitle, fill=theme.text_secondary, font=f_sub)
         y += header_h + gap
@@ -608,7 +626,7 @@ class CharacterCardRenderer:
             )
         y += tags_h + gap
 
-        # ---------------- 6. 性格与背景档案 ----------------
+        # ---------------- 6. 外貌、性格与背景档案 ----------------
         draw.rounded_rectangle(
             (pad, y, width - pad, y + bio_h),
             radius=18,
@@ -616,12 +634,18 @@ class CharacterCardRenderer:
             outline=theme.border,
             width=1,
         )
-        draw.text((pad + 24, y + 16), "主角档案与心智备注", fill=theme.accent, font=f_section)
+        draw.text((pad + 24, y + 16), "主角形象与档案备注", fill=theme.accent, font=f_section)
         by = y + 54
+        for line in appearance_lines:
+            draw.text((pad + 24, by), line, fill=theme.accent, font=f_body)
+            by += 30
         for line in personality_lines:
             draw.text((pad + 24, by), line, fill=theme.text_primary, font=f_body)
             by += 30
         for line in background_lines:
+            draw.text((pad + 24, by), line, fill=theme.text_secondary, font=f_body)
+            by += 30
+        for line in adapt_lines:
             draw.text((pad + 24, by), line, fill=theme.text_secondary, font=f_body)
             by += 30
         y += bio_h

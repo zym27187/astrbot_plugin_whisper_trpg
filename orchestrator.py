@@ -12,6 +12,7 @@ from .card_renderer import CharacterCardRenderer
 from .dice import format_dice_broadcast, perform_check
 from .llm_client import TrpgLlmService
 from .models import (
+    BotPersonaProfile,
     CampaignPhase,
     CampaignState,
     CharacterSheet,
@@ -52,8 +53,10 @@ class OrchestratorConfig:
     """编排器运行期配置。"""
 
     pov_mode: str = "dual_llm"
-    default_rule_system: RuleSystem = RuleSystem.COC7_LITE
+    default_rule_system: RuleSystem = RuleSystem.DND5E_LITE
     default_target_umo: str = ""
+    use_astrbot_persona: bool = True
+    adapt_persona_to_scenario: bool = True
     whisper_collect_seconds: int = 35
     idle_auto_advance_seconds: int = 120
     max_consecutive_auto_turns: int = 3
@@ -74,6 +77,14 @@ class GroupMessenger(Protocol):
         ...
 
 
+class PersonaProvider(Protocol):
+    """获取当前会话生效 AstrBot 人格的抽象接口。"""
+
+    async def get_active_persona(self, group_umo: str) -> BotPersonaProfile | None:
+        """返回指定群聊当前生效的人格配置，不可用时返回 None。"""
+        ...
+
+
 class TrpgOrchestrator:
     """Whisper TRPG 核心业务编排器。"""
 
@@ -86,6 +97,7 @@ class TrpgOrchestrator:
         renderer: CharacterCardRenderer,
         messenger: GroupMessenger,
         config: OrchestratorConfig,
+        persona_provider: PersonaProvider | None = None,
     ) -> None:
         self._storage = storage
         self._llm = llm_service
@@ -93,6 +105,7 @@ class TrpgOrchestrator:
         self._renderer = renderer
         self._messenger = messenger
         self._config = config
+        self._persona_provider = persona_provider
 
         self._locks: dict[str, asyncio.Lock] = {}
         self._pending_whispers: dict[str, dict[str, WhisperMessage]] = {}
@@ -147,6 +160,118 @@ class TrpgOrchestrator:
 
         self._idle_tasks[group_umo] = asyncio.create_task(_idle_worker())
         return True
+
+    async def _resolve_persona(self, group_umo: str) -> BotPersonaProfile | None:
+        """解析当前群聊正在使用的 AstrBot 人格（未启用或读取失败时安全返回 None）。"""
+        if not self._config.use_astrbot_persona or self._persona_provider is None:
+            return None
+        try:
+            persona = await self._persona_provider.get_active_persona(group_umo)
+            if persona and (persona.system_prompt.strip() or persona.name.strip()):
+                return persona
+        except Exception as exc:
+            logger.warning("读取 AstrBot 当前人格失败，回退至默认主角设定: %s", exc)
+        return None
+
+    async def _apply_persona_profile(
+        self,
+        *,
+        group_umo: str,
+        sheet: CharacterSheet,
+        persona: BotPersonaProfile,
+        occupation_hint: str = "",
+    ) -> None:
+        """将 AstrBot 当前人格（含外貌与性格）注入到角色卡中，同时保留规则掷骰数值。"""
+        sheet.persona_name = persona.name[:30]
+        sheet.persona_prompt = persona.system_prompt.strip()[:3000]
+        try:
+            extracted = await self._llm.extract_character_from_persona(
+                umo=group_umo,
+                rule_system=sheet.rule_system,
+                persona=persona,
+                occupation_hint=occupation_hint,
+            )
+        except Exception as exc:
+            logger.warning("提炼人格角色设定失败，直接使用人格名作为基底: %s", exc)
+            extracted = {}
+
+        if extracted.get("name"):
+            sheet.name = str(extracted["name"]).strip()[:20]
+        elif persona.name and persona.name.lower() != "default":
+            sheet.name = persona.name[:20]
+
+        if extracted.get("race"):
+            sheet.race = str(extracted["race"]).strip()[:16]
+        if extracted.get("occupation") and not occupation_hint.strip():
+            sheet.occupation = str(extracted["occupation"]).strip()[:20]
+        elif extracted.get("occupation") and occupation_hint.strip():
+            sheet.occupation = str(extracted["occupation"]).strip()[:20]
+        if extracted.get("appearance"):
+            sheet.appearance = str(extracted["appearance"]).strip()[:180]
+        if extracted.get("personality"):
+            sheet.personality = str(extracted["personality"]).strip()[:100]
+        if extracted.get("background"):
+            sheet.background = str(extracted["background"]).strip()[:240]
+
+        raw_traits = extracted.get("traits")
+        if isinstance(raw_traits, list) and raw_traits:
+            sheet.traits = [str(x).strip()[:24] for x in raw_traits if str(x).strip()][:3]
+            if sheet.rule_system == RuleSystem.FREEFORM:
+                sheet.skills = dict.fromkeys(sheet.traits, 2)
+
+        raw_flaws = extracted.get("flaws")
+        if isinstance(raw_flaws, list) and raw_flaws:
+            sheet.flaws = [str(x).strip()[:24] for x in raw_flaws if str(x).strip()][:2]
+
+        raw_items = extracted.get("inventory")
+        if isinstance(raw_items, list) and raw_items:
+            sheet.inventory = [str(x).strip()[:24] for x in raw_items if str(x).strip()][:6]
+
+    async def _adapt_character_for_scenario(
+        self,
+        *,
+        group_umo: str,
+        character: CharacterSheet,
+        scenario_title: str,
+        opening_scene: str,
+        scenario_summary: str = "",
+    ) -> str:
+        """开团时按模组世界观温和微调主角服饰外貌与入场背景，返回展示给群友的微调说明。"""
+        if not self._config.adapt_persona_to_scenario:
+            return ""
+        # 若角色卡尚未同步人格但当前群启用了人格关联，开团前先挂载人格基底
+        if not character.persona_prompt and self._config.use_astrbot_persona:
+            persona = await self._resolve_persona(group_umo)
+            if persona is not None:
+                character.persona_name = persona.name[:30]
+                character.persona_prompt = persona.system_prompt.strip()[:3000]
+        try:
+            adapted = await self._llm.adapt_character_to_scenario(
+                umo=group_umo,
+                character=character,
+                scenario_title=scenario_title,
+                opening_scene=opening_scene,
+                scenario_summary=scenario_summary,
+            )
+        except Exception as exc:
+            logger.warning("开团模组微调失败，保持原角色设定开团: %s", exc)
+            return ""
+
+        if not adapted:
+            return ""
+        if adapted.get("occupation"):
+            character.occupation = str(adapted["occupation"]).strip()[:20]
+        if adapted.get("appearance"):
+            character.appearance = str(adapted["appearance"]).strip()[:180]
+        if adapted.get("background"):
+            character.background = str(adapted["background"]).strip()[:240]
+        note = str(adapted.get("adaptation_note", "")).strip()[:140]
+        if note:
+            character.scenario_adaptation = note
+        bonus_item = str(adapted.get("bonus_item", "")).strip()[:24]
+        if bonus_item and bonus_item not in character.inventory and len(character.inventory) < 16:
+            character.inventory.append(bonus_item)
+        return note
 
     async def _refresh_pov_proposals(
         self,
@@ -304,12 +429,21 @@ class TrpgOrchestrator:
                 occupation_hint=occupation_hint,
                 reroll_count=reroll_count,
             )
+            persona = await self._resolve_persona(group_umo)
+            if persona is not None:
+                await self._apply_persona_profile(
+                    group_umo=group_umo,
+                    sheet=sheet,
+                    persona=persona,
+                    occupation_hint=occupation_hint,
+                )
             sheet = await self._storage.save_character(sheet)
             img = self._render_card_if_enabled(sheet)
             remain = max(0, self._config.max_reroll_count - reroll_count)
+            persona_tip = f"｜已关联人格「{sheet.persona_name}」" if sheet.persona_name else ""
             header = (
-                f"🎲 随机车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
-                f"发送 `/trpg 车卡 确认` 锁定主角，或 `/trpg 车卡 随机` 重投（剩余 {remain} 次）。"
+                f"🎲 随机车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
+                f"发送 `/trpg 车卡 确认` 锁定主角，`/trpg 微调 <描述>` 微调外貌/身份，或 `/trpg 车卡 随机` 重投（剩余 {remain} 次）。"
             )
             text = header if img else f"{header}\n\n{format_character_text(sheet)}"
             return ReplyPayload(text=text, image_path=img)
@@ -330,11 +464,13 @@ class TrpgOrchestrator:
 
         async with self._get_lock(group_umo):
             rule_system = parse_rule_system(rule_text, default=self._config.default_rule_system)
+            persona = await self._resolve_persona(group_umo)
             try:
                 raw_data = await self._llm.generate_custom_character(
                     umo=group_umo,
                     rule_system=rule_system,
                     description=description.strip(),
+                    persona=persona,
                 )
             except Exception as exc:
                 logger.warning("定制车卡 LLM 调用失败，回退至随机规则底稿: %s", exc)
@@ -347,14 +483,65 @@ class TrpgOrchestrator:
                 raw_data=raw_data,
                 fallback_description=description.strip(),
             )
+            if persona is not None:
+                sheet.persona_name = persona.name[:30]
+                sheet.persona_prompt = persona.system_prompt.strip()[:3000]
             sheet = await self._storage.save_character(sheet)
             img = self._render_card_if_enabled(sheet)
+            persona_tip = f"｜基于人格「{sheet.persona_name}」" if sheet.persona_name else ""
             header = (
-                f"✨ 定制车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
-                "数值已按规则点数上限校验。发送 `/trpg 车卡 确认` 锁定此主角。"
+                f"✨ 定制车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
+                "数值已按规则点数上限校验。发送 `/trpg 车卡 确认` 锁定此主角，或 `/trpg 微调 <描述>` 继续微调。"
             )
             text = header if img else f"{header}\n\n{format_character_text(sheet)}"
             return ReplyPayload(text=text, image_path=img)
+
+    async def tweak_character(self, group_umo: str, instruction: str) -> ReplyPayload:
+        """按群友或模组需求，手动微调当前主角（草稿或活跃）的外貌、身份或背景（保留核心数值与人格）。"""
+        if not instruction.strip():
+            return ReplyPayload(
+                text="请提供微调说明，例如：`/trpg 微调 换上复古侦探风衣，随身带一把黄铜手电`"
+            )
+
+        async with self._get_lock(group_umo):
+            char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+            if char is None:
+                char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+            if char is None:
+                return ReplyPayload(text="⚠️ 暂无可微调的角色卡，请先 `/trpg 车卡 随机`。")
+
+            adapted = await self._llm.adapt_character_to_scenario(
+                umo=group_umo,
+                character=char,
+                scenario_title="玩家手动微调",
+                opening_scene=instruction.strip(),
+                scenario_summary=instruction.strip(),
+            )
+            if adapted:
+                if adapted.get("occupation"):
+                    char.occupation = str(adapted["occupation"]).strip()[:20]
+                if adapted.get("appearance"):
+                    char.appearance = str(adapted["appearance"]).strip()[:180]
+                if adapted.get("background"):
+                    char.background = str(adapted["background"]).strip()[:240]
+                note = str(adapted.get("adaptation_note", "")).strip()[:140]
+                char.scenario_adaptation = note or instruction.strip()[:120]
+                bonus_item = str(adapted.get("bonus_item", "")).strip()[:24]
+                if bonus_item and bonus_item not in char.inventory and len(char.inventory) < 16:
+                    char.inventory.append(bonus_item)
+            else:
+                char.scenario_adaptation = instruction.strip()[:120]
+
+            await self._storage.save_character(char)
+            img = self._render_card_if_enabled(char)
+            header = (
+                f"🎨 已完成主角设定微调：{char.name}（{char.occupation}）\n"
+                f"微调备注：{char.scenario_adaptation}"
+            )
+            return ReplyPayload(
+                text=header if img else f"{header}\n\n{format_character_text(char)}",
+                image_path=img,
+            )
 
     async def start_wizard(self, group_umo: str) -> ReplyPayload:
         """开启 4 步交互式向导车卡。"""
@@ -392,15 +579,33 @@ class TrpgOrchestrator:
         if wiz.step == 1:
             wiz.rule_system = parse_rule_system(ans, default=self._config.default_rule_system)
             wiz.step = 2
+            persona = await self._resolve_persona(group_umo)
+            inherit_hint = (
+                f"\n（检测到当前人格「{persona.name}」，也可直接回复 `/trpg 车卡 答 继承` 沿用当前人格的姓名、外貌与性格）"
+                if persona is not None
+                else ""
+            )
             return ReplyPayload(
                 text=(
                     f"✅ 已选择规则：{rule_system_label(wiz.rule_system)}\n"
                     "第 2 步：请发 `/trpg 车卡 答 <姓名> <职业> <一句话性格>`\n"
-                    "例如：`/trpg 车卡 答 林深 民俗记者 嘴硬心软但极度怕黑`"
+                    f"例如：`/trpg 车卡 答 林深 民俗记者 嘴硬心软但极度怕黑`{inherit_hint}"
                 )
             )
 
         if wiz.step == 2:
+            if ans in ("继承", "默认", "人格"):
+                persona = await self._resolve_persona(group_umo)
+                wiz.name = persona.name[:20] if persona else ""
+                wiz.occupation = ""
+                wiz.personality = ""
+                wiz.step = 3
+                return ReplyPayload(
+                    text=(
+                        f"✅ 将直接继承当前人格「{wiz.name or '默认人格'}」的姓名、外貌与性格！\n"
+                        "第 3 步：请发 `/trpg 车卡 答 <针对模组的补充/微调>`（或填 `自动` 直接完成建卡）"
+                    )
+                )
             parts = ans.split(maxsplit=2)
             wiz.name = parts[0][:20]
             wiz.occupation = parts[1][:20] if len(parts) >= 2 else "自由调查员"
@@ -424,7 +629,18 @@ class TrpgOrchestrator:
                     name_hint=wiz.name,
                     occupation_hint=wiz.occupation,
                 )
-                sheet.personality = wiz.personality
+                persona = await self._resolve_persona(group_umo)
+                if persona is not None:
+                    await self._apply_persona_profile(
+                        group_umo=group_umo,
+                        sheet=sheet,
+                        persona=persona,
+                        occupation_hint=wiz.occupation,
+                    )
+                    if wiz.name and wiz.name != persona.name:
+                        sheet.name = wiz.name
+                if wiz.personality:
+                    sheet.personality = wiz.personality
                 sheet = await self._storage.save_character(sheet)
                 img = self._render_card_if_enabled(sheet)
                 header = (
@@ -517,6 +733,7 @@ class TrpgOrchestrator:
 
             if scenario is not None:
                 title = scenario.title
+                scenario_summary = scenario.summary
                 secret = scenario.secret_outline
                 world = WorldState(
                     scene_title="序幕",
@@ -527,6 +744,7 @@ class TrpgOrchestrator:
                 )
             else:
                 theme = query or "暴风雪山庄的诡异委托"
+                scenario_summary = theme
                 generated = await self._llm.generate_improv_scenario(
                     umo=group_umo,
                     theme=theme,
@@ -545,6 +763,16 @@ class TrpgOrchestrator:
                         if str(x).strip()
                     ][:3],
                 )
+
+            adaptation_note = await self._adapt_character_for_scenario(
+                group_umo=group_umo,
+                character=character,
+                scenario_title=title,
+                opening_scene=world.current_narration,
+                scenario_summary=scenario_summary,
+            )
+            if adaptation_note or character.persona_prompt:
+                await self._storage.save_character(character)
 
             campaign = CampaignState(
                 group_umo=group_umo,
@@ -575,6 +803,7 @@ class TrpgOrchestrator:
                 narration=world.current_narration,
                 changes=[],
                 pov_reaction=pov_reaction,
+                adaptation_note=adaptation_note,
                 is_opening=True,
                 auto_scheduled=auto_scheduled,
             )
@@ -1119,6 +1348,7 @@ class TrpgOrchestrator:
         narration: str,
         changes: list[str],
         pov_reaction: str = "",
+        adaptation_note: str = "",
         is_opening: bool = False,
         ended: bool = False,
         ending_type: str = "",
@@ -1134,10 +1364,11 @@ class TrpgOrchestrator:
         lines = [
             header,
             f"📍 {ws.scene_location}  ｜  🕒 {ws.time_label}  ｜  场景：{ws.scene_title}",
-            "─" * 24,
-            narration.strip(),
-            "─" * 24,
         ]
+        if is_opening and adaptation_note:
+            persona_tag = f"（关联人格：{character.persona_name}）" if character.persona_name else ""
+            lines.append(f"✨ 主角入戏微调{persona_tag}：{adaptation_note}")
+        lines.extend(["─" * 24, narration.strip(), "─" * 24])
         if changes:
             lines.append("📊 本回合变动：" + " ｜ ".join(changes))
 

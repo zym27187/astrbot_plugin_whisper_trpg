@@ -70,19 +70,32 @@ class CheckOutcome(StrEnum):
 
 
 @dataclass
+class BotPersonaProfile:
+    """从 AstrBot 当前生效人格中提取的主角基底设定。"""
+
+    persona_id: str
+    name: str
+    system_prompt: str
+
+
+@dataclass
 class CharacterSheet:
     """主角角色卡模型，兼容多规则体系。"""
 
     id: int | None = None
     group_umo: str = ""
-    rule_system: RuleSystem = RuleSystem.COC7_LITE
+    rule_system: RuleSystem = RuleSystem.DND5E_LITE
     status: CharacterStatus = CharacterStatus.DRAFT
     name: str = "无名调查员"
     occupation: str = "自由调查员"
     race: str = "人类"
     age: int = 24
+    appearance: str = ""
     personality: str = "谨慎、爱吐槽、容易被脑内杂音带偏"
     background: str = ""
+    persona_name: str = ""
+    persona_prompt: str = ""
+    scenario_adaptation: str = ""
     hp: int = 12
     hp_max: int = 12
     san: int = 60
@@ -112,8 +125,12 @@ class CharacterSheet:
             "occupation": self.occupation,
             "race": self.race,
             "age": self.age,
+            "appearance": self.appearance,
             "personality": self.personality,
             "background": self.background,
+            "persona_name": self.persona_name,
+            "persona_prompt": self.persona_prompt,
+            "scenario_adaptation": self.scenario_adaptation,
             "hp": self.hp,
             "hp_max": self.hp_max,
             "san": self.san,
@@ -145,8 +162,12 @@ class CharacterSheet:
             occupation=str(data.get("occupation", "自由调查员")),
             race=str(data.get("race", "人类")),
             age=int(data.get("age", 24)),
+            appearance=str(data.get("appearance", "")),
             personality=str(data.get("personality", "")),
             background=str(data.get("background", "")),
+            persona_name=str(data.get("persona_name", "")),
+            persona_prompt=str(data.get("persona_prompt", "")),
+            scenario_adaptation=str(data.get("scenario_adaptation", "")),
             hp=int(data.get("hp", 10)),
             hp_max=int(data.get("hp_max", 10)),
             san=int(data.get("san", 50)),
@@ -429,7 +450,7 @@ class CampaignState:
     group_umo: str = ""
     character_id: int = 0
     title: str = ""
-    rule_system: RuleSystem = RuleSystem.COC7_LITE
+    rule_system: RuleSystem = RuleSystem.DND5E_LITE
     phase: CampaignPhase = CampaignPhase.IDLE
     scenario_secret: dict[str, Any] = field(default_factory=dict)
     world_state: WorldState = field(default_factory=WorldState)
@@ -478,7 +499,7 @@ class CreationWizardState:
     """分步向导车卡的内存态会话。"""
 
     step: int = 1
-    rule_system: RuleSystem = RuleSystem.COC7_LITE
+    rule_system: RuleSystem = RuleSystem.DND5E_LITE
     name: str = ""
     occupation: str = ""
     personality: str = ""

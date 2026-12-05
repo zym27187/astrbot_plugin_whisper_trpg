@@ -92,7 +92,7 @@ _PERSONALITIES = (
 )
 
 
-def parse_rule_system(text: str | None, default: RuleSystem = RuleSystem.COC7_LITE) -> RuleSystem:
+def parse_rule_system(text: str | None, default: RuleSystem = RuleSystem.DND5E_LITE) -> RuleSystem:
     """解析用户输入或配置中的规则体系名称。
 
     Args:
@@ -329,16 +329,22 @@ def sanitize_custom_character(
 
     name = str(raw_data.get("name", "")).strip()
     occupation = str(raw_data.get("occupation", "")).strip()
+    race = str(raw_data.get("race", "")).strip()
+    appearance = str(raw_data.get("appearance", "")).strip()
     personality = str(raw_data.get("personality", "")).strip()
     background = str(raw_data.get("background", "")).strip()
     if name:
         base.name = name[:20]
     if occupation:
         base.occupation = occupation[:20]
+    if race:
+        base.race = race[:16]
+    if appearance:
+        base.appearance = appearance[:180]
     if personality:
-        base.personality = personality[:80]
+        base.personality = personality[:100]
     if background:
-        base.background = background[:220]
+        base.background = background[:240]
     elif fallback_description:
         base.background = fallback_description[:200]
 
@@ -595,10 +601,16 @@ def format_character_text(character: CharacterSheet) -> str:
         lines.append(f"异常：{'、'.join(character.conditions)}")
     if character.inventory:
         lines.append(f"背包：{'、'.join(character.inventory)}")
+    if character.persona_name:
+        lines.append(f"关联人格：{character.persona_name}")
+    if character.appearance:
+        lines.append(f"外貌：{character.appearance}")
     if character.personality:
         lines.append(f"性格：{character.personality}")
     if character.background:
         lines.append(f"背景：{character.background}")
+    if character.scenario_adaptation:
+        lines.append(f"模组微调：{character.scenario_adaptation}")
 
     if character.status == CharacterStatus.DRAFT:
         lines.append("\n💡 发送 /trpg 车卡 确认 锁定此角色，或再次 /trpg 车卡 随机 重投。")
