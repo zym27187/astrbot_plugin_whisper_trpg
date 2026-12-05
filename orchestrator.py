@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from .card_renderer import CharacterCardRenderer
 from .dice import format_dice_broadcast, perform_check
+from .image_gen import (
+    ImageBackend,
+    build_portrait_prompt,
+    build_scene_cg_prompt,
+    evaluate_key_moment,
+    save_validated_png,
+)
 from .llm_client import TrpgLlmService
 from .models import (
     BotPersonaProfile,
@@ -87,6 +95,9 @@ class OrchestratorConfig:
     whisper_capture_mode: str = "command_only"
     suppress_default_chat: bool = True
     enable_card_image: bool = True
+    enable_gpt_image: bool = False
+    cg_cooldown_turns: int = 2
+    max_auto_cg_per_campaign: int = 8
     summary_interval_turns: int = 5
     recent_turns_window: int = 6
     max_reroll_count: int = 3
@@ -121,6 +132,8 @@ class TrpgOrchestrator:
         messenger: GroupMessenger,
         config: OrchestratorConfig,
         persona_provider: PersonaProvider | None = None,
+        image_backend: ImageBackend | None = None,
+        media_dir: Path | None = None,
     ) -> None:
         self._storage = storage
         self._llm = llm_service
@@ -129,11 +142,14 @@ class TrpgOrchestrator:
         self._messenger = messenger
         self._config = config
         self._persona_provider = persona_provider
+        self._image_backend = image_backend
+        self._media_dir = media_dir or (renderer._output_dir.parent / "media")
 
         self._locks: dict[str, asyncio.Lock] = {}
         self._pending_whispers: dict[str, dict[str, WhisperMessage]] = {}
         self._collect_tasks: dict[str, asyncio.Task[None]] = {}
         self._idle_tasks: dict[str, asyncio.Task[None]] = {}
+        self._bg_image_tasks: set[asyncio.Task[None]] = set()
         self._consecutive_auto_turns: dict[str, int] = {}
         self._wizards: dict[str, CreationWizardState] = {}
 
@@ -334,10 +350,355 @@ class TrpgOrchestrator:
             )
 
     async def shutdown(self) -> None:
-        """插件卸载时安全取消所有倒计时任务并关闭数据库。"""
+        """插件卸载时安全取消所有倒计时与后台生图任务并关闭数据库。"""
         for umo in set(self._collect_tasks.keys()) | set(self._idle_tasks.keys()):
             self._cancel_all_timers(umo)
+        for task in list(self._bg_image_tasks):
+            if not task.done():
+                task.cancel()
+        self._bg_image_tasks.clear()
         await self._storage.close()
+
+    # ------------------------------------------------------------------
+    # GPT 异步生图（角色立绘 + 锁脸参考 + 关键节点 CG 补图）
+    # ------------------------------------------------------------------
+
+    def _is_image_gen_ready(self) -> bool:
+        return (
+            self._config.enable_gpt_image
+            and self._image_backend is not None
+            and self._image_backend.is_available()
+        )
+
+    def _spawn_bg_image_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        self._bg_image_tasks.add(task)
+        task.add_done_callback(self._bg_image_tasks.discard)
+
+    def _collect_portrait_references(
+        self, character: CharacterSheet, companions: list[CharacterSheet]
+    ) -> tuple[list[str], list[str]]:
+        """收集主角与在队队友已生成的立绘路径（最多 3 张）作为场景 CG 锁脸参考。"""
+        ref_paths: list[str] = []
+        ref_labels: list[str] = []
+        for idx, ch in enumerate([character, *companions]):
+            if len(ref_paths) >= 3:
+                break
+            p = Path(ch.portrait_path) if ch.portrait_path else None
+            if p is not None and p.is_file():
+                ref_paths.append(str(p))
+                role = "主角" if idx == 0 else "队友"
+                ref_labels.append(f"{role} {ch.name}（{ch.race}{ch.occupation}）")
+        return ref_paths, ref_labels
+
+    def _schedule_portrait_generation(
+        self,
+        group_umo: str,
+        character: CharacterSheet,
+        *,
+        extra_hint: str = "",
+        reference_path: str = "",
+        notify_on_fail: bool = False,
+    ) -> bool:
+        """后台异步生成角色日系半身立绘，完成后回写角色卡并补发立绘与更新后卡面。"""
+        if not self._is_image_gen_ready() or character.id is None:
+            return False
+        char_id = int(character.id)
+        char_snapshot = CharacterSheet.from_dict(character.to_dict())
+        prompt = build_portrait_prompt(
+            char_snapshot,
+            extra_hint=extra_hint,
+            has_reference=bool(reference_path),
+        )
+        ref_list = [reference_path] if reference_path else None
+
+        async def _worker() -> None:
+            assert self._image_backend is not None
+            try:
+                raw_bytes = await self._image_backend.generate_image(
+                    prompt=prompt,
+                    reference_paths=ref_list,
+                )
+                if not raw_bytes:
+                    if notify_on_fail:
+                        await self._messenger.send(
+                            group_umo,
+                            ReplyPayload(
+                                segments=[
+                                    ForwardSegment(
+                                        sender="🎨 角色立绘",
+                                        text=f"⚠️ 为【{char_snapshot.name}】生成立绘未返回图片，请稍后重试或检查 GPT 生图 Provider 配置。",
+                                    )
+                                ]
+                            ),
+                        )
+                    return
+
+                out_path = self._media_dir / "portraits" / f"portrait_{char_id}.png"
+                saved = save_validated_png(raw_bytes, out_path)
+                if saved is None:
+                    return
+
+                async with self._get_lock(group_umo):
+                    latest = await self._storage.get_character_by_id(char_id)
+                    if latest is None:
+                        return
+                    latest.portrait_path = str(saved)
+                    await self._storage.save_character(latest)
+                    card_img = self._render_card_if_enabled(latest)
+
+                segs = [
+                    ForwardSegment(
+                        sender=f"🎨 立绘落成 · {latest.name}",
+                        text=(
+                            f"✨ 【{latest.name}（{latest.occupation}）】的日系角色立绘已绘制完成！\n"
+                            "后续关键节点场景 CG 将自动引用此立绘保持长相与装扮一致。"
+                        ),
+                    ),
+                    ForwardSegment(
+                        sender=f"🖼️ 角色立绘 · {latest.name}",
+                        image_path=saved,
+                    ),
+                ]
+                if card_img is not None:
+                    segs.append(
+                        ForwardSegment(
+                            sender=f"📜 更新后角色卡 · {latest.name}",
+                            image_path=card_img,
+                        )
+                    )
+                await self._messenger.send(group_umo, ReplyPayload(segments=segs))
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("后台生成角色立绘异常: %s", exc)
+
+        self._spawn_bg_image_task(_worker())
+        return True
+
+    def _schedule_scene_cg(
+        self,
+        *,
+        group_umo: str,
+        campaign: CampaignState,
+        character: CharacterSheet,
+        companions: list[CharacterSheet],
+        narration: str,
+        trigger_reason: str,
+        cg_hint: str = "",
+        extra_hint: str = "",
+        notify_on_fail: bool = False,
+    ) -> bool:
+        """后台异步生成偏日系关键节点场景 CG，完成后以折叠卡片补发到群聊。"""
+        if not self._is_image_gen_ready():
+            return False
+
+        ref_paths, ref_labels = self._collect_portrait_references(character, companions)
+        prompt = build_scene_cg_prompt(
+            campaign=campaign,
+            character=character,
+            companions=companions,
+            narration=narration,
+            trigger_reason=trigger_reason,
+            cg_hint=cg_hint,
+            ref_labels=ref_labels,
+            extra_hint=extra_hint,
+        )
+        camp_id = int(campaign.id or 0)
+        turn_no = campaign.turn_count
+        loc = campaign.world_state.scene_location
+        title = campaign.title
+
+        async def _worker() -> None:
+            assert self._image_backend is not None
+            try:
+                raw_bytes = await self._image_backend.generate_image(
+                    prompt=prompt,
+                    reference_paths=ref_paths or None,
+                )
+                if not raw_bytes:
+                    if notify_on_fail:
+                        await self._messenger.send(
+                            group_umo,
+                            ReplyPayload(
+                                segments=[
+                                    ForwardSegment(
+                                        sender="🎨 实况场景 CG",
+                                        text="⚠️ 场景插画生图未返回图片，请稍后重试或检查 GPT 生图 Provider 配置。",
+                                    )
+                                ]
+                            ),
+                        )
+                    return
+
+                cg_name = f"cg_c{camp_id}_t{turn_no}_{abs(hash(trigger_reason)) % 100000}.png"
+                saved = save_validated_png(raw_bytes, self._media_dir / "cg" / cg_name)
+                if saved is None:
+                    return
+
+                ref_note = (
+                    f"\n🔗 已应用锁脸参考图：{'、'.join(ref_labels)}"
+                    if ref_labels
+                    else ""
+                )
+                segs = [
+                    ForwardSegment(
+                        sender=f"🎨 实况关键 CG · {trigger_reason}",
+                        text=f"《{title}》第 {turn_no} 回合｜📍 {loc}{ref_note}",
+                    ),
+                    ForwardSegment(
+                        sender=f"🖼️ 剧场插画 · 第 {turn_no} 回合",
+                        image_path=saved,
+                    ),
+                ]
+                await self._messenger.send(group_umo, ReplyPayload(segments=segs))
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("后台生成关键节点 CG 异常: %s", exc)
+
+        self._spawn_bg_image_task(_worker())
+        return True
+
+    async def request_portrait_command(
+        self,
+        group_umo: str,
+        *,
+        is_protagonist: bool,
+        user_id: str = "",
+        user_name: str = "",
+        extra_hint: str = "",
+        reference_bytes: bytes | None = None,
+    ) -> ReplyPayload:
+        """手动触发主角或群友队友的日系立绘生成（可选附带参考图二创）。"""
+        if not self._is_image_gen_ready():
+            return ReplyPayload(
+                text=(
+                    "⚠️ 尚未开启 GPT 生图能力。请先在 AstrBot WebUI 插件配置中开启 `enable_gpt_image` "
+                    "并选择至少一个支持图片输出的 `image_provider_ids`。"
+                )
+            )
+        if is_protagonist:
+            char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+            if char is None:
+                char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+            if char is None:
+                return ReplyPayload(text="⚠️ 当前暂无主角卡，请先 `/trpg 车卡 随机`。")
+        else:
+            char = await self._storage.get_latest_character(
+                group_umo,
+                CharacterStatus.ACTIVE,
+                role_type=CharacterRole.COMPANION,
+                owner_user_id=user_id,
+            )
+            if char is None:
+                return ReplyPayload(
+                    text=f"⚠️ [{user_name}] 还没有队友卡，请先 `/trpg 队友卡 [@TA] 随机` 车卡。"
+                )
+
+        ref_path_str = ""
+        if reference_bytes:
+            ref_file = self._media_dir / "refs" / f"ref_char_{char.id}.png"
+            saved_ref = save_validated_png(reference_bytes, ref_file)
+            if saved_ref is not None:
+                ref_path_str = str(saved_ref)
+
+        self._schedule_portrait_generation(
+            group_umo,
+            char,
+            extra_hint=extra_hint,
+            reference_path=ref_path_str,
+            notify_on_fail=True,
+        )
+        ref_tip = "（已融合附带参考图）" if ref_path_str else ""
+        return ReplyPayload(
+            text=f"🎨 已提交【{char.name}】的日系半身立绘绘制任务{ref_tip}，后台异步生成中，完成后将自动补发到群里！"
+        )
+
+    async def set_portrait_from_bytes(
+        self,
+        group_umo: str,
+        *,
+        is_protagonist: bool,
+        user_id: str = "",
+        user_name: str = "",
+        raw_bytes: bytes | None = None,
+    ) -> ReplyPayload:
+        """零成本直接上传一张现成图片设为角色立绘（自动嵌进角色卡并作为后续场景 CG 锁脸参考）。"""
+        if not raw_bytes:
+            return ReplyPayload(
+                text="⚠️ 请在发送 `/trpg 设立绘 [@群友]`（或 `/trpg 设主角立绘`）时附带或引用一张图片！"
+            )
+        async with self._get_lock(group_umo):
+            if is_protagonist:
+                char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+                if char is None:
+                    char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+                if char is None:
+                    return ReplyPayload(text="⚠️ 当前暂无主角卡，请先 `/trpg 车卡 随机`。")
+            else:
+                char = await self._storage.get_latest_character(
+                    group_umo,
+                    CharacterStatus.ACTIVE,
+                    role_type=CharacterRole.COMPANION,
+                    owner_user_id=user_id,
+                )
+                if char is None:
+                    return ReplyPayload(
+                        text=f"⚠️ [{user_name}] 还没有队友卡，请先 `/trpg 队友卡 [@TA] 随机` 车卡。"
+                    )
+
+            out_path = self._media_dir / "portraits" / f"portrait_{char.id}.png"
+            saved = save_validated_png(raw_bytes, out_path)
+            if saved is None:
+                return ReplyPayload(text="⚠️ 无法解析该图片文件，请换一张常见格式（PNG/JPG/WebP）重试。")
+            char.portrait_path = str(saved)
+            await self._storage.save_character(char)
+            card_img = self._render_card_if_enabled(char)
+
+        header = (
+            f"🖼️ 已将上传图片设为【{char.name}】的专属立绘！\n"
+            "已自动嵌入角色卡顶部，并将作为后续关键节点 CG 的锁脸参考图。"
+        )
+        return self._build_card_payload(header, char, card_img)
+
+    async def draw_current_scene_command(
+        self, group_umo: str, extra_hint: str = ""
+    ) -> ReplyPayload:
+        """手动为当前跑团场景异步补画一张日系剧场 CG（不受自动冷却与张数上限限制）。"""
+        if not self._is_image_gen_ready():
+            return ReplyPayload(
+                text=(
+                    "⚠️ 尚未开启 GPT 生图能力。请先在 AstrBot WebUI 插件配置中开启 `enable_gpt_image` "
+                    "并选择 `image_provider_ids`。"
+                )
+            )
+        campaign = await self._storage.get_active_campaign(group_umo)
+        if campaign is None:
+            return ReplyPayload(text="ℹ️ 当前没有进行中的跑团场景可供绘图。")
+        character = await self._storage.get_character_by_id(campaign.character_id)
+        if character is None:
+            return ReplyPayload(text="⚠️ 找不到本局主角档案。")
+        members = await self._storage.list_party_members(
+            group_umo,
+            campaign_id=int(campaign.id or 0),
+            statuses=(PartyMemberStatus.ACTIVE,),
+            with_characters=True,
+        )
+        companions = [m.character for m in members if m.character is not None]
+        self._schedule_scene_cg(
+            group_umo=group_umo,
+            campaign=campaign,
+            character=character,
+            companions=companions,
+            narration=campaign.world_state.current_narration,
+            trigger_reason="群友点播场景 CG",
+            extra_hint=extra_hint,
+            notify_on_fail=True,
+        )
+        return ReplyPayload(
+            text=f"🎨 已提交《{campaign.title}》当前场景的日系插画 CG 绘制任务，后台异步生成中，完成后将自动补发！"
+        )
 
     # ------------------------------------------------------------------
     # 群聊绑定与查询
@@ -735,9 +1096,17 @@ class TrpgOrchestrator:
             draft.status = CharacterStatus.ACTIVE
             await self._storage.save_character(draft)
             img = self._render_card_if_enabled(draft)
+            portrait_queued = False
+            if not draft.portrait_path:
+                portrait_queued = self._schedule_portrait_generation(group_umo, draft)
+            portrait_tip = (
+                "\n🎨 已在后台异步绘制主角日系半身立绘，完成后将自动补发并嵌入角色卡！"
+                if portrait_queued
+                else ""
+            )
             header = (
                 f"🔒 主角档案已锁定：{draft.name}（{draft.occupation}｜{rule_system_label(draft.rule_system)}）！\n"
-                "现在可以发送 `/trpg 开团 [模组名或自定义主题]` 正式开启冒险！"
+                f"现在可以发送 `/trpg 开团 [模组名或自定义主题]` 正式开启冒险！{portrait_tip}"
             )
             return self._build_card_payload(header, draft, img)
 
@@ -986,10 +1355,13 @@ class TrpgOrchestrator:
                         joined_turn=0,
                     )
                 )
+                p_tip = ""
+                if not char.portrait_path and self._schedule_portrait_generation(group_umo, char):
+                    p_tip = "\n🎨 已在后台异步绘制该队友的日系立绘，完成后将自动补发！"
                 return ReplyPayload(
                     text=(
                         f"🛡️ {who_prefix}队友【{char.name}（{char.occupation}）】已加入冒险集结小队！\n"
-                        f"当前总人数：{1 + len(waiting) + 1}/{self._config.max_party_size} 人（含主角），开团时将直接同行。"
+                        f"当前总人数：{1 + len(waiting) + 1}/{self._config.max_party_size} 人（含主角），开团时将直接同行。{p_tip}"
                     )
                 )
 
@@ -1057,11 +1429,14 @@ class TrpgOrchestrator:
                     joined_turn=campaign.turn_count + 1,
                 )
             )
+            p_tip = ""
+            if not char.portrait_path and self._schedule_portrait_generation(group_umo, char):
+                p_tip = "\n🎨 已在后台异步绘制该队友的日系立绘（完成后将自动用于合流同框 CG）！"
             return ReplyPayload(
                 text=(
                     f"✨ {who_prefix}队友【{char.name}（{char.occupation}）】已登记中途入队候补！\n"
                     f"（当前编制：{1 + occupied + 1}/{effective_max} 人）\n"
-                    "下一回合结算时，DM 会结合当前环境安排自然合理的剧情合流切入点，随后本人发 `/w` 即可亲自驱动该队友行动，没空时也会由 AI 自动托管协同！"
+                    f"下一回合结算时，DM 会结合当前环境安排自然合理的剧情合流切入点，随后本人发 `/w` 即可亲自驱动该队友行动，没空时也会由 AI 自动托管协同！{p_tip}"
                 )
             )
 
@@ -1303,6 +1678,9 @@ class TrpgOrchestrator:
             if adaptation_note or character.persona_prompt:
                 await self._storage.save_character(character)
 
+            if world.scene_location and world.scene_location not in world.visited_locations:
+                world.visited_locations.append(world.scene_location)
+
             campaign = CampaignState(
                 group_umo=group_umo,
                 character_id=int(character.id or 0),
@@ -1335,6 +1713,27 @@ class TrpgOrchestrator:
                 recent_turns=[],
                 companions=companions,
             )
+
+            # 审批并后台异步绘制开团序幕封面 CG（零阻塞开场白）
+            opening_cg = evaluate_key_moment(
+                campaign=campaign,
+                character=character,
+                is_opening=True,
+                cooldown_turns=self._config.cg_cooldown_turns,
+                max_auto_cg=self._config.max_auto_cg_per_campaign,
+            )
+            if opening_cg.should_draw and self._is_image_gen_ready():
+                campaign.world_state.auto_cg_count += 1
+                campaign.world_state.last_cg_turn = 0
+                self._schedule_scene_cg(
+                    group_umo=group_umo,
+                    campaign=campaign,
+                    character=character,
+                    companions=companions,
+                    narration=world.current_narration,
+                    trigger_reason=opening_cg.reason,
+                )
+
             campaign = await self._storage.save_campaign(campaign)
             self._pending_whispers[group_umo] = {}
             self._consecutive_auto_turns[group_umo] = 0
@@ -1941,6 +2340,7 @@ class TrpgOrchestrator:
                     state_patch = adj.state_patch or StatePatch()
 
                 # 4. 权威状态校验与更新（主角 + 全体随行队友）
+                previous_location = campaign.world_state.scene_location
                 companions_for_patch = [*active_companions, *pending_join_chars]
                 changes = apply_state_patch(
                     character,
@@ -1952,11 +2352,13 @@ class TrpgOrchestrator:
                 campaign.turn_count += 1
 
                 # 落地本回合的剧情合流转正与体面离队
+                joined_names: list[str] = []
                 for m in pending_join_members:
                     m.status = PartyMemberStatus.ACTIVE
                     m.joined_turn = campaign.turn_count
                     await self._storage.save_party_member(m)
                     if m.character is not None:
+                        joined_names.append(m.character.name)
                         changes.append(f"🤝 新队友入队合流：{m.character.name}")
                 for m in pending_leave_members:
                     m.status = PartyMemberStatus.LEFT
@@ -1981,6 +2383,26 @@ class TrpgOrchestrator:
                     ended = True
                 elif character.rule_system == RuleSystem.COC7_LITE and character.san <= 0:
                     ended = True
+
+                # 关键节点三层审批（先审批再更新 visited_locations）
+                cg_decision = evaluate_key_moment(
+                    campaign=campaign,
+                    character=character,
+                    patch=state_patch,
+                    dice_result=dice_res,
+                    previous_location=previous_location,
+                    joined_names=joined_names,
+                    ended=ended,
+                    cooldown_turns=self._config.cg_cooldown_turns,
+                    max_auto_cg=self._config.max_auto_cg_per_campaign,
+                )
+                cur_loc = campaign.world_state.scene_location.strip()
+                if cur_loc and cur_loc not in campaign.world_state.visited_locations:
+                    campaign.world_state.visited_locations.append(cur_loc)
+                will_draw_cg = cg_decision.should_draw and self._is_image_gen_ready()
+                if will_draw_cg:
+                    campaign.world_state.auto_cg_count += 1
+                    campaign.world_state.last_cg_turn = campaign.turn_count
 
                 campaign.phase = (
                     CampaignPhase.ENDED if ended else CampaignPhase.WAITING_WHISPERS
@@ -2061,6 +2483,18 @@ class TrpgOrchestrator:
                     )
 
                 await self._messenger.send(group_umo, ReplyPayload(segments=turn_segments))
+
+                # 5.5 若命中关键节点，后台异步补发日系场景 CG（不阻塞文字回合）
+                if will_draw_cg:
+                    self._schedule_scene_cg(
+                        group_umo=group_umo,
+                        campaign=campaign,
+                        character=character,
+                        companions=next_active_companions,
+                        narration=dm_narration,
+                        trigger_reason=cg_decision.reason,
+                        cg_hint=state_patch.cg_prompt_hint,
+                    )
 
                 # 6. 定期滚动摘要压缩（后台静默落库，不打扰群聊）
                 if (

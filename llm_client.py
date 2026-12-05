@@ -730,6 +730,7 @@ class TrpgLlmService:
             '    "npc_updates": {},\n'
             '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
             '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
+            '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'
             '    "campaign_ended": false, "ending_type": ""\n'
             "  }\n"
             "}"
@@ -803,6 +804,7 @@ class TrpgLlmService:
             '    "npc_updates": {},\n'
             '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
             '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
+            '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'
             '    "campaign_ended": false, "ending_type": ""\n'
             "  }\n"
             "}"

@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .dice import dnd_ability_modifier
 from .models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
@@ -413,7 +413,7 @@ class CharacterCardRenderer:
 
         y = pad
 
-        # ---------------- 1. 顶部档案横幅 ----------------
+        # ---------------- 1. 顶部档案横幅（有立绘时左侧镶嵌精致圆角肖像） ----------------
         draw.rounded_rectangle(
             (pad, y, width - pad, y + header_h),
             radius=18,
@@ -421,12 +421,44 @@ class CharacterCardRenderer:
             outline=theme.border,
             width=1,
         )
-        # 左侧装饰金条
-        draw.rounded_rectangle(
-            (pad + 14, y + 18, pad + 21, y + header_h - 18),
-            radius=4,
-            fill=theme.accent,
-        )
+
+        has_portrait = False
+        portrait_path = Path(character.portrait_path) if character.portrait_path else None
+        if portrait_path is not None and portrait_path.is_file():
+            try:
+                p_size = 120
+                px = pad + 20
+                py = y + (header_h - p_size) // 2
+                with Image.open(portrait_path) as raw_p:
+                    fitted = ImageOps.fit(
+                        raw_p.convert("RGB"),
+                        (p_size, p_size),
+                        method=Image.Resampling.LANCZOS,
+                        centering=(0.5, 0.25),
+                    )
+                mask = Image.new("L", (p_size, p_size), 0)
+                ImageDraw.Draw(mask).rounded_rectangle(
+                    (0, 0, p_size, p_size), radius=14, fill=255
+                )
+                img.paste(fitted, (px, py), mask)
+                draw.rounded_rectangle(
+                    (px - 1, py - 1, px + p_size + 1, py + p_size + 1),
+                    radius=15,
+                    outline=theme.accent,
+                    width=2,
+                )
+                has_portrait = True
+            except Exception as exc:
+                logger.warning("角色卡内嵌立绘失败，自动跳过肖像框: %s", exc)
+
+        text_left = pad + 158 if has_portrait else pad + 38
+        if not has_portrait:
+            # 左侧装饰金条
+            draw.rounded_rectangle(
+                (pad + 14, y + 18, pad + 21, y + header_h - 18),
+                radius=4,
+                fill=theme.accent,
+            )
 
         # 规则徽章
         badge_str = (
@@ -437,13 +469,13 @@ class CharacterCardRenderer:
         badge_box = draw.textbbox((0, 0), badge_str, font=f_badge)
         bw = badge_box[2] - badge_box[0] + 24
         draw.rounded_rectangle(
-            (pad + 38, y + 20, pad + 38 + bw, y + 50),
+            (text_left, y + 20, text_left + bw, y + 50),
             radius=10,
             fill=theme.accent_soft,
             outline=theme.accent,
             width=1,
         )
-        draw.text((pad + 50, y + 25), badge_str, fill=theme.accent, font=f_badge)
+        draw.text((text_left + 12, y + 25), badge_str, fill=theme.accent, font=f_badge)
 
         # 右上角状态徽章
         status_map: dict[CharacterStatus, tuple[str, tuple[int, int, int]]] = {
@@ -463,7 +495,7 @@ class CharacterCardRenderer:
         draw.text((width - pad - 24 - sw + 13, y + 25), st_label, fill=(255, 255, 255), font=f_badge)
 
         # 姓名与副标题
-        draw.text((pad + 38, y + 60), character.name, fill=theme.text_primary, font=f_title)
+        draw.text((text_left, y + 60), character.name, fill=theme.text_primary, font=f_title)
         extra_tag = ""
         if character.role_type == CharacterRole.COMPANION and (
             character.owner_name or character.owner_user_id
@@ -475,7 +507,7 @@ class CharacterCardRenderer:
             f"{character.race}  ·  {character.occupation}  ·  {character.age}岁"
             f"  ｜  {rule_system_label(character.rule_system)}{extra_tag}"
         )
-        draw.text((pad + 38, y + 112), subtitle, fill=theme.text_secondary, font=f_sub)
+        draw.text((text_left, y + 112), subtitle, fill=theme.text_secondary, font=f_sub)
         y += header_h + gap
 
         # ---------------- 2. 核心状态进度条 ----------------

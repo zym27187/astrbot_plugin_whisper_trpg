@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 from pathlib import Path
 
 import pytest
 from astrbot_plugin_whisper_trpg.card_renderer import CharacterCardRenderer
 from astrbot_plugin_whisper_trpg.dice import perform_check, roll_expression
+from astrbot_plugin_whisper_trpg.image_gen import evaluate_key_moment
 from astrbot_plugin_whisper_trpg.llm_client import TrpgLlmService, extract_json_object
 from astrbot_plugin_whisper_trpg.models import (
     BotPersonaProfile,
     CampaignPhase,
+    CampaignState,
     CharacterStatus,
     CheckOutcome,
     CheckRequest,
+    DiceResult,
     RuleSystem,
     StatePatch,
     WorldState,
@@ -33,6 +37,7 @@ from astrbot_plugin_whisper_trpg.rules import (
 )
 from astrbot_plugin_whisper_trpg.scenarios import ScenarioRepository
 from astrbot_plugin_whisper_trpg.storage import TrpgStorage
+from PIL import Image as PilImage
 
 _PROJECT_DIR = Path(__file__).resolve().parent.parent
 
@@ -83,6 +88,29 @@ class FakePersonaProvider:
 
     async def get_active_persona(self, group_umo: str) -> BotPersonaProfile | None:
         return self._profile
+
+
+def _make_sample_png_bytes(color: tuple[int, int, int] = (120, 160, 220)) -> bytes:
+    buf = io.BytesIO()
+    PilImage.new("RGB", (256, 256), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class FakeImageBackend:
+    """可记录调用提示词与锁脸参考图的 Mock GPT 生图后端。"""
+
+    def __init__(self, available: bool = True) -> None:
+        self._available = available
+        self.calls: list[dict[str, object]] = []
+
+    def is_available(self) -> bool:
+        return self._available
+
+    async def generate_image(
+        self, *, prompt: str, reference_paths: list[str] | None = None
+    ) -> bytes | None:
+        self.calls.append({"prompt": prompt, "reference_paths": list(reference_paths or [])})
+        return _make_sample_png_bytes()
 
 
 def test_dice_expression_and_multi_rule_checks() -> None:
@@ -994,3 +1022,159 @@ async def test_storage_migrates_legacy_v01_schema_safely(tmp_path: Path) -> None
         assert await storage.list_party_members("g1") == []
     finally:
         await storage.close()
+
+
+def test_key_moment_three_layer_rules() -> None:
+    """验证关键节点三层审批标准：硬性必画穿透冷却、常规切图/DM提名受冷却、单局上限硬拦截。"""
+    char = generate_random_character("g1", RuleSystem.DND5E_LITE)
+    camp = CampaignState(
+        title="测试团",
+        rule_system=RuleSystem.DND5E_LITE,
+        turn_count=1,
+        world_state=WorldState(
+            scene_location="礼拜堂中殿",
+            visited_locations=["礼拜堂中殿"],
+            auto_cg_count=1,
+            last_cg_turn=0,
+        ),
+    )
+
+    # 1. 冷却期内（1 - 0 < 2），常规 DM 提名被冷却跳过
+    d_cool = evaluate_key_moment(
+        campaign=camp,
+        character=char,
+        patch=StatePatch(is_key_moment=True),
+        previous_location="礼拜堂中殿",
+        cooldown_turns=2,
+        max_auto_cg=8,
+    )
+    assert d_cool.should_draw is False
+
+    # 2. 冷却期内，高优先级大成功可穿透冷却
+    crit = DiceResult(
+        rule_system=RuleSystem.DND5E_LITE,
+        skill_or_stat="察觉",
+        expression="1d20+3",
+        rolls=[20],
+        total=23,
+        target=15,
+        outcome=CheckOutcome.CRITICAL_SUCCESS,
+        detail="大成功",
+    )
+    d_crit = evaluate_key_moment(
+        campaign=camp,
+        character=char,
+        dice_result=crit,
+        cooldown_turns=2,
+        max_auto_cg=8,
+    )
+    assert d_crit.should_draw is True and d_crit.high_priority is True
+
+    # 3. 冷却解除后（turn=3），首次抵达新地点通过审批；旧地点不重画
+    camp.turn_count = 3
+    camp.world_state.scene_location = "地下圣骨室"
+    d_loc = evaluate_key_moment(
+        campaign=camp,
+        character=char,
+        previous_location="礼拜堂中殿",
+        cooldown_turns=2,
+        max_auto_cg=8,
+    )
+    assert d_loc.should_draw is True and "地下圣骨室" in d_loc.reason
+
+    # 4. 达到单局硬上限（auto_cg_count >= max_auto_cg）全部拦截
+    camp.world_state.auto_cg_count = 8
+    d_cap = evaluate_key_moment(
+        campaign=camp,
+        character=char,
+        ended=True,
+        cooldown_turns=2,
+        max_auto_cg=8,
+    )
+    assert d_cap.should_draw is False
+
+
+@pytest.mark.asyncio
+async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
+    tmp_path: Path,
+) -> None:
+    """端到端测试：主角确认异步画立绘 + 群友直接设立绘 + 开团异步补图并自动带双立绘锁脸参考 + 手动 /trpg 画图。"""
+    storage = TrpgStorage(tmp_path / "img.db")
+    backend = FakeLlmBackend(
+        responses=[
+            json.dumps(
+                {
+                    "reaction": "沉没礼拜堂看起来真适合拍张 CG！",
+                    "proposed_actions": ["走近祭坛", "查看圣骨室", "搜索长椅"],
+                },
+                ensure_ascii=False,
+            )
+        ]
+    )
+    img_backend = FakeImageBackend(available=True)
+    messenger = FakeMessenger()
+    renderer = CharacterCardRenderer(output_dir=tmp_path / "renders")
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=renderer,
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            default_rule_system=RuleSystem.DND5E_LITE,
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=True,
+            enable_gpt_image=True,
+            cg_cooldown_turns=2,
+            max_auto_cg_per_campaign=8,
+        ),
+        image_backend=img_backend,
+        media_dir=tmp_path / "media",
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:60001"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+
+        # 1. 主角车卡确认 -> 自动后台异步绘制日系立绘并补发立绘与更新后角色卡
+        await orchestrator.create_random_character(umo, "dnd")
+        confirm = await orchestrator.confirm_character(umo)
+        assert "后台异步绘制主角日系半身立绘" in confirm.text
+        await asyncio.sleep(0.15)
+        protag = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+        assert protag is not None and protag.portrait_path and Path(protag.portrait_path).is_file()
+        assert any("立绘落成" in m[1].segments[0].sender for m in messenger.sent if m[1].segments)
+
+        # 2. 群友车队友卡并零成本直接上传自设图设为立绘 -> 随后入队不再重复耗额度生立绘
+        await orchestrator.create_user_random_character(umo, "u1", "张三", "dnd", "牧师")
+        set_res = await orchestrator.set_portrait_from_bytes(
+            umo,
+            is_protagonist=False,
+            user_id="u1",
+            user_name="张三",
+            raw_bytes=_make_sample_png_bytes((220, 140, 100)),
+        )
+        assert "专属立绘" in set_res.text
+        calls_before_join = len(img_backend.calls)
+        await orchestrator.join_party(umo, "u1", "张三")
+        await asyncio.sleep(0.1)
+        assert len(img_backend.calls) == calls_before_join  # 已有立绘，不重复生图
+
+        # 3. 开团 -> 序幕文字秒发，同时后台异步生成开团封面 CG 并携带「主角 + 张三」两张锁脸参考图
+        opened = await orchestrator.start_campaign(umo, "沉没礼拜堂")
+        assert "沉没礼拜堂的回声" in opened.text
+        await asyncio.sleep(0.15)
+        cg_call = img_backend.calls[-1]
+        assert len(cg_call["reference_paths"]) == 2
+        assert "偏日系" in str(cg_call["prompt"]) or "日系" in str(cg_call["prompt"])
+        assert any("实况关键 CG" in m[1].segments[0].sender for m in messenger.sent if m[1].segments)
+
+        # 4. 手动 /trpg 画图随时可用
+        manual = await orchestrator.draw_current_scene_command(umo, "第一人称仰视穹顶月光")
+        assert "已提交" in manual.text
+        await asyncio.sleep(0.15)
+        assert "第一人称仰视穹顶月光" in str(img_backend.calls[-1]["prompt"])
+    finally:
+        await orchestrator.shutdown()

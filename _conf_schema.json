@@ -114,6 +114,46 @@
     "default": "",
     "hint": "留空则自动探测插件目录、AstrBot 数据目录及系统内置中文字体（支持 .ttf / .otf / .ttc）。"
   },
+  "enable_gpt_image": {
+    "description": "启用 GPT 生图（角色立绘 + 关键节点实况 CG）",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，需在下方选择至少一个支持图片输出的 AstrBot Provider。主角确认、队友入队及关键节点将后台异步生成偏日系立绘与 CG。"
+  },
+  "image_provider_ids": {
+    "description": "GPT 生图 Provider 列表（按顺序回退）",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "直接复用 AstrBot 中已配置的支持图片输出 LLM Provider（无需重复填 Key），留空则不自动生图。",
+    "_special": "select_providers"
+  },
+  "image_request_timeout_seconds": {
+    "description": "单次 GPT 生图超时时间（秒）",
+    "type": "int",
+    "default": 120,
+    "minimum": 20,
+    "maximum": 300,
+    "hint": "异步生图任务最长等待秒数，超时静默降级，绝不阻塞跑团进度。"
+  },
+  "cg_cooldown_turns": {
+    "description": "常规关键节点 CG 最小间隔冷却（回合）",
+    "type": "int",
+    "default": 2,
+    "minimum": 0,
+    "maximum": 10,
+    "hint": "距上次自动生图不足该回合数时，普通切图/DM 提名会静默跳过；开团序幕、大成功/大失败、新队友合流、终局可穿透冷却。"
+  },
+  "max_auto_cg_per_campaign": {
+    "description": "单局自动场景 CG 数量硬上限（张）",
+    "type": "int",
+    "default": 8,
+    "minimum": 0,
+    "maximum": 50,
+    "hint": "防止长团自动生图超额消耗，达到上限后仅停止自动生图，手动 /trpg 画图 仍可随时使用；0 表示不限制。"
+  },
   "use_astrbot_persona": {
     "description": "主角自动关联 AstrBot 当前使用人格",
     "type": "bool",

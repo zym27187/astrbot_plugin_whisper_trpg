@@ -121,12 +121,16 @@ class TrpgStorage:
         """打开数据库连接并初始化表结构。"""
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(str(self._db_path))
-        self._conn.row_factory = aiosqlite.Row
-        await self._conn.execute("PRAGMA journal_mode=WAL;")
-        await self._conn.execute("PRAGMA foreign_keys=ON;")
-        await self._conn.executescript(_SCHEMA_SQL)
-        await self._migrate_schema()
-        await self._conn.commit()
+        try:
+            self._conn.row_factory = aiosqlite.Row
+            await self._conn.execute("PRAGMA journal_mode=WAL;")
+            await self._conn.execute("PRAGMA foreign_keys=ON;")
+            await self._conn.executescript(_SCHEMA_SQL)
+            await self._migrate_schema()
+            await self._conn.commit()
+        except Exception:
+            await self.close()
+            raise
 
     async def _migrate_schema(self) -> None:
         """幂等迁移旧版数据库表结构，确保线上存档零丢失平滑升级。"""

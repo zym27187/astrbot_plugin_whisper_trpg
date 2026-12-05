@@ -116,6 +116,7 @@ class CharacterSheet:
     persona_name: str = ""
     persona_prompt: str = ""
     scenario_adaptation: str = ""
+    portrait_path: str = ""
     hp: int = 12
     hp_max: int = 12
     san: int = 60
@@ -154,6 +155,7 @@ class CharacterSheet:
             "persona_name": self.persona_name,
             "persona_prompt": self.persona_prompt,
             "scenario_adaptation": self.scenario_adaptation,
+            "portrait_path": self.portrait_path,
             "hp": self.hp,
             "hp_max": self.hp_max,
             "san": self.san,
@@ -196,6 +198,7 @@ class CharacterSheet:
             persona_name=str(data.get("persona_name", "")),
             persona_prompt=str(data.get("persona_prompt", "")),
             scenario_adaptation=str(data.get("scenario_adaptation", "")),
+            portrait_path=str(data.get("portrait_path", "")),
             hp=int(data.get("hp", 10)),
             hp_max=int(data.get("hp_max", 10)),
             san=int(data.get("san", 50)),
@@ -369,6 +372,8 @@ class StatePatch:
     npc_updates: dict[str, str] = field(default_factory=dict)
     companion_patches: dict[str, dict[str, Any]] = field(default_factory=dict)
     suggested_actions: list[str] = field(default_factory=list)
+    is_key_moment: bool = False
+    cg_prompt_hint: str = ""
     campaign_ended: bool = False
     ending_type: str = ""
 
@@ -389,6 +394,8 @@ class StatePatch:
             "npc_updates": dict(self.npc_updates),
             "companion_patches": dict(self.companion_patches),
             "suggested_actions": list(self.suggested_actions),
+            "is_key_moment": self.is_key_moment,
+            "cg_prompt_hint": self.cg_prompt_hint,
             "campaign_ended": self.campaign_ended,
             "ending_type": self.ending_type,
         }
@@ -447,6 +454,8 @@ class StatePatch:
             npc_updates=npc_updates,
             companion_patches=companion_patches,
             suggested_actions=_safe_str_list(data.get("suggested_actions"))[:3],
+            is_key_moment=bool(data.get("is_key_moment", False)),
+            cg_prompt_hint=str(data.get("cg_prompt_hint", "")).strip()[:160],
             campaign_ended=bool(data.get("campaign_ended", False)),
             ending_type=str(data.get("ending_type", "")).strip(),
         )
@@ -464,6 +473,9 @@ class WorldState:
     npcs: dict[str, str] = field(default_factory=dict)
     suggested_actions: list[str] = field(default_factory=list)
     ending_summary: str = ""
+    visited_locations: list[str] = field(default_factory=list)
+    auto_cg_count: int = 0
+    last_cg_turn: int = -99
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -476,6 +488,9 @@ class WorldState:
             "npcs": dict(self.npcs),
             "suggested_actions": list(self.suggested_actions),
             "ending_summary": self.ending_summary,
+            "visited_locations": list(self.visited_locations),
+            "auto_cg_count": self.auto_cg_count,
+            "last_cg_turn": self.last_cg_turn,
         }
 
     @classmethod
@@ -492,6 +507,9 @@ class WorldState:
             npcs={str(k): str(v) for k, v in dict(data.get("npcs", {})).items()},
             suggested_actions=[str(x) for x in list(data.get("suggested_actions", []))],
             ending_summary=str(data.get("ending_summary", "")),
+            visited_locations=[str(x) for x in list(data.get("visited_locations", []))],
+            auto_cg_count=int(data.get("auto_cg_count", 0)),
+            last_cg_turn=int(data.get("last_cg_turn", -99)),
         )
 
 

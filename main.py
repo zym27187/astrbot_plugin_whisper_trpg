@@ -7,10 +7,11 @@ from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import At, Image, Node, Nodes, Plain
+from astrbot.api.message_components import At, Image, Node, Nodes, Plain, Reply
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .card_renderer import CharacterCardRenderer
+from .image_gen import AstrBotGptImageBackend, _download_bytes, _safe_b64decode
 from .llm_client import AstrBotLlmBackend, TrpgLlmService
 from .models import BotPersonaProfile, RuleSystem
 from .orchestrator import (
@@ -250,6 +251,23 @@ class WhisperTrpgPlugin(Star):
             ),
             suppress_default_chat=bool(config.get("suppress_default_chat", True)),
             enable_card_image=bool(config.get("enable_card_image", True)),
+            enable_gpt_image=bool(config.get("enable_gpt_image", False)),
+            cg_cooldown_turns=max(
+                0,
+                int(
+                    2
+                    if config.get("cg_cooldown_turns") is None
+                    else config.get("cg_cooldown_turns")
+                ),
+            ),
+            max_auto_cg_per_campaign=max(
+                0,
+                int(
+                    8
+                    if config.get("max_auto_cg_per_campaign") is None
+                    else config.get("max_auto_cg_per_campaign")
+                ),
+            ),
             summary_interval_turns=max(
                 2, int(config.get("summary_interval_turns", 5) or 5)
             ),
@@ -266,6 +284,12 @@ class WhisperTrpgPlugin(Star):
             context,
             override_persona_id=str(config.get("override_persona_id", "") or ""),
         )
+        raw_img_pids = config.get("image_provider_ids") or []
+        image_backend = AstrBotGptImageBackend(
+            context,
+            provider_ids=[str(x).strip() for x in raw_img_pids if str(x).strip()],
+            timeout_seconds=int(config.get("image_request_timeout_seconds", 120) or 120),
+        )
         self.orchestrator = TrpgOrchestrator(
             storage=storage,
             llm_service=llm_service,
@@ -278,6 +302,8 @@ class WhisperTrpgPlugin(Star):
             ),
             config=orch_cfg,
             persona_provider=persona_provider,
+            image_backend=image_backend,
+            media_dir=data_dir / "media",
         )
 
     async def initialize(self) -> None:
@@ -384,6 +410,49 @@ class WhisperTrpgPlugin(Star):
 
         return target_id, target_name, sender_name, cleaned
 
+    async def _extract_event_image_bytes(self, event: AstrMessageEvent) -> bytes | None:
+        """从当前消息或被引用消息中提取第一张图片的字节（供设立绘或参考图二创）。"""
+        current_imgs: list[Image] = []
+        reply_imgs: list[Image] = []
+        for seg in event.get_messages():
+            if isinstance(seg, Image):
+                current_imgs.append(seg)
+            elif isinstance(seg, Reply) and getattr(seg, "chain", None):
+                for sub in seg.chain:
+                    if isinstance(sub, Image):
+                        reply_imgs.append(sub)
+
+        for img_seg in current_imgs or reply_imgs:
+            source = str(getattr(img_seg, "url", "") or getattr(img_seg, "file", "") or "").strip()
+            if source.startswith("base64://"):
+                data = _safe_b64decode(source.removeprefix("base64://"))
+                if data:
+                    return data
+            elif source.startswith("data:image/") and "," in source:
+                data = _safe_b64decode(source.split(",", 1)[1])
+                if data:
+                    return data
+            elif source.startswith(("http://", "https://")):
+                data = await _download_bytes(source)
+                if data:
+                    return data
+            elif source.startswith("file:///"):
+                p = Path(source[8:])
+                if p.is_file():
+                    return p.read_bytes()
+            elif source and Path(source).is_file():
+                return Path(source).read_bytes()
+
+            converter = getattr(img_seg, "convert_to_file_path", None)
+            if callable(converter):
+                try:
+                    local = await converter()
+                    if local and Path(local).is_file():
+                        return Path(local).read_bytes()
+                except Exception:
+                    continue
+        return None
+
     def _build_manual_payload(self) -> ReplyPayload:
         """构建多分段《脑内低语 · 使用说明书》载荷，点开即可按章节阅读。"""
         return ReplyPayload(
@@ -420,7 +489,9 @@ class WhisperTrpgPlugin(Star):
                         "• `/trpg 车卡 向导` — 3 步交互车卡（第 2 步可回 `继承` 直接沿用当前人格）\n"
                         "• `/trpg 微调 <外貌/身份描述>` — 按模组需求手动微调服饰、外貌或身份\n"
                         "• `/trpg 车卡 确认` — 锁定草稿为主角卡\n"
-                        "• `/trpg 角色卡` — 查看当前主角档案与 Pillow 角色卡图片"
+                        "• `/trpg 角色卡` — 查看当前主角档案与 Pillow 角色卡图片\n"
+                        "• `/trpg 立绘 [补充描述]`（可附带参考图）— 生成或重画主角日系立绘\n"
+                        "• `/trpg 设主角立绘` + 附带/引用图片 — 零成本直接设置主角立绘"
                     ),
                 ),
                 ForwardSegment(
@@ -430,14 +501,16 @@ class WhisperTrpgPlugin(Star):
                         "• `/trpg 队友卡 [@群友] 随机 [规则] [职业]`（别名 `/trpg 我的卡`）\n"
                         "• `/trpg 队友卡 [@群友] 定制 <设定描述>` — 定制队友卡\n"
                         "• `/trpg 队友卡 [@群友]` — 查看自己或对方队友卡面\n"
-                        "• `/trpg 入队 [@群友]` — 开团前直接同行；开团中登记候补，下回合由 DM 安排剧情合流\n"
+                        "• `/trpg 队友立绘 [@群友] [补充描述]`（可附带参考图）— 生成/重画队友日系立绘\n"
+                        "• `/trpg 设立绘 [@群友]` + 附带/引用图片 — 零成本直接设置队友自设图立绘\n"
+                        "• `/trpg 入队 [@群友]` — 开团前直接同行（自动异步生成立绘）；开团中登记候补，下回合由 DM 剧情合流\n"
                         "• `/trpg 离队 [@群友]` — 开团前直接退队；开团中由 DM 安排体面退场\n"
                         "• `/trpg 队伍` — 查看全队血量/AC/SAN/状态与人数上限\n"
                         "• `/trpg 锁队` / `/trpg 解锁` — 管理员控制是否允许中途入队"
                     ),
                 ),
                 ForwardSegment(
-                    sender="🌀 5/5 · 实况干预、超时自动与团控",
+                    sender="🌀 5/5 · 实况干预、关键节点 CG 与团控",
                     text=(
                         "【每回合互动方式】\n"
                         "• `/w 1~3`（或 `/w 选1`）— 选择主角拟定的预设行动\n"
@@ -446,7 +519,9 @@ class WhisperTrpgPlugin(Star):
                         "  · 未入队群友发言作为主角的脑内低语参谋团\n"
                         "• 无人干预超过倒计时（默认 120 秒）主角将自主择一推进（连续 3 回合自动熔断防空转）\n"
                         "• `/trpg 立即行动` — 提前结算低语；无低语时让主角立刻自主走下一步\n\n"
-                        "【团务管理与常用指令】\n"
+                        "【日系实况 CG 与团务管理】\n"
+                        "• 开启 GPT 生图后，开团序幕/大成功/大失败/新地点/新队友合流/终局与 DM 提名将后台异步补发日系 CG（自动锁脸参考立绘）\n"
+                        "• `/trpg 画图 [视角补充]` — 随时手动为当前场景补画一张日系剧场 CG\n"
                         "• `/trpg 状态` / `/trpg 模组` / `/trpg 战报` / `/trpg 回溯`（撤回上回合）\n"
                         "• `/trpg 暂停` / `/trpg 继续` / `/trpg 结束`（管理员）/ `/trpg 解绑`（管理员）\n"
                         "• 随时发 `/trpg 使用说明` 或 `/跑团说明` 呼出本手册"
@@ -530,6 +605,59 @@ class WhisperTrpgPlugin(Star):
 
         if sub in ("微调", "tweak", "adapt"):
             payload = await self.orchestrator.tweak_character(umo, rest)
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("立绘", "主角立绘", "portrait"):
+            ref_bytes = await self._extract_event_image_bytes(event)
+            payload = await self.orchestrator.request_portrait_command(
+                umo,
+                is_protagonist=True,
+                extra_hint=rest,
+                reference_bytes=ref_bytes,
+            )
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("设主角立绘", "设置主角立绘"):
+            img_bytes = await self._extract_event_image_bytes(event)
+            payload = await self.orchestrator.set_portrait_from_bytes(
+                umo,
+                is_protagonist=True,
+                raw_bytes=img_bytes,
+            )
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("队友立绘", "我的立绘"):
+            target_id, target_name, _, cleaned_rest = self._resolve_target_member(event, rest)
+            ref_bytes = await self._extract_event_image_bytes(event)
+            payload = await self.orchestrator.request_portrait_command(
+                umo,
+                is_protagonist=False,
+                user_id=target_id,
+                user_name=target_name,
+                extra_hint=cleaned_rest,
+                reference_bytes=ref_bytes,
+            )
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("设立绘", "设置立绘", "上传立绘"):
+            target_id, target_name, _, _ = self._resolve_target_member(event, rest)
+            img_bytes = await self._extract_event_image_bytes(event)
+            payload = await self.orchestrator.set_portrait_from_bytes(
+                umo,
+                is_protagonist=False,
+                user_id=target_id,
+                user_name=target_name,
+                raw_bytes=img_bytes,
+            )
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("画图", "插画", "cg", "看一眼", "draw"):
+            payload = await self.orchestrator.draw_current_scene_command(umo, extra_hint=rest)
             yield self._build_event_result(event, payload)
             return
 
