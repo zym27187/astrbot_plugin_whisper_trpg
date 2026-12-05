@@ -1488,7 +1488,7 @@ class TrpgOrchestrator:
                         "锁定规则后再车队友卡！"
                     )
                 )
-            rule_system, scenario_title, _, _ = ctx
+            rule_system, scenario_title, scenario_summary, opening_scene = ctx
             await self._storage.archive_characters_by_status(
                 group_umo,
                 CharacterStatus.ACTIVE,
@@ -1505,7 +1505,12 @@ class TrpgOrchestrator:
             sheet.owner_user_id = user_id
             sheet.owner_name = user_name or user_id
             sheet.status = CharacterStatus.ACTIVE
-            # 随行队友不套用主角专属的“脑内低语”设定
+            # 随行队友兜底基础设定（不套用主角专属的“脑内低语”，并确保外貌不为空）
+            lead_gear = sheet.inventory[0] if sheet.inventory else "行囊"
+            sheet.appearance = (
+                f"约{sheet.age}岁的{sheet.race}{sheet.occupation}，神态利落，身着便于长途跋涉的旅装，"
+                f"随身携带着{lead_gear}与冒险行囊。"
+            )
             sheet.background = (
                 f"与主角结伴踏入《{scenario_title}》的{sheet.race}{sheet.occupation}，"
                 "带着各自的执念与本领，在险境中彼此照应。"
@@ -1514,6 +1519,63 @@ class TrpgOrchestrator:
                 "并肩协同直觉" if t in ("异界低语契约", "脑内杂音共鸣体") else t
                 for t in sheet.traits
             ]
+
+            # 调用 LLM 按本局模组世界观与已掷出底盘润色队友外貌、性格、背景、特质与装备
+            enrich_error: str | None = None
+            try:
+                enriched = await self._llm.enrich_random_companion(
+                    umo=group_umo,
+                    rule_system=rule_system,
+                    race=sheet.race,
+                    occupation=sheet.occupation,
+                    age=sheet.age,
+                    attributes=sheet.attributes,
+                    skills=sheet.skills,
+                    base_inventory=sheet.inventory,
+                    owner_name=sheet.owner_name,
+                    scenario_title=scenario_title,
+                    scenario_summary=scenario_summary,
+                    opening_scene=opening_scene,
+                )
+                if not enriched:
+                    enrich_error = "模型未返回有效 JSON 格式的队友设定"
+            except Exception as exc:
+                enrich_error = format_llm_error(exc)
+                logger.warning("随机队友卡 LLM 润色失败（%s），降级使用基础模板", enrich_error)
+                enriched = {}
+
+            if enriched:
+                if enriched.get("name"):
+                    sheet.name = str(enriched["name"]).strip()[:20]
+                if enriched.get("occupation"):
+                    sheet.occupation = str(enriched["occupation"]).strip()[:20]
+                if enriched.get("appearance"):
+                    sheet.appearance = str(enriched["appearance"]).strip()[:180]
+                if enriched.get("personality"):
+                    sheet.personality = str(enriched["personality"]).strip()[:100]
+                if enriched.get("background"):
+                    sheet.background = str(enriched["background"]).strip()[:240]
+                raw_traits = enriched.get("traits")
+                if isinstance(raw_traits, list) and raw_traits:
+                    sheet.traits = [str(x).strip()[:24] for x in raw_traits if str(x).strip()][:3]
+                    if sheet.rule_system == RuleSystem.FREEFORM:
+                        sheet.skills = dict.fromkeys(sheet.traits, 2)
+                raw_flaws = enriched.get("flaws")
+                if isinstance(raw_flaws, list) and raw_flaws:
+                    cleaned_flaws: list[str] = []
+                    for x in raw_flaws:
+                        item = str(x).strip()
+                        for prefix in ("弱点·", "弱点：", "弱点:", "弱点 "):
+                            if item.startswith(prefix):
+                                item = item[len(prefix) :].strip()
+                        if item:
+                            cleaned_flaws.append(item[:24])
+                    if cleaned_flaws:
+                        sheet.flaws = cleaned_flaws[:2]
+                raw_items = enriched.get("inventory")
+                if isinstance(raw_items, list) and raw_items:
+                    sheet.inventory = [str(x).strip()[:24] for x in raw_items if str(x).strip()][:6]
+
             sheet = await self._storage.save_character(sheet)
 
             # 若该群友已在开团前集结队列，同步刷新其绑定角色卡 ID
@@ -1535,7 +1597,13 @@ class TrpgOrchestrator:
                 if operator_name and operator_name != sheet.owner_name
                 else f"🎲 [{sheet.owner_name}] 的《{scenario_title}》队友角色卡已生成："
             )
+            warning_prefix = (
+                f"⚠️ 队友外貌与背景润色失败（{enrich_error}），已使用基础模板兜底，可用 `/trpg 队友卡 定制 <描述>` 进一步定制。\n\n"
+                if enrich_error
+                else ""
+            )
             header = (
+                f"{warning_prefix}"
                 f"{by_prefix}{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
                 "发送 `/trpg 入队`（或 `/trpg 入队 @TA`）即可作为随行队友加入当前冒险小队。"
             )

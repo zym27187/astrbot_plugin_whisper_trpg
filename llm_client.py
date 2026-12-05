@@ -659,6 +659,85 @@ class TrpgLlmService:
         )
         return parsed or {}
 
+    async def enrich_random_companion(
+        self,
+        *,
+        umo: str,
+        rule_system: RuleSystem,
+        race: str,
+        occupation: str,
+        age: int,
+        attributes: dict[str, int],
+        skills: dict[str, int],
+        base_inventory: list[str],
+        owner_name: str = "",
+        scenario_title: str = "",
+        scenario_summary: str = "",
+        opening_scene: str = "",
+    ) -> dict[str, Any]:
+        """为真随机掷出的群友队友底盘生成丰满、贴合本局模组世界观的外貌、性格、背景、特质与装备。"""
+        localization_guide = _build_rule_localization_guide(rule_system)
+        scenario_rule = (
+            "5. 【贴合本局模组】请让该队友的外貌着装（含气候/时代细节）、来历背景与同行契机天然融入本局模组世界观，且严禁剧透未知幕后真相。\n"
+            if scenario_title.strip()
+            else ""
+        )
+        system_prompt = (
+            "你是资深 TRPG 车卡与角色塑造顾问。系统已通过真随机骰子为一名【群友操控的独立随行队友】掷出了种族、职业、属性与核心技能。\n"
+            f"当前规则：{rule_system_label(rule_system)}。\n\n"
+            f"{localization_guide}\n"
+            "4.5 【独立随行队友与底盘一致性铁律】\n"
+            "   - 这是与主角并肩同行的独立冒险同伴，【绝对不要】写主角专属的“脑内低语/耳畔神秘声音”伏笔！\n"
+            "   - 必须严格忠于已掷出的种族（如龙裔鳞片、精灵尖耳、矮人须发、提夫林弯角等）、基础职业与核心技能体系，"
+            "绝不可把游侠写成法师或把矮人写成人类；可在原职业基础上给个贴合风格的简短职业雅称（12字以内）。\n"
+            "   - 请起一个契合当前世界观与种族的鲜活名字（不要直接照搬操控者网名，也尽量避开“伊蕾娜/艾琳/莉莉丝”这类烂大街高频默认名）；"
+            "可将操控者昵称里的有趣气质化作性格或小习惯彩蛋。\n"
+            f"{scenario_rule}\n"
+            "严格只输出一个 JSON 对象：\n"
+            "- name: 契合该世界观与种族的鲜活角色名（2~8字）\n"
+            "- occupation: 契合已掷出职业底盘与模组的本土化职业/身份（12字以内）\n"
+            "- appearance: 55~130字生动具体的外貌与着装描写（鲜明刻画种族特征、神态、衣着材质与职业装备，贴合当前模组气候与时代）\n"
+            "- personality: 一句话鲜活有戏味的性格与处事风格（贴合当前规则世界观，无网络热梗）\n"
+            "- background: 65~135字贴合当前模组的背景故事（交代来历与前往此地/与主角同行的契机，严禁写“脑内低语”或“群友”）\n"
+            "- traits: 2~3个贴合该职业与人物特性的特质短语列表\n"
+            "- flaws: 1~2个有趣且贴合人设的弱点短语列表（不要带“弱点·”前缀）\n"
+            "- inventory: 3~5件符合已掷出职业与本局模组的随身物品列表（保留或化用基础装备，可加 1 件有故事感的小物件）"
+        )
+        attr_text = "、".join(f"{k}={v}" for k, v in attributes.items())
+        top_sk = sorted(skills.items(), key=lambda x: x[1], reverse=True)[:8]
+        sk_text = "、".join(f"{k}({v})" for k, v in top_sk)
+        sc_lines: list[str] = []
+        if scenario_title.strip():
+            sc_lines.append(f"模组标题：《{scenario_title.strip()}》")
+        if scenario_summary.strip():
+            sc_lines.append(f"模组简介：{scenario_summary.strip()[:300]}")
+        if opening_scene.strip():
+            sc_lines.append(f"开场氛围参考：{opening_scene.strip()[:260]}")
+        scenario_block = (
+            "\n\n【本局已选模组背景】\n" + "\n".join(sc_lines) if sc_lines else ""
+        )
+        owner_hint = (
+            f"\n操控者群昵称（仅可作为轻微性格彩蛋灵感，不必照抄作角色名）：{owner_name}"
+            if owner_name.strip()
+            else ""
+        )
+        user_prompt = (
+            f"【已真随机掷出的队友规则底盘（请严格围绕此种族、职业与技能塑造）】\n"
+            f"种族：{race}｜基础职业：{occupation}｜年龄：{age}岁\n"
+            f"基础属性：{attr_text}\n"
+            f"核心技能：{sk_text}\n"
+            f"职业默认参考装备：{'、'.join(base_inventory)}"
+            f"{owner_hint}"
+            f"{scenario_block}"
+        )
+        parsed, _ = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return parsed or {}
+
     async def apply_scenario_mutator(
         self,
         *,

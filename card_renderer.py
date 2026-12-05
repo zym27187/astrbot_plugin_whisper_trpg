@@ -691,7 +691,12 @@ class CharacterCardRenderer:
             outline=theme.border,
             width=1,
         )
-        draw.text((pad + 24, y + 16), "主角形象与档案备注", fill=theme.accent, font=f_section)
+        footer_title = (
+            "队友形象与档案备注"
+            if character.role_type == CharacterRole.COMPANION
+            else "主角形象与档案备注"
+        )
+        draw.text((pad + 24, y + 16), footer_title, fill=theme.accent, font=f_section)
         by = y + 54
         for line in appearance_lines:
             draw.text((pad + 24, by), line, fill=theme.accent, font=f_body)

@@ -787,7 +787,9 @@ async def test_companion_party_lifecycle_check_assist_cap_and_rollback(
     storage = TrpgStorage(tmp_path / "party.db")
     backend = FakeLlmBackend(
         responses=[
-            # 0. 开团序幕：POV 生成预设行动（已携带队友张三）
+            # 0a. 开团前队友张三随机车卡 LLM 润色
+            json.dumps({"name": "张三", "appearance": "精干的游荡者，身穿暗灰轻皮甲。"}, ensure_ascii=False),
+            # 0b. 开团序幕：POV 生成预设行动（已携带队友张三）
             json.dumps(
                 {
                     "reaction": "还好有张三同行，这座沉没礼拜堂看起来阴森得很。",
@@ -799,6 +801,9 @@ async def test_companion_party_lifecycle_check_assist_cap_and_rollback(
                 },
                 ensure_ascii=False,
             ),
+            # 0c. 中途队友李四与王五随机车卡 LLM 润色
+            json.dumps({"name": "李四", "appearance": "手执圣徽的牧师，披深蓝斗篷。"}, ensure_ascii=False),
+            json.dumps({"name": "王五", "appearance": "背负圆盾的战士，身披链甲衫。"}, ensure_ascii=False),
             # 1. 第 1 回合：POV 整合在队队友张三的亲自配合 + 围观群友王五的脑内低语
             json.dumps(
                 {
@@ -1129,13 +1134,16 @@ async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
     storage = TrpgStorage(tmp_path / "img.db")
     backend = FakeLlmBackend(
         responses=[
+            # 队友张三随机车卡 LLM 润色
+            json.dumps({"name": "张三", "appearance": "披挂鳞甲、手持战锤与圣徽的年轻牧师。"}, ensure_ascii=False),
+            # 开团序幕 POV 预设行动
             json.dumps(
                 {
                     "reaction": "沉没礼拜堂看起来真适合拍张 CG！",
                     "proposed_actions": ["走近祭坛", "查看圣骨室", "搜索长椅"],
                 },
                 ensure_ascii=False,
-            )
+            ),
         ]
     )
     img_backend = FakeImageBackend(available=True)
@@ -1582,8 +1590,12 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
     storage = TrpgStorage(tmp_path / "one_card.db")
     backend = FakeLlmBackend(
         responses=[
+            # 局 1 队友张三随机车卡润色
+            json.dumps({"name": "张三", "appearance": "身披厚毛皮斗篷的寒北游侠。"}, ensure_ascii=False),
             # 局 1（强制结团）战报
             "第一局《星夜庭》完美收官。",
+            # 局 2 队友李四随机车卡润色
+            json.dumps({"name": "李四", "appearance": "身着防水海旅长袍的牧师。"}, ensure_ascii=False),
             # 局 2（自然完结）第 1 回合 DM 判定直接触发 campaign_ended=True
             json.dumps(
                 {
@@ -1689,10 +1701,25 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_companion_card_prompt_isolation_and_no_whisper_leak(tmp_path: Path) -> None:
-    """验证随机与定制队友卡不泄露主角专属脑内低语设定，也不带硬编码撞衫穿搭示例。"""
+    """验证随机与定制队友卡均带丰满外貌与模组背景、不泄露主角脑内低语、不含撞衫示例，且润色失败时优雅兜底。"""
     storage = TrpgStorage(tmp_path / "comp_iso.db")
     backend = FakeLlmBackend(
         responses=[
+            # 1. 随机队友卡 LLM 世界观润色返回
+            json.dumps(
+                {
+                    "name": "霜鳞·阿克",
+                    "occupation": "寒北游侠",
+                    "appearance": "青灰鳞片泛着寒霜光泽的年轻龙裔，裹着厚重灰狼皮披风与深褐镶钉皮甲，背负桦木长弓，眼角总挂着没睡饱似的懒散倦意。",
+                    "personality": "嘴上念叨着想找个暖炉补觉，真遇上雪地异动却比谁都警觉利落。",
+                    "background": "常年在寒北荒原替商队探路的龙裔猎手，听说星夜庭重现后专程赶到流星镇，打算顺道寻回失落的古兽图谱。",
+                    "traits": ["雪原追踪老手", "直觉敏锐"],
+                    "flaws": ["弱点·重度起床气", "见不得浪费好箭"],
+                    "inventory": ["桦木长弓与箭袋", "短剑", "狼皮披风", "猎人捕兽夹", "热酒扁壶"],
+                },
+                ensure_ascii=False,
+            ),
+            # 2. 定制队友卡 LLM 返回
             json.dumps(
                 {
                     "name": "铁砧",
@@ -1708,7 +1735,9 @@ async def test_companion_card_prompt_isolation_and_no_whisper_leak(tmp_path: Pat
                     "inventory": ["战锤", "锻炉圣徽", "链甲", "麦酒壶"],
                 },
                 ensure_ascii=False,
-            )
+            ),
+            # 3. 第三位队友随机车卡时模拟 LLM 返回空对象，测试兜底外貌与提示
+            "{}",
         ]
     )
     orchestrator = TrpgOrchestrator(
@@ -1730,9 +1759,15 @@ async def test_companion_card_prompt_isolation_and_no_whisper_leak(tmp_path: Pat
         await orchestrator.bind_group(umo, "admin")
         await orchestrator.select_scenario(umo, "星夜庭")
 
-        # 1. 随机队友卡不调用 LLM，且不含主角专属脑内低语
-        await orchestrator.create_user_random_character(umo, "u1", "我都还没睡饱")
-        assert len(backend.calls) == 0
+        # 1. 随机队友卡自动调用 LLM 润色，产出完整外貌、世界观姓名、背景与清洗后弱点，不含主角脑内低语
+        await orchestrator.create_user_random_character(umo, "u1", "我都还没睡饱", occupation_hint="游侠")
+        assert len(backend.calls) == 1
+        rand_sys = backend.calls[0]["system_prompt"]
+        rand_usr = backend.calls[0]["user_prompt"]
+        assert "绝对不要】写主角专属的“脑内低语" in rand_sys
+        assert "基础职业：游侠" in rand_usr
+        assert "冷寂秘林星夜庭" in rand_usr
+
         comp_rand = await storage.get_latest_character(
             umo,
             CharacterStatus.ACTIVE,
@@ -1740,17 +1775,32 @@ async def test_companion_card_prompt_isolation_and_no_whisper_leak(tmp_path: Pat
             owner_user_id="u1",
         )
         assert comp_rand is not None
+        assert comp_rand.name == "霜鳞·阿克"
+        assert "狼皮披风" in comp_rand.appearance
         assert "低语" not in comp_rand.background
-        assert "异界低语契约" not in comp_rand.traits
+        assert comp_rand.flaws == ["重度起床气", "见不得浪费好箭"]
 
         # 2. 定制队友卡明确标示独立队友身份，不含主角低语要求或固定穿搭撞衫示例
         await orchestrator.create_user_custom_character(
             umo, "u2", "老王", "扛着大锤的矮人牧师"
         )
-        assert len(backend.calls) == 1
-        sys_prompt = backend.calls[0]["system_prompt"]
+        assert len(backend.calls) == 2
+        sys_prompt = backend.calls[1]["system_prompt"]
         assert "群友操控的独立随行队友" in sys_prompt
         assert "不要】给队友写“脑内低语" in sys_prompt
         assert "墨黑兜帽旅袍" not in sys_prompt
+
+        # 3. 润色失败时优雅降级：有明确提示且兜底外貌不为空、无脑内低语
+        fallback_res = await orchestrator.create_user_random_character(umo, "u3", "路人丙")
+        assert "队友外貌与背景润色失败" in fallback_res.text
+        comp_fb = await storage.get_latest_character(
+            umo,
+            CharacterStatus.ACTIVE,
+            role_type=comp_rand.role_type,
+            owner_user_id="u3",
+        )
+        assert comp_fb is not None
+        assert comp_fb.appearance.strip() != ""
+        assert "低语" not in comp_fb.background
     finally:
         await orchestrator.shutdown()
