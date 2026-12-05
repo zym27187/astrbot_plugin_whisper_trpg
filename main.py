@@ -552,6 +552,7 @@ class WhisperTrpgPlugin(Star):
                         "单团全局上限 5 人（1 主角 + 最多 4 位群友队友，受模组推荐人数适配），选团后或开团中均可车队友卡，支持 `@其他群友` 代操作：\n"
                         "• `/trpg 队友卡 [@群友] 随机 [职业]`（别名 `/trpg 我的卡`，自动锁定本局规则）\n"
                         "• `/trpg 队友卡 [@群友] 定制 <设定描述>` — 按本局模组定制队友卡\n"
+                        "• `/trpg 队友卡 [@群友] 改名 <新名字>`（别名 `/trpg 队友改名`）— 修改队友角色名，保留属性与立绘\n"
                         "• `/trpg 队友卡 [@群友]` — 查看自己或对方队友卡面\n"
                         "• `/trpg 队友立绘 [@群友] [补充描述]` / `/trpg 设立绘 [@群友]` + 附带图片 — 绘制或上传队友立绘\n"
                         "• `/trpg 入队 [@群友]` — 开团前直接集结；开团中登记候补，下回合由 DM 剧情合流\n"
@@ -572,6 +573,7 @@ class WhisperTrpgPlugin(Star):
                         "• `/trpg 立即行动` — 提前结算低语；无低语时让主角立刻自主走下一步\n\n"
                         "【日系实况 CG 与团务管理】\n"
                         "• `/trpg 画图 [视角补充]` — 随时手动为当前场景补画一张日系剧场 CG\n"
+                        "• `/trpg 梗概`（别名 `进度` / `前情提要`）— 一分钟零剧透前情提要与跟团指引\n"
                         "• `/trpg 状态` / `/trpg 模组` / `/trpg 战报` / `/trpg 回溯`（撤回上回合）\n"
                         "• `/trpg 暂停` / `/trpg 继续` / `/trpg 结束`（管理员）/ `/trpg 解绑`（管理员）\n"
                         "• 随时发 `/trpg 使用说明` 或 `/跑团说明` 呼出本手册"
@@ -725,6 +727,18 @@ class WhisperTrpgPlugin(Star):
                 rest=cleaned_rest,
             )
 
+        if sub in ("队友改名", "改队友名"):
+            target_id, target_name, operator_name, cleaned_rest = (
+                self._resolve_target_member(event, rest)
+            )
+            return await self.orchestrator.rename_user_character(
+                umo,
+                user_id=target_id,
+                user_name=target_name,
+                new_name=cleaned_rest,
+                operator_name=operator_name,
+            )
+
         if sub in ("入队", "加入", "join"):
             target_id, target_name, operator_name, _ = self._resolve_target_member(
                 event, rest
@@ -766,6 +780,9 @@ class WhisperTrpgPlugin(Star):
 
         if sub in ("状态", "status", "info"):
             return await self.orchestrator.get_status_payload(umo)
+
+        if sub in ("梗概", "进度", "前情", "前情提要", "剧情", "剧情梗概", "摘要", "summary", "brief"):
+            return await self.orchestrator.get_progress_brief_payload(umo)
 
         if sub in ("暂停", "pause"):
             return await self.orchestrator.pause_campaign(umo)
@@ -935,6 +952,15 @@ class WhisperTrpgPlugin(Star):
                 user_name=user_name,
                 description=desc,
                 rule_text=rule_arg,
+                operator_name=operator_name,
+            )
+
+        if action in ("改名", "重命名", "rename"):
+            return await self.orchestrator.rename_user_character(
+                group_umo,
+                user_id=user_id,
+                user_name=user_name,
+                new_name=body,
                 operator_name=operator_name,
             )
 

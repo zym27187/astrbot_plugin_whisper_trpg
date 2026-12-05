@@ -1838,3 +1838,269 @@ async def test_companion_card_prompt_isolation_and_no_whisper_leak(tmp_path: Pat
         assert "霜鳞·阿克" in rejoin.text and "冒险集结小队" in rejoin.text
     finally:
         await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_companion_rename_preserves_state_and_guards_conflicts(tmp_path: Path) -> None:
+    """验证队友卡改名保留立绘/属性/入队状态、同步待结算发言缓存，并拦截止损重名与结算期改名。"""
+    storage = TrpgStorage(tmp_path / "rename.db")
+    backend = FakeLlmBackend(
+        [
+            # u1 随机队友卡润色
+            json.dumps(
+                {
+                    "name": "旧名甲",
+                    "occupation": "林地游侠",
+                    "appearance": "身着粗麻斗篷的年轻游侠。",
+                    "personality": "沉稳寡言",
+                    "background": "常年在边境巡林的猎手。",
+                    "traits": ["追踪老手"],
+                    "flaws": ["怕黑"],
+                    "inventory": ["短弓"],
+                },
+                ensure_ascii=False,
+            ),
+            # u2 随机队友卡润色
+            json.dumps(
+                {
+                    "name": "铁砧",
+                    "occupation": "矮人盾卫",
+                    "appearance": "留着编辫胡须的矮人战士。",
+                    "personality": "护短倔强",
+                    "background": "离开锻炉寻找失踪商队的盾卫。",
+                    "traits": ["不动如山"],
+                    "flaws": ["嗜酒"],
+                    "inventory": ["塔盾"],
+                },
+                ensure_ascii=False,
+            ),
+            # 开团建议行动（dm_only）
+            json.dumps(
+                {
+                    "pov_reaction": "夜风吹过古树。",
+                    "suggested_actions": ["探查石碑", "点燃火把", "原地戒备"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            whisper_collect_seconds=60,
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:77802"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        await orchestrator.select_scenario(umo, "星夜庭")
+        await orchestrator.create_random_character(umo)
+        await orchestrator.confirm_character(umo)
+        protag = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+        assert protag is not None
+
+        # 创建两位队友并给 u1 上传立绘
+        await orchestrator.create_user_random_character(umo, "u1", "玩家一")
+        await orchestrator.create_user_random_character(umo, "u2", "玩家二")
+        portrait_res = await orchestrator.set_portrait_from_bytes(
+            umo, is_protagonist=False, user_id="u1", user_name="玩家一", raw_bytes=_make_sample_png_bytes()
+        )
+        assert "已将上传图片设为【旧名甲】的专属立绘" in portrait_res.text
+
+        await orchestrator.join_party(umo, "u1", "玩家一")
+        await orchestrator.join_party(umo, "u2", "玩家二")
+
+        # 边界校验：空名 / 超长名 / 重名（主角或队友）/ 同名
+        assert "请附上新的队友名字" in (await orchestrator.rename_user_character(umo, "u1", "玩家一", "   ")).text
+        assert "最长支持 20 个字" in (await orchestrator.rename_user_character(umo, "u1", "玩家一", "一" * 21)).text
+        assert "无需修改" in (await orchestrator.rename_user_character(umo, "u1", "玩家一", "旧名甲")).text
+        assert "队内已存在" in (await orchestrator.rename_user_character(umo, "u1", "玩家一", "铁砧")).text
+        assert "队内已存在" in (await orchestrator.rename_user_character(umo, "u1", "玩家一", protag.name)).text
+
+        # 开团后测试：先在 COLLECTING 阶段发行动，再改名
+        await orchestrator.start_campaign(umo)
+        await orchestrator.submit_whisper(umo, "u1", "玩家一", "我先搭箭警戒树冠")
+        assert orchestrator._pending_whispers[umo]["u1"].character_name == "旧名甲"
+
+        rename_res = await orchestrator.rename_user_character(
+            umo, "u1", "玩家一", "林野", operator_name="管理员"
+        )
+        assert "改名为【林野】（原名：旧名甲）" in rename_res.text
+        assert "[管理员] 已帮 [玩家一]" in rename_res.text
+
+        # 校验数据库字段、立绘与待结算缓存均同步，且主角名未变
+        protag_after = await storage.get_character_by_id(int(protag.id or 0))
+        assert protag_after is not None and protag_after.name == protag.name
+
+        comp_after = await storage.get_latest_character(
+            umo,
+            CharacterStatus.ACTIVE,
+            role_type=protag.role_type.__class__.COMPANION,
+            owner_user_id="u1",
+        )
+        assert comp_after is not None
+        assert comp_after.name == "林野"
+        assert comp_after.portrait_path and Path(comp_after.portrait_path).is_file()
+        assert orchestrator._pending_whispers[umo]["u1"].character_name == "林野"
+
+        # 结算期（RESOLVING）拒绝改名
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        camp.phase = CampaignPhase.RESOLVING
+        await storage.save_campaign(camp)
+        blocked = await orchestrator.rename_user_character(umo, "u1", "玩家一", "新名字")
+        assert "正在 DM 结算中" in blocked.text
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_progress_brief_no_spoiler_cache_and_fallback(tmp_path: Path) -> None:
+    """验证跑团进度梗概支持筹备期/第0回合/进行中零剧透/缓存/改名失效/失败降级与结团提示。"""
+    storage = TrpgStorage(tmp_path / "brief.db")
+    backend = FakeLlmBackend(
+        [
+            # u1 随机队友卡润色
+            json.dumps(
+                {
+                    "name": "艾拉",
+                    "occupation": "星语学徒",
+                    "appearance": "披着星纹短披风的学徒。",
+                    "personality": "好奇心旺盛",
+                    "background": "随行记录古碑铭文的学徒。",
+                    "traits": ["博闻强识"],
+                    "flaws": ["容易走神"],
+                    "inventory": ["星图笔记"],
+                },
+                ensure_ascii=False,
+            ),
+            # 第 1 回合 DM 直接结算（dm_only 下若 state_patch 自带 suggested_actions 则不再额外调用预设行动）
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你们沿着石阶走近古碑，发现裂纹里渗出幽蓝星尘，石碑底座刻着『第七星门尚未闭合』。",
+                    "state_patch": {
+                        "scene_title": "星尘石碑前",
+                        "scene_location": "星夜庭外阶",
+                        "add_clues": ["石碑铭文：第七星门尚未闭合"],
+                        "npc_updates": {"向导老莫": "神色紧张，似乎隐瞒了旧事"},
+                        "suggested_actions": ["追问向导老莫", "触碰星尘裂纹", "绕去后殿"],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # 第一次梗概生成
+            "此前小队踏入星夜庭外阶，调查古碑时发现裂纹渗出幽蓝星尘与『第七星门尚未闭合』的铭文，向导老莫也露出异样神色。目前众人正立于石碑前，需决定追问向导或继续深入。",
+            # 队友改名后刷新梗概
+            "此前小队与改名为星岚的队友一起调查星夜庭古碑，发现了第七星门铭文与可疑向导。",
+            # 结团战报
+            "这是一场精彩的星夜庭冒险。",
+        ]
+    )
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            whisper_collect_seconds=60,
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:77803"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        # 1. 未选团时提示
+        empty_brief = await orchestrator.get_progress_brief_payload(umo)
+        assert "尚未开团" in empty_brief.text
+
+        # 2. 筹备期返回筹备梗概
+        await orchestrator.select_scenario(umo, "星夜庭")
+        await orchestrator.create_random_character(umo)
+        await orchestrator.confirm_character(umo)
+        await orchestrator.create_user_random_character(umo, "u1", "小星")
+        await orchestrator.join_party(umo, "u1", "小星")
+        prep_brief = await orchestrator.get_progress_brief_payload(umo)
+        assert prep_brief.segments and "筹备梗概" in prep_brief.segments[0].sender
+        assert "艾拉" in prep_brief.segments[0].text
+
+        # 3. 刚开团第 0 回合不额外调用 LLM
+        await orchestrator.start_campaign(umo)
+        calls_before_r0 = len(backend.calls)
+        r0_brief = await orchestrator.get_progress_brief_payload(umo)
+        assert len(backend.calls) == calls_before_r0
+        assert len(r0_brief.segments) == 2
+        assert "冒险刚刚开场" in r0_brief.segments[0].text
+        assert "当前可选方向" in r0_brief.segments[1].text
+        assert "/w 1~3" in r0_brief.segments[1].text
+
+        # 注入一条绝对机密到 scenario_secret，用于校验零剧透
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        camp.scenario_secret["ultra_secret_truth"] = "SECRET_BOSS_TOKEN_999"
+        await storage.save_campaign(camp)
+
+        # 4. 推进第 1 回合后调用进度梗概
+        await orchestrator.submit_whisper(umo, "u1", "小星", "我们走近石碑看看")
+        await orchestrator.resolve_turn(umo)
+
+        calls_before_brief = len(backend.calls)
+        brief1 = await orchestrator.get_progress_brief_payload(umo)
+        assert len(backend.calls) == calls_before_brief + 1
+        brief_prompt = backend.calls[-1]["user_prompt"]
+        assert "SECRET_BOSS_TOKEN_999" not in brief_prompt
+        assert "第七星门尚未闭合" in brief_prompt
+        assert len(brief1.segments) == 2
+        assert "前情提要" in brief1.segments[0].sender
+        assert "第七星门尚未闭合" in brief1.segments[0].text
+        assert "追问向导老莫" in brief1.segments[1].text
+        assert "/w 1~3" in brief1.segments[1].text
+
+        # 5. 同回合再次查询命中缓存，不重复调用 LLM
+        brief1_cached = await orchestrator.get_progress_brief_payload(umo)
+        assert len(backend.calls) == calls_before_brief + 1
+        assert brief1_cached.segments[0].text == brief1.segments[0].text
+
+        # 6. 队友改名后缓存自动失效并重新生成
+        await orchestrator.rename_user_character(umo, "u1", "小星", "星岚")
+        brief2 = await orchestrator.get_progress_brief_payload(umo)
+        assert len(backend.calls) == calls_before_brief + 2
+        assert "星岚" in brief2.segments[0].text
+
+        # 7. LLM 失败时降级为结构化摘要（不抛错、不写缓存）
+        orchestrator._progress_brief_cache.clear()
+
+        async def _boom(**kwargs: object) -> str:
+            raise RuntimeError("mock brief failure")
+
+        orig_fn = orchestrator._llm.generate_progress_brief
+        orchestrator._llm.generate_progress_brief = _boom  # type: ignore[method-assign]
+        try:
+            fb_brief = await orchestrator.get_progress_brief_payload(umo)
+            assert "梗概润色暂时不可用" in fb_brief.segments[0].text
+            assert "星尘石碑前" in fb_brief.segments[1].text
+            assert umo not in orchestrator._progress_brief_cache
+        finally:
+            orchestrator._llm.generate_progress_brief = orig_fn  # type: ignore[method-assign]
+
+        # 8. 结团后返回上局回顾
+        await orchestrator.end_campaign(umo)
+        ended_brief = await orchestrator.get_progress_brief_payload(umo)
+        assert ended_brief.segments and "上局回顾" in ended_brief.segments[0].sender
+        assert "/trpg 战报" in ended_brief.segments[0].text
+    finally:
+        await orchestrator.shutdown()

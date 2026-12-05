@@ -1260,6 +1260,64 @@ class TrpgLlmService:
                 f"线索：{'、'.join(campaign.world_state.clues) or '暂无'}"
             )
 
+    async def generate_progress_brief(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        turns: list[TurnRecord],
+        companions: list[CharacterSheet] | None = None,
+    ) -> str:
+        """为懒得翻记录的群友生成一分钟跟团进度梗概（不传隐藏大纲，防止剧透）。"""
+        system_prompt = (
+            "你是跑团场记与前情提要撰稿人。现在有一位刚进群或懒得翻聊天记录的群友想快速跟上当前跑团进度。\n"
+            "请仅根据下方【玩家已公开可见】的剧情记录，写一段 180~300 字、条理清晰、通俗好读的「前情提要与进度梗概」：\n"
+            "1. 先按时间脉络用 2~4 句概括此前发生的关键事件、重要抉择、主要 NPC 动向与已查明的重点；\n"
+            "2. 再用 1~2 句点明小队此刻身处何地、眼下最紧迫的危机或待解谜题；\n"
+            "3. 严禁编造未发生的剧情或擅自剧透未知真相，严禁使用 `#` 等 Markdown 标题语法，直接输出简洁纯文本。"
+        )
+        recent_lines: list[str] = []
+        for t in turns[-8:]:
+            dice_txt = (
+                f"（{t.dice_result.skill_or_stat}:{t.dice_result.outcome.label_zh}）"
+                if t.dice_result is not None
+                else ""
+            )
+            recent_lines.append(
+                f"第{t.turn_no}回合：行动「{t.bot_decision[:80]}」{dice_txt} → 结果「{t.dm_narration[:180]}」"
+            )
+        comp_desc = (
+            "、".join(
+                f"{c.name}({c.occupation}, HP {c.hp}/{c.hp_max})"
+                for c in (companions or [])
+            )
+            or "无（主角独自行动）"
+        )
+        npc_lines = (
+            "；".join(f"{k}：{v}" for k, v in list(campaign.world_state.npcs.items())[:8])
+            or "暂无"
+        )
+        clues_text = "；".join(campaign.world_state.clues[-10:]) or "暂无"
+        user_prompt = (
+            f"剧本：《{campaign.title}》（已进行 {campaign.turn_count} 回合）\n"
+            f"主角：{character.name}（{character.occupation}｜HP {character.hp}/{character.hp_max}｜SAN {character.san}/{character.san_max}）\n"
+            f"随行队友：{comp_desc}\n"
+            f"当前场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
+            f"长期公开摘要：{campaign.story_summary or '（尚无长期摘要）'}\n"
+            f"已发现公开线索：{clues_text}\n"
+            f"已知 NPC 印象：{npc_lines}\n"
+            f"近期回合公开记录：\n" + ("\n".join(recent_lines) or "（暂无已结算回合）") + "\n\n"
+            f"最新一幕场景描写：{campaign.world_state.current_narration[:400]}"
+        )
+        text = await self._backend.complete(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return text.strip()[:600]
+
     def _build_dm_context(
         self,
         character: CharacterSheet,
