@@ -205,10 +205,10 @@
   "llm_timeout_seconds": {
     "description": "单次 LLM 调用超时时间（秒）",
     "type": "int",
-    "default": 90,
+    "default": 180,
     "minimum": 15,
-    "maximum": 300,
-    "hint": "防止模型卡死导致群聊跑团状态机锁死。"
+    "maximum": 600,
+    "hint": "思考/推理模型或长上下文车卡与推演耗时较长，默认 180 秒（最高 600 秒）；同时请确认对应 AstrBot Provider 自身的请求超时不低于此值。"
   },
   "max_reroll_count": {
     "description": "随机车卡最大重投次数",

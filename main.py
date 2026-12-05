@@ -12,7 +12,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 
 from .card_renderer import CharacterCardRenderer
 from .image_gen import AstrBotGptImageBackend, _download_bytes, _safe_b64decode
-from .llm_client import AstrBotLlmBackend, TrpgLlmService
+from .llm_client import AstrBotLlmBackend, TrpgLlmService, format_llm_error
 from .models import BotPersonaProfile, RuleSystem
 from .orchestrator import (
     ForwardSegment,
@@ -213,7 +213,7 @@ class WhisperTrpgPlugin(Star):
             context,
             dm_provider_id=str(config.get("dm_provider_id", "") or ""),
             pov_provider_id=str(config.get("pov_provider_id", "") or ""),
-            timeout_seconds=int(config.get("llm_timeout_seconds", 90) or 90),
+            timeout_seconds=int(config.get("llm_timeout_seconds", 180) or 180),
         )
         llm_service = TrpgLlmService(
             backend=backend,
@@ -574,66 +574,68 @@ class WhisperTrpgPlugin(Star):
         sub = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
 
+        try:
+            payload = await self._dispatch_trpg_subcommand(event, umo, sub, rest)
+        except Exception as exc:
+            err_desc = format_llm_error(exc)
+            logger.exception("处理 `/trpg %s` 指令异常: %s", sub, err_desc)
+            yield self._plain_forward_result(
+                event,
+                f"⚠️ 执行 `/trpg {sub}` 时发生异常：{err_desc}\n请稍后重试或检查模型配置与后台日志。",
+                sender="⚠️ 脑内低语 · 异常提示",
+            )
+            return
+
+        if payload is not None:
+            yield self._build_event_result(event, payload)
+
+    async def _dispatch_trpg_subcommand(
+        self, event: AstrMessageEvent, umo: str, sub: str, rest: str
+    ) -> ReplyPayload | None:
+        """分发 `/trpg <subcommand>` 具体业务逻辑并返回待发送载荷。"""
         if sub in ("绑定", "bind"):
             if not self._is_manager(event):
-                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行 `/trpg 绑定`。")
-                return
-            payload = await self.orchestrator.bind_group(umo, str(event.get_sender_id()))
-            yield self._build_event_result(event, payload)
-            return
+                return ReplyPayload(text="⚠️ 仅管理员可执行 `/trpg 绑定`。")
+            return await self.orchestrator.bind_group(umo, str(event.get_sender_id()))
 
         if sub in ("解绑", "unbind"):
             if not self._is_manager(event):
-                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行 `/trpg 解绑`。")
-                return
-            payload = await self.orchestrator.unbind_group(umo)
-            yield self._build_event_result(event, payload)
-            return
+                return ReplyPayload(text="⚠️ 仅管理员可执行 `/trpg 解绑`。")
+            return await self.orchestrator.unbind_group(umo)
 
         if sub in ("模组", "模组列表", "scenarios", "modules"):
-            yield self._build_event_result(event, self.orchestrator.list_scenarios_payload())
-            return
+            return self.orchestrator.list_scenarios_payload()
 
         if sub in ("车卡", "card", "char", "create"):
-            payload = await self._handle_char_subcommand(umo, rest)
-            yield self._build_event_result(event, payload)
-            return
+            return await self._handle_char_subcommand(umo, rest)
 
         if sub in ("角色卡", "人物卡", "sheet", "卡面"):
-            payload = await self.orchestrator.get_character_payload(umo)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.get_character_payload(umo)
 
         if sub in ("微调", "tweak", "adapt"):
-            payload = await self.orchestrator.tweak_character(umo, rest)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.tweak_character(umo, rest)
 
         if sub in ("立绘", "主角立绘", "portrait"):
             ref_bytes = await self._extract_event_image_bytes(event)
-            payload = await self.orchestrator.request_portrait_command(
+            return await self.orchestrator.request_portrait_command(
                 umo,
                 is_protagonist=True,
                 extra_hint=rest,
                 reference_bytes=ref_bytes,
             )
-            yield self._build_event_result(event, payload)
-            return
 
         if sub in ("设主角立绘", "设置主角立绘"):
             img_bytes = await self._extract_event_image_bytes(event)
-            payload = await self.orchestrator.set_portrait_from_bytes(
+            return await self.orchestrator.set_portrait_from_bytes(
                 umo,
                 is_protagonist=True,
                 raw_bytes=img_bytes,
             )
-            yield self._build_event_result(event, payload)
-            return
 
         if sub in ("队友立绘", "我的立绘"):
             target_id, target_name, _, cleaned_rest = self._resolve_target_member(event, rest)
             ref_bytes = await self._extract_event_image_bytes(event)
-            payload = await self.orchestrator.request_portrait_command(
+            return await self.orchestrator.request_portrait_command(
                 umo,
                 is_protagonist=False,
                 user_id=target_id,
@@ -641,131 +643,93 @@ class WhisperTrpgPlugin(Star):
                 extra_hint=cleaned_rest,
                 reference_bytes=ref_bytes,
             )
-            yield self._build_event_result(event, payload)
-            return
 
         if sub in ("设立绘", "设置立绘", "上传立绘"):
             target_id, target_name, _, _ = self._resolve_target_member(event, rest)
             img_bytes = await self._extract_event_image_bytes(event)
-            payload = await self.orchestrator.set_portrait_from_bytes(
+            return await self.orchestrator.set_portrait_from_bytes(
                 umo,
                 is_protagonist=False,
                 user_id=target_id,
                 user_name=target_name,
                 raw_bytes=img_bytes,
             )
-            yield self._build_event_result(event, payload)
-            return
 
         if sub in ("画图", "插画", "cg", "看一眼", "draw"):
-            payload = await self.orchestrator.draw_current_scene_command(umo, extra_hint=rest)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.draw_current_scene_command(umo, extra_hint=rest)
 
         if sub in ("我的卡", "队友卡", "mycard", "mychar"):
             target_id, target_name, operator_name, cleaned_rest = (
                 self._resolve_target_member(event, rest)
             )
-            payload = await self._handle_user_char_subcommand(
+            return await self._handle_user_char_subcommand(
                 umo,
                 user_id=target_id,
                 user_name=target_name,
                 operator_name=operator_name,
                 rest=cleaned_rest,
             )
-            yield self._build_event_result(event, payload)
-            return
 
         if sub in ("入队", "加入", "join"):
             target_id, target_name, operator_name, _ = self._resolve_target_member(
                 event, rest
             )
-            payload = await self.orchestrator.join_party(
+            return await self.orchestrator.join_party(
                 umo,
                 user_id=target_id,
                 user_name=target_name,
                 operator_name=operator_name,
             )
-            yield self._build_event_result(event, payload)
-            return
 
         if sub in ("离队", "退队", "leave"):
             target_id, target_name, _, _ = self._resolve_target_member(event, rest)
-            payload = await self.orchestrator.leave_party(
+            return await self.orchestrator.leave_party(
                 umo,
                 user_id=target_id,
                 user_name=target_name,
             )
-            yield self._build_event_result(event, payload)
-            return
 
         if sub in ("队伍", "小队", "party", "team"):
-            payload = await self.orchestrator.get_party_payload(umo)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.get_party_payload(umo)
 
         if sub in ("锁队", "lock"):
             if not self._is_manager(event):
-                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行 `/trpg 锁队`。")
-                return
-            payload = await self.orchestrator.set_party_lock(umo, True)
-            yield self._build_event_result(event, payload)
-            return
+                return ReplyPayload(text="⚠️ 仅管理员可执行 `/trpg 锁队`。")
+            return await self.orchestrator.set_party_lock(umo, True)
 
         if sub in ("解锁", "unlock"):
             if not self._is_manager(event):
-                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行 `/trpg 解锁`。")
-                return
-            payload = await self.orchestrator.set_party_lock(umo, False)
-            yield self._build_event_result(event, payload)
-            return
+                return ReplyPayload(text="⚠️ 仅管理员可执行 `/trpg 解锁`。")
+            return await self.orchestrator.set_party_lock(umo, False)
 
         if sub in ("开团", "start", "begin"):
-            payload = await self.orchestrator.start_campaign(umo, rest)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.start_campaign(umo, rest)
 
         if sub in ("状态", "status", "info"):
-            payload = await self.orchestrator.get_status_payload(umo)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.get_status_payload(umo)
 
         if sub in ("暂停", "pause"):
-            payload = await self.orchestrator.pause_campaign(umo)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.pause_campaign(umo)
 
         if sub in ("继续", "恢复", "resume"):
-            payload = await self.orchestrator.resume_campaign(umo)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.resume_campaign(umo)
 
         if sub in ("回溯", "撤回", "rollback", "undo"):
-            payload = await self.orchestrator.rollback_last_turn(umo)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.rollback_last_turn(umo)
 
         if sub in ("战报", "report", "recap"):
-            payload = await self.orchestrator.generate_report_payload(umo)
-            yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.generate_report_payload(umo)
 
         if sub in ("结束", "结团", "end", "stop"):
             if not self._is_manager(event):
-                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行强制 `/trpg 结束`。")
-                return
-            payload = await self.orchestrator.end_campaign(umo)
-            yield self._build_event_result(event, payload)
-            return
+                return ReplyPayload(text="⚠️ 仅管理员可执行强制 `/trpg 结束`。")
+            return await self.orchestrator.end_campaign(umo)
 
         if sub in ("立即行动", "行动", "结算", "go", "resolve"):
-            payload = await self.orchestrator.trigger_resolve_now(umo)
-            if payload is not None:
-                yield self._build_event_result(event, payload)
-            return
+            return await self.orchestrator.trigger_resolve_now(umo)
 
-        yield self._plain_forward_result(
-            event, f"❓ 未知子命令 `{sub}`，发送 `/trpg 使用说明` 或 `/跑团说明` 查看完整指南。"
+        return ReplyPayload(
+            text=f"❓ 未知子命令 `{sub}`，发送 `/trpg 使用说明` 或 `/跑团说明` 查看完整指南。"
         )
 
     async def _handle_char_subcommand(self, group_umo: str, rest: str) -> ReplyPayload:
@@ -938,13 +902,25 @@ class WhisperTrpgPlugin(Star):
         content = self._extract_command_args(
             event.get_message_str(), ("w", "低语", "行动", "whisper")
         )
-        payload = await self.orchestrator.submit_whisper(
-            group_umo=umo,
-            user_id=str(event.get_sender_id()),
-            user_name=str(event.get_sender_name() or event.get_sender_id()),
-            content=content,
-            auto_resume_from_pause=True,
-        )
+        try:
+            payload = await self.orchestrator.submit_whisper(
+                group_umo=umo,
+                user_id=str(event.get_sender_id()),
+                user_name=str(event.get_sender_name() or event.get_sender_id()),
+                content=content,
+                auto_resume_from_pause=True,
+            )
+        except Exception as exc:
+            err_desc = format_llm_error(exc)
+            logger.exception("处理 `/w` 低语指令异常: %s", err_desc)
+            if self._orch_cfg.suppress_default_chat:
+                event.stop_event()
+            yield self._plain_forward_result(
+                event,
+                f"⚠️ 处理脑内低语时发生异常：{err_desc}\n请稍后重试。",
+                sender="⚠️ 脑内低语 · 异常提示",
+            )
+            return
         if self._orch_cfg.suppress_default_chat:
             event.stop_event()
         if payload is not None:

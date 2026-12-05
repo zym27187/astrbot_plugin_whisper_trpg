@@ -23,7 +23,31 @@ from .models import (
 )
 from .rules import rule_system_label
 
-logger = logging.getLogger(__name__)
+try:
+    from astrbot.api import logger
+except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时兜底
+    logger = logging.getLogger(__name__)
+
+
+def format_llm_error(exc: BaseException) -> str:
+    """将 LLM 调用异常格式化为人类可读的简明原因（避免裸 TimeoutError 为空串）。
+
+    Args:
+        exc: 捕获到的异常对象。
+
+    Returns:
+        适合日志与群聊提示展示的简短错误说明。
+    """
+    err_type = type(exc).__name__
+    detail = str(exc).strip()
+    is_timeout = isinstance(exc, TimeoutError) or "timeout" in err_type.lower()
+    if is_timeout:
+        if not detail:
+            return "LLM 调用超时"
+        return detail if "超时" in detail else f"LLM 调用超时（{detail[:140]}）"
+    if detail:
+        return f"{err_type}: {detail[:160]}"
+    return err_type
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
@@ -62,7 +86,7 @@ class AstrBotLlmBackend:
         *,
         dm_provider_id: str = "",
         pov_provider_id: str = "",
-        timeout_seconds: int = 90,
+        timeout_seconds: int = 180,
     ) -> None:
         self._context = context
         self._dm_provider_id = dm_provider_id.strip()
@@ -99,7 +123,14 @@ class AstrBotLlmBackend:
             system_prompt=system_prompt,
             prompt=user_prompt,
         )
-        resp = await asyncio.wait_for(coro, timeout=self._timeout_seconds)
+        try:
+            resp = await asyncio.wait_for(coro, timeout=self._timeout_seconds)
+        except TimeoutError as exc:
+            msg = (
+                f"LLM 调用超时（>{self._timeout_seconds}s，role={role}，provider={provider_id}）"
+            )
+            logger.warning(msg)
+            raise TimeoutError(msg) from exc
         text = getattr(resp, "completion_text", None)
         if text is None:
             return str(resp)
@@ -966,7 +997,7 @@ class TrpgLlmService:
             )
             return text.strip()[:450]
         except Exception as exc:
-            logger.warning("滚动剧情摘要压缩失败，保留原摘要: %s", exc)
+            logger.warning("滚动剧情摘要压缩失败（%s），保留原摘要", format_llm_error(exc))
             return existing_summary
 
     async def generate_campaign_report(
@@ -1004,8 +1035,10 @@ class TrpgLlmService:
                 )
             ).strip()
         except Exception as exc:
-            logger.warning("生成战报失败，使用基础模板: %s", exc)
+            err_desc = format_llm_error(exc)
+            logger.warning("生成战报失败（%s），使用基础模板", err_desc)
             return (
+                f"⚠️ 战报 LLM 生成失败（{err_desc}），已降级为基础战报简讯：\n\n"
                 f"📖 《{campaign.title}》战报简讯\n"
                 f"主角：{character.name}｜共经历 {campaign.turn_count} 回合\n"
                 f"当前状态：HP {character.hp}/{character.hp_max}｜SAN {character.san}/{character.san_max}\n"

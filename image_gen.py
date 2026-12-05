@@ -24,7 +24,10 @@ from .models import (
     StatePatch,
 )
 
-logger = logging.getLogger(__name__)
+try:
+    from astrbot.api import logger
+except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时兜底
+    logger = logging.getLogger(__name__)
 
 _DATA_IMAGE_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=\s]+)")
 _MD_URL_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")

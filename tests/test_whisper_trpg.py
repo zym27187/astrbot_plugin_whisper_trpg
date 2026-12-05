@@ -11,7 +11,12 @@ import pytest
 from astrbot_plugin_whisper_trpg.card_renderer import CharacterCardRenderer
 from astrbot_plugin_whisper_trpg.dice import perform_check, roll_expression
 from astrbot_plugin_whisper_trpg.image_gen import evaluate_key_moment
-from astrbot_plugin_whisper_trpg.llm_client import TrpgLlmService, extract_json_object
+from astrbot_plugin_whisper_trpg.llm_client import (
+    AstrBotLlmBackend,
+    TrpgLlmService,
+    extract_json_object,
+    format_llm_error,
+)
 from astrbot_plugin_whisper_trpg.models import (
     BotPersonaProfile,
     CampaignPhase,
@@ -1300,5 +1305,114 @@ async def test_replay_mutator_scoping_and_logical_persistence(tmp_path: Path) ->
         # 原模组文件与加载对象丝毫未变
         fresh_sc = repo.find_scenario("沉没礼拜堂")
         assert fresh_sc is not None and fresh_sc.secret_outline["core_truth"] == orig_truth
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_llm_timeout_surfaces_user_visible_errors(tmp_path: Path) -> None:
+    """验证随机车卡人格提炼、定制车卡、微调、即兴开团与战报在 LLM 超时时均向群聊明确报错。"""
+
+    class AlwaysTimeoutBackend:
+        async def complete(
+            self,
+            *,
+            role: str,
+            umo: str,
+            system_prompt: str,
+            user_prompt: str,
+        ) -> str:
+            # 刻意抛出无消息体的裸 TimeoutError，验证错误格式化不留空
+            raise TimeoutError()
+
+    class SlowContext:
+        async def llm_generate(self, **kwargs: object) -> object:
+            await asyncio.sleep(5)
+            return None
+
+    # 1. 验证 AstrBotLlmBackend 超时会补齐可读超时说明（秒数 / role / provider）
+    real_backend = AstrBotLlmBackend(
+        SlowContext(),
+        dm_provider_id="demo/provider",
+        timeout_seconds=15,
+    )
+    real_backend._timeout_seconds = 0.01  # type: ignore[assignment]
+    with pytest.raises(TimeoutError) as exc_info:
+        await real_backend.complete(
+            role="dm",
+            umo="g_timeout",
+            system_prompt="sys",
+            user_prompt="usr",
+        )
+    assert "LLM 调用超时" in str(exc_info.value)
+    assert "demo/provider" in str(exc_info.value)
+    assert format_llm_error(TimeoutError()) == "LLM 调用超时"
+
+    persona = BotPersonaProfile(
+        persona_id="xiaodun",
+        name="小炖",
+        system_prompt="你是资深抽象网友小炖。",
+    )
+    storage = TrpgStorage(tmp_path / "timeout.db")
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(AlwaysTimeoutBackend()),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            use_astrbot_persona=True,
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+            max_reroll_count=3,
+        ),
+        persona_provider=FakePersonaProvider(persona),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:99901"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+
+        # 2. 首次 `/trpg 车卡 随机` 遇 LLM 超时：明确报错且不消耗重投次数
+        r1 = await orchestrator.create_random_character(umo, "dnd")
+        assert "⚠️ 关联人格「小炖」提炼设定失败：LLM 调用超时" in r1.text
+        assert "不消耗重投次数" in r1.text
+        assert "剩余 3 次" in r1.text
+
+        # 3. 再次重投依然超时：重投次数仍保持剩余 3 次（不被白白扣减）
+        r2 = await orchestrator.create_random_character(umo, "dnd")
+        assert "⚠️ 关联人格「小炖」提炼设定失败：LLM 调用超时" in r2.text
+        assert "剩余 3 次" in r2.text
+
+        # 4. `/trpg 车卡 定制` 超时回退：明确报错提示
+        c1 = await orchestrator.create_custom_character(umo, "一个怕黑的游侠")
+        assert "⚠️ 定制车卡 LLM 调用失败：LLM 调用超时" in c1.text
+
+        # 5. `/trpg 队友卡 定制` 超时回退：明确报错提示
+        u1 = await orchestrator.create_user_custom_character(
+            umo, user_id="u1", user_name="路人甲", description="社恐牧师"
+        )
+        assert "⚠️ 定制队友卡 LLM 调用失败：LLM 调用超时" in u1.text
+
+        # 6. `/trpg 微调` 超时：优雅返回错误提示，不抛未捕获异常
+        tw = await orchestrator.tweak_character(umo, "换上斗篷")
+        assert "⚠️ 角色设定微调失败：LLM 调用超时" in tw.text
+
+        # 7. 锁定后即兴开团超时：明确报错且未误建局
+        await orchestrator.confirm_character(umo)
+        improv = await orchestrator.start_campaign(umo, "赛博修仙深海密室")
+        assert "⚠️ 即兴剧本生成失败：LLM 调用超时" in improv.text
+        assert await storage.get_active_campaign(umo) is None
+
+        # 8. 内置模组开团后，战报与结团在战报 LLM 超时时均给出明确提示
+        opened = await orchestrator.start_campaign(umo, "沉没礼拜堂")
+        assert "沉没礼拜堂的回声" in opened.text
+        rep = await orchestrator.generate_report_payload(umo)
+        assert "⚠️ 战报 LLM 生成失败（LLM 调用超时）" in rep.text
+        ended = await orchestrator.end_campaign(umo)
+        assert "跑团已结团" in ended.text
+        assert "⚠️ 战报 LLM 生成失败（LLM 调用超时）" in ended.text
     finally:
         await orchestrator.shutdown()

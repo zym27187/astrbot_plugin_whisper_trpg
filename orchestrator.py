@@ -18,7 +18,7 @@ from .image_gen import (
     evaluate_key_moment,
     save_validated_png,
 )
-from .llm_client import TrpgLlmService, pick_random_mutator
+from .llm_client import TrpgLlmService, format_llm_error, pick_random_mutator
 from .models import (
     BotPersonaProfile,
     CampaignPhase,
@@ -48,7 +48,10 @@ from .rules import (
 from .scenarios import ScenarioRepository
 from .storage import TrpgStorage, build_snapshot
 
-logger = logging.getLogger(__name__)
+try:
+    from astrbot.api import logger
+except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时兜底
+    logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -220,10 +223,15 @@ class TrpgOrchestrator:
         sheet: CharacterSheet,
         persona: BotPersonaProfile,
         occupation_hint: str = "",
-    ) -> None:
-        """将 AstrBot 当前人格（含外貌与性格）注入到角色卡中，同时保留规则掷骰数值。"""
+    ) -> str | None:
+        """将 AstrBot 当前人格（含外貌与性格）注入到角色卡中，同时保留规则掷骰数值。
+
+        Returns:
+            提炼成功返回 None；若 LLM 调用超时/失败或未返回有效结构则返回可读错误说明。
+        """
         sheet.persona_name = persona.name[:30]
         sheet.persona_prompt = persona.system_prompt.strip()[:3000]
+        failure_reason: str | None = None
         try:
             extracted = await self._llm.extract_character_from_persona(
                 umo=group_umo,
@@ -231,8 +239,14 @@ class TrpgOrchestrator:
                 persona=persona,
                 occupation_hint=occupation_hint,
             )
+            if not extracted:
+                failure_reason = "模型未返回有效 JSON 格式的角色设定"
+                logger.warning(
+                    "提炼人格角色设定失败（%s），直接使用人格名作为基底", failure_reason
+                )
         except Exception as exc:
-            logger.warning("提炼人格角色设定失败，直接使用人格名作为基底: %s", exc)
+            failure_reason = format_llm_error(exc)
+            logger.warning("提炼人格角色设定失败（%s），直接使用人格名作为基底", failure_reason)
             extracted = {}
 
         if extracted.get("name"):
@@ -266,6 +280,7 @@ class TrpgOrchestrator:
         raw_items = extracted.get("inventory")
         if isinstance(raw_items, list) and raw_items:
             sheet.inventory = [str(x).strip()[:24] for x in raw_items if str(x).strip()][:6]
+        return failure_reason
 
     async def _adapt_character_for_scenario(
         self,
@@ -294,7 +309,7 @@ class TrpgOrchestrator:
                 scenario_summary=scenario_summary,
             )
         except Exception as exc:
-            logger.warning("开团模组微调失败，保持原角色设定开团: %s", exc)
+            logger.warning("开团模组微调失败（%s），保持原角色设定开团", format_llm_error(exc))
             return ""
 
         if not adapted:
@@ -339,7 +354,7 @@ class TrpgOrchestrator:
                 campaign.world_state.suggested_actions = proposal.proposed_actions
             return proposal.reaction
         except Exception as exc:
-            logger.warning("主视角预设行动生成失败，沿用默认方向建议: %s", exc)
+            logger.warning("主视角预设行动生成失败（%s），沿用默认方向建议", format_llm_error(exc))
             return ""
 
     async def initialize(self) -> None:
@@ -848,18 +863,34 @@ class TrpgOrchestrator:
                 reroll_count=reroll_count,
             )
             persona = await self._resolve_persona(group_umo)
+            persona_error: str | None = None
             if persona is not None:
-                await self._apply_persona_profile(
+                persona_error = await self._apply_persona_profile(
                     group_umo=group_umo,
                     sheet=sheet,
                     persona=persona,
                     occupation_hint=occupation_hint,
                 )
+                if persona_error and existing_draft is not None:
+                    # 人格提炼超时或失败时不白白消耗玩家重投机会
+                    reroll_count = existing_draft.reroll_count
+                    sheet.reroll_count = reroll_count
             sheet = await self._storage.save_character(sheet)
             img = self._render_card_if_enabled(sheet)
             remain = max(0, self._config.max_reroll_count - reroll_count)
-            persona_tip = f"｜已关联人格「{sheet.persona_name}」" if sheet.persona_name else ""
+            warning_prefix = ""
+            if persona_error:
+                persona_label = sheet.persona_name or (persona.name if persona else "当前人格")
+                warning_prefix = (
+                    f"⚠️ 关联人格「{persona_label}」提炼设定失败：{persona_error}\n"
+                    "本次已降级使用基础随机模板生成草稿（不消耗重投次数），"
+                    "请检查 DM 模型状态或稍后重试 `/trpg 车卡 随机` / `/trpg 微调 <描述>`。\n\n"
+                )
+                persona_tip = f"｜人格「{persona_label}」提炼失败已降级"
+            else:
+                persona_tip = f"｜已关联人格「{sheet.persona_name}」" if sheet.persona_name else ""
             header = (
+                f"{warning_prefix}"
                 f"🎲 随机车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
                 f"发送 `/trpg 车卡 确认` 锁定主角，`/trpg 微调 <描述>` 微调外貌/身份，或 `/trpg 车卡 随机` 重投（剩余 {remain} 次）。"
             )
@@ -882,6 +913,7 @@ class TrpgOrchestrator:
         async with self._get_lock(group_umo):
             rule_system = parse_rule_system(rule_text, default=self._config.default_rule_system)
             persona = await self._resolve_persona(group_umo)
+            llm_error: str | None = None
             try:
                 raw_data = await self._llm.generate_custom_character(
                     umo=group_umo,
@@ -889,8 +921,12 @@ class TrpgOrchestrator:
                     description=description.strip(),
                     persona=persona,
                 )
+                if not raw_data:
+                    llm_error = "模型未返回有效 JSON 格式的角色设定"
+                    logger.warning("定制车卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
             except Exception as exc:
-                logger.warning("定制车卡 LLM 调用失败，回退至随机规则底稿: %s", exc)
+                llm_error = format_llm_error(exc)
+                logger.warning("定制车卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
                 raw_data = {}
 
             await self._storage.archive_characters_by_status(group_umo, CharacterStatus.DRAFT)
@@ -906,7 +942,14 @@ class TrpgOrchestrator:
             sheet = await self._storage.save_character(sheet)
             img = self._render_card_if_enabled(sheet)
             persona_tip = f"｜基于人格「{sheet.persona_name}」" if sheet.persona_name else ""
+            warning_prefix = (
+                f"⚠️ 定制车卡 LLM 调用失败：{llm_error}\n"
+                "已自动回退为随机规则底稿，请检查 DM 模型状态或稍后重新 `/trpg 车卡 定制` / `/trpg 微调 <描述>`。\n\n"
+                if llm_error
+                else ""
+            )
             header = (
+                f"{warning_prefix}"
                 f"✨ 定制车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
                 "数值已按规则点数上限校验。发送 `/trpg 车卡 确认` 锁定此主角，或 `/trpg 微调 <描述>` 继续微调。"
             )
@@ -926,13 +969,20 @@ class TrpgOrchestrator:
             if char is None:
                 return ReplyPayload(text="⚠️ 暂无可微调的角色卡，请先 `/trpg 车卡 随机`。")
 
-            adapted = await self._llm.adapt_character_to_scenario(
-                umo=group_umo,
-                character=char,
-                scenario_title="玩家手动微调",
-                opening_scene=instruction.strip(),
-                scenario_summary=instruction.strip(),
-            )
+            try:
+                adapted = await self._llm.adapt_character_to_scenario(
+                    umo=group_umo,
+                    character=char,
+                    scenario_title="玩家手动微调",
+                    opening_scene=instruction.strip(),
+                    scenario_summary=instruction.strip(),
+                )
+            except Exception as exc:
+                err_desc = format_llm_error(exc)
+                logger.warning("主角设定手动微调 LLM 调用失败（%s）", err_desc)
+                return ReplyPayload(
+                    text=f"⚠️ 角色设定微调失败：{err_desc}\n原角色卡未改动，请稍后重试 `/trpg 微调 <描述>`。"
+                )
             if adapted:
                 if adapted.get("occupation"):
                     char.occupation = str(adapted["occupation"]).strip()[:20]
@@ -1043,8 +1093,9 @@ class TrpgOrchestrator:
                     occupation_hint=wiz.occupation,
                 )
                 persona = await self._resolve_persona(group_umo)
+                persona_error: str | None = None
                 if persona is not None:
-                    await self._apply_persona_profile(
+                    persona_error = await self._apply_persona_profile(
                         group_umo=group_umo,
                         sheet=sheet,
                         persona=persona,
@@ -1056,7 +1107,14 @@ class TrpgOrchestrator:
                     sheet.personality = wiz.personality
                 sheet = await self._storage.save_character(sheet)
                 img = self._render_card_if_enabled(sheet)
+                warning_prefix = (
+                    f"⚠️ 关联人格「{sheet.persona_name or (persona.name if persona else '当前人格')}」提炼设定失败：{persona_error}\n"
+                    "已降级使用基础随机模板完成建卡，稍后可用 `/trpg 微调 <描述>` 补充。\n\n"
+                    if persona_error
+                    else ""
+                )
                 header = (
+                    f"{warning_prefix}"
                     f"🎉 向导车卡完成：{sheet.name}（{sheet.occupation}）！\n"
                     "发送 `/trpg 车卡 确认` 锁定为主角卡。"
                 )
@@ -1207,6 +1265,7 @@ class TrpgOrchestrator:
 
         async with self._get_lock(group_umo):
             rule_system = await self._resolve_companion_rule_system(group_umo, rule_text)
+            llm_error: str | None = None
             try:
                 raw_data = await self._llm.generate_custom_character(
                     umo=group_umo,
@@ -1214,8 +1273,12 @@ class TrpgOrchestrator:
                     description=description.strip(),
                     persona=None,
                 )
+                if not raw_data:
+                    llm_error = "模型未返回有效 JSON 格式的角色设定"
+                    logger.warning("群友定制队友卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
             except Exception as exc:
-                logger.warning("群友定制队友卡 LLM 调用失败，回退至随机规则底稿: %s", exc)
+                llm_error = format_llm_error(exc)
+                logger.warning("群友定制队友卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
                 raw_data = {}
 
             await self._storage.archive_characters_by_status(
@@ -1254,7 +1317,14 @@ class TrpgOrchestrator:
                 if operator_name and operator_name != sheet.owner_name
                 else f"✨ [{sheet.owner_name}] 的定制队友卡完成："
             )
+            warning_prefix = (
+                f"⚠️ 定制队友卡 LLM 调用失败：{llm_error}\n"
+                "已自动回退为随机规则底稿，可稍后重新发送 `/trpg 队友卡 定制 <描述>`。\n\n"
+                if llm_error
+                else ""
+            )
             header = (
+                f"{warning_prefix}"
                 f"{by_prefix}{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
                 "发送 `/trpg 入队`（或 `/trpg 入队 @TA`）即可作为随行队友加入当前冒险小队！"
             )
@@ -1650,12 +1720,22 @@ class TrpgOrchestrator:
                     for m in waiting_preview[: max(0, max_players - 1)]
                     if m.character is not None
                 ]
-                generated = await self._llm.generate_improv_scenario(
-                    umo=group_umo,
-                    theme=theme,
-                    character=character,
-                    companions=preview_companions,
-                )
+                try:
+                    generated = await self._llm.generate_improv_scenario(
+                        umo=group_umo,
+                        theme=theme,
+                        character=character,
+                        companions=preview_companions,
+                    )
+                except Exception as exc:
+                    err_desc = format_llm_error(exc)
+                    logger.warning("即兴开团剧本生成失败（%s）", err_desc)
+                    return ReplyPayload(
+                        text=(
+                            f"⚠️ 即兴剧本生成失败：{err_desc}\n"
+                            "本次开团未启动，请稍后重试，或发送 `/trpg 模组` 选择内置模组开团。"
+                        )
+                    )
                 title = str(generated.get("title", theme))[:30]
                 secret = dict(generated.get("secret_outline", {}))
                 world = WorldState(
@@ -1694,7 +1774,9 @@ class TrpgOrchestrator:
                         run_number=run_number,
                     )
                 except Exception as exc:
-                    logger.warning("周目扭曲词缀改写失败，安全回退为原模组大纲: %s", exc)
+                    logger.warning(
+                        "周目扭曲词缀改写失败（%s），安全回退为原模组大纲", format_llm_error(exc)
+                    )
                     mutated = {}
 
                 if mutated and isinstance(mutated.get("secret_outline"), dict):
@@ -1967,16 +2049,24 @@ class TrpgOrchestrator:
             char = await self._storage.get_character_by_id(campaign.character_id)
             turns = await self._storage.get_all_turns(int(campaign.id or 0))
 
-        report = (
-            await self._llm.generate_campaign_report(
-                umo=group_umo,
-                character=char,
-                campaign=campaign,
-                turns=turns,
-            )
-            if char is not None
-            else f"《{campaign.title}》已结束，共经历 {campaign.turn_count} 回合。"
-        )
+        if char is not None:
+            try:
+                report = await self._llm.generate_campaign_report(
+                    umo=group_umo,
+                    character=char,
+                    campaign=campaign,
+                    turns=turns,
+                )
+            except Exception as exc:
+                err_desc = format_llm_error(exc)
+                logger.warning("结团战报 LLM 生成失败（%s）", err_desc)
+                report = (
+                    f"⚠️ 战报 LLM 生成失败：{err_desc}\n"
+                    f"《{campaign.title}》已安全结团存档（共经历 {campaign.turn_count} 回合），"
+                    "稍后可随时发送 `/trpg 战报` 重新生成详细战报。"
+                )
+        else:
+            report = f"《{campaign.title}》已结束，共经历 {campaign.turn_count} 回合。"
         return ReplyPayload(
             segments=[
                 ForwardSegment(
@@ -2058,12 +2148,19 @@ class TrpgOrchestrator:
         if char is None:
             return ReplyPayload(text="ℹ️ 找不到对应主角档案。")
         turns = await self._storage.get_all_turns(int(campaign.id or 0))
-        report = await self._llm.generate_campaign_report(
-            umo=group_umo,
-            character=char,
-            campaign=campaign,
-            turns=turns,
-        )
+        try:
+            report = await self._llm.generate_campaign_report(
+                umo=group_umo,
+                character=char,
+                campaign=campaign,
+                turns=turns,
+            )
+        except Exception as exc:
+            err_desc = format_llm_error(exc)
+            logger.warning("战报导出 LLM 生成失败（%s）", err_desc)
+            return ReplyPayload(
+                text=f"⚠️ 战报生成失败：{err_desc}\n请稍后重新发送 `/trpg 战报`。"
+            )
         return ReplyPayload(
             segments=[
                 ForwardSegment(
@@ -2549,12 +2646,20 @@ class TrpgOrchestrator:
 
                 if ended:
                     all_turns = await self._storage.get_all_turns(int(campaign.id or 0))
-                    report = await self._llm.generate_campaign_report(
-                        umo=group_umo,
-                        character=character,
-                        campaign=campaign,
-                        turns=all_turns,
-                    )
+                    try:
+                        report = await self._llm.generate_campaign_report(
+                            umo=group_umo,
+                            character=character,
+                            campaign=campaign,
+                            turns=all_turns,
+                        )
+                    except Exception as exc:
+                        err_desc = format_llm_error(exc)
+                        logger.warning("终局战报 LLM 生成失败（%s）", err_desc)
+                        report = (
+                            f"⚠️ 终局战报生成失败：{err_desc}\n"
+                            f"《{campaign.title}》已顺利完结存档，稍后可发送 `/trpg 战报` 重新生成详细战报。"
+                        )
                     turn_segments.append(
                         ForwardSegment(
                             sender=f"🏁 冒险落幕 · 《{campaign.title}》战报",
@@ -2585,15 +2690,22 @@ class TrpgOrchestrator:
                     latest_chunk = await self._storage.get_recent_turns(
                         int(campaign.id or 0), limit=self._config.summary_interval_turns
                     )
-                    campaign.story_summary = await self._llm.summarize_story(
-                        umo=group_umo,
-                        existing_summary=campaign.story_summary,
-                        turns=latest_chunk,
-                    )
-                    await self._storage.save_campaign(campaign)
+                    try:
+                        campaign.story_summary = await self._llm.summarize_story(
+                            umo=group_umo,
+                            existing_summary=campaign.story_summary,
+                            turns=latest_chunk,
+                        )
+                        await self._storage.save_campaign(campaign)
+                    except Exception as exc:
+                        logger.warning(
+                            "后台滚动剧情摘要压缩失败（%s），将在后续回合重试",
+                            format_llm_error(exc),
+                        )
 
             except Exception as exc:
-                logger.exception("跑团回合结算发生异常，自动恢复等待态: %s", exc)
+                err_desc = format_llm_error(exc)
+                logger.exception("跑团回合结算发生异常，自动恢复等待态: %s", err_desc)
                 # 恢复等待低语状态；若非自动推进则保留未消费低语，避免状态机锁死
                 campaign.phase = CampaignPhase.WAITING_WHISPERS
                 await self._storage.save_campaign(campaign)
@@ -2608,7 +2720,7 @@ class TrpgOrchestrator:
                     group_umo,
                     ReplyPayload(
                         text=(
-                            f"⚠️ 守秘人信号受到未知干扰（{type(exc).__name__}: {exc}），本回合尚未生效。\n"
+                            f"⚠️ 守秘人信号受到未知干扰（{err_desc}），本回合尚未生效。\n"
                             f"{hint}"
                         )
                     ),

@@ -12,7 +12,10 @@ from .dice import dnd_ability_modifier
 from .models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
 from .rules import rule_system_label
 
-logger = logging.getLogger(__name__)
+try:
+    from astrbot.api import logger
+except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时兜底
+    logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
