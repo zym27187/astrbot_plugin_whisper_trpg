@@ -1802,5 +1802,29 @@ async def test_companion_card_prompt_isolation_and_no_whisper_leak(tmp_path: Pat
         assert comp_fb is not None
         assert comp_fb.appearance.strip() != ""
         assert "低语" not in comp_fb.background
+
+        # 4. 未开团前支持本人退队、按角色名退队与代退队（并保留个人队友卡可重新入队）
+        j1 = await orchestrator.join_party(umo, "u1", "我都还没睡饱")
+        assert "可随时发 `/trpg 退队`" in j1.text
+        j2 = await orchestrator.join_party(umo, "u2", "老王")
+        assert "铁砧" in j2.text
+        p_before = await orchestrator.get_party_payload(umo)
+        assert "霜鳞·阿克" in p_before.text and "铁砧" in p_before.text
+
+        # 按角色名代移出 u2（铁砧）
+        lv_by_name = await orchestrator.leave_party(
+            umo, "u1", "我都还没睡饱", operator_name="我都还没睡饱", target_query="铁砧"
+        )
+        assert "已将 [老王] 的队友【铁砧】移出开团集结小队" in lv_by_name.text
+
+        # 本人直接退队 u1（霜鳞·阿克）
+        lv_self = await orchestrator.leave_party(umo, "u1", "我都还没睡饱", operator_name="我都还没睡饱")
+        assert "霜鳞·阿克" in lv_self.text and "移出开团集结小队" in lv_self.text
+
+        # 退队后队列为空，但原队友卡仍保留，可再次入队
+        p_after = await orchestrator.get_party_payload(umo)
+        assert "暂无群友队友入队" in p_after.text
+        rejoin = await orchestrator.join_party(umo, "u1", "我都还没睡饱")
+        assert "霜鳞·阿克" in rejoin.text and "冒险集结小队" in rejoin.text
     finally:
         await orchestrator.shutdown()

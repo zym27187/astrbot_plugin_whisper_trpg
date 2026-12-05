@@ -718,12 +718,16 @@ class WhisperTrpgPlugin(Star):
                 operator_name=operator_name,
             )
 
-        if sub in ("离队", "退队", "leave"):
-            target_id, target_name, _, _ = self._resolve_target_member(event, rest)
+        if sub in ("离队", "退队", "退出", "移出", "踢出", "leave", "kick"):
+            target_id, target_name, operator_name, cleaned_rest = self._resolve_target_member(
+                event, rest
+            )
             return await self.orchestrator.leave_party(
                 umo,
                 user_id=target_id,
                 user_name=target_name,
+                operator_name=operator_name,
+                target_query=cleaned_rest,
             )
 
         if sub in ("队伍", "小队", "party", "team"):

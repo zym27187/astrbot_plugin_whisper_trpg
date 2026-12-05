@@ -1811,7 +1811,8 @@ class TrpgOrchestrator:
                 return ReplyPayload(
                     text=(
                         f"🛡️ {who_prefix}队友【{char.name}（{char.occupation}）】已加入《{prep.title}》冒险集结小队！\n"
-                        f"当前总人数：{1 + len(waiting) + 1}/{effective_max} 人（含主角），开团时将直接同行。{p_tip}"
+                        f"当前总人数：{1 + len(waiting) + 1}/{effective_max} 人（含主角），开团时将直接同行。\n"
+                        f"（开团前可随时发 `/trpg 退队` 或 `/trpg 退队 @TA` 退出集结）{p_tip}"
                     )
                 )
 
@@ -1890,8 +1891,32 @@ class TrpgOrchestrator:
                 )
             )
 
-    async def leave_party(self, group_umo: str, user_id: str, user_name: str) -> ReplyPayload:
-        """群友退出当前小队（开团前直接移出；开团中登记下回合体面退场）。"""
+    async def leave_party(
+        self,
+        group_umo: str,
+        user_id: str,
+        user_name: str,
+        *,
+        operator_name: str = "",
+        target_query: str = "",
+    ) -> ReplyPayload:
+        """群友退出当前小队（开团前直接移出，支持本人/@群友/角色名退队；开团中登记下回合体面退场）。"""
+        query = target_query.strip().lstrip("@")
+
+        def _match_member(members: list[PartyMember]) -> PartyMember | None:
+            if query:
+                for m in members:
+                    cname = m.character.name if m.character else ""
+                    if query in (cname, m.owner_name, m.owner_user_id):
+                        return m
+                q_low = query.lower()
+                for m in members:
+                    cname = (m.character.name if m.character else "").lower()
+                    if (cname and q_low in cname) or (m.owner_name and q_low in m.owner_name.lower()):
+                        return m
+                return None
+            return next((m for m in members if m.owner_user_id == user_id), None)
+
         async with self._get_lock(group_umo):
             campaign = await self._storage.get_active_campaign(group_umo)
             if campaign is None:
@@ -1901,12 +1926,30 @@ class TrpgOrchestrator:
                     statuses=(PartyMemberStatus.READY,),
                     with_characters=True,
                 )
-                for m in waiting:
-                    if m.owner_user_id == user_id and m.id is not None:
-                        await self._storage.delete_party_member(m.id)
-                        cname = m.character.name if m.character else user_name
-                        return ReplyPayload(text=f"👋 [{user_name}] 的队友【{cname}】已退出开团集结小队。")
-                return ReplyPayload(text=f"ℹ️ [{user_name}] 你当前未在开团集结队列中。")
+                matched = _match_member(waiting)
+                if matched is not None and matched.id is not None:
+                    await self._storage.delete_party_member(matched.id)
+                    cname = matched.character.name if matched.character else matched.owner_name
+                    owner_label = matched.owner_name or matched.owner_user_id
+                    is_proxy = bool(operator_name and operator_name != owner_label)
+                    who = f"[{operator_name}] 已将 [{owner_label}] 的" if is_proxy else f"[{owner_label}] 的"
+                    prep = await self._storage.get_preparation(group_umo)
+                    eff_max = (
+                        min(prep.max_players, self._config.max_party_size)
+                        if prep is not None
+                        else self._config.max_party_size
+                    )
+                    remain_total = 1 + max(0, len(waiting) - 1)
+                    return ReplyPayload(
+                        text=(
+                            f"👋 {who}队友【{cname}】移出开团集结小队（当前集结 {remain_total}/{eff_max} 人，含主角）。\n"
+                            "个人队友卡仍保留，发 `/trpg 入队` 可重新归队，或发 `/trpg 队友卡 随机` 重新车卡。"
+                        )
+                    )
+                if query:
+                    return ReplyPayload(text=f"ℹ️ 未在开团集结队列中找到名为「{query}」的队友。")
+                target_label = user_name or user_id
+                return ReplyPayload(text=f"ℹ️ [{target_label}] 当前未在开团集结队列中。")
 
             members = await self._storage.list_party_members(
                 group_umo,
@@ -1914,19 +1957,21 @@ class TrpgOrchestrator:
                 statuses=(PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN),
                 with_characters=True,
             )
-            for m in members:
-                if m.owner_user_id == user_id:
-                    cname = m.character.name if m.character else user_name
-                    if m.status == PartyMemberStatus.PENDING_JOIN:
-                        m.status = PartyMemberStatus.LEFT
-                        await self._storage.save_party_member(m)
-                        return ReplyPayload(text=f"👋 已取消【{cname}】的中途入队候补。")
-                    m.status = PartyMemberStatus.PENDING_LEAVE
-                    await self._storage.save_party_member(m)
-                    return ReplyPayload(
-                        text=f"👋 已登记【{cname}】离队，下一回合 DM 会安排 TA 留守或撤离体面退场。"
-                    )
-            return ReplyPayload(text=f"ℹ️ [{user_name}] 你当前不在本局随行小队中。")
+            matched = _match_member(members)
+            if matched is not None:
+                cname = matched.character.name if matched.character else matched.owner_name
+                if matched.status == PartyMemberStatus.PENDING_JOIN:
+                    matched.status = PartyMemberStatus.LEFT
+                    await self._storage.save_party_member(matched)
+                    return ReplyPayload(text=f"👋 已取消【{cname}】的中途入队候补。")
+                matched.status = PartyMemberStatus.PENDING_LEAVE
+                await self._storage.save_party_member(matched)
+                return ReplyPayload(
+                    text=f"👋 已登记【{cname}】离队，下一回合 DM 会安排 TA 留守或撤离体面退场。"
+                )
+            if query:
+                return ReplyPayload(text=f"ℹ️ 未在本局随行小队中找到名为「{query}」的队友。")
+            return ReplyPayload(text=f"ℹ️ [{user_name}] 当前不在本局随行小队中。")
 
     async def set_party_lock(self, group_umo: str, locked: bool) -> ReplyPayload:
         """管理员锁定或解锁本局小队中途入队开关。"""
@@ -1986,6 +2031,7 @@ class TrpgOrchestrator:
                         lines.append(
                             f"  {idx}. {c.name}（{c.occupation}｜操控者：{m.owner_name}｜❤️ HP {c.hp}/{c.hp_max}）"
                         )
+                lines.append("💡 开团前可随时发 `/trpg 退队`（或 `/trpg 退队 @TA` / `/trpg 退队 <角色名>`）退出集结。")
             else:
                 lines.append("（暂无群友队友入队，选团后发 `/trpg 队友卡 随机` + `/trpg 入队` 即可组队同行）")
             return ReplyPayload(text="\n".join(lines))
