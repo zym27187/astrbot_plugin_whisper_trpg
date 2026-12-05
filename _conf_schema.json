@@ -96,6 +96,12 @@
     "default": true,
     "hint": "开启后，群友 @Bot 发送低语时不会同时触发 AstrBot 默认闲聊模型抢答。"
   },
+  "use_forward_message": {
+    "description": "使用多分段合并转发聊天记录发送所有跑团消息",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，所有跑团实况、角色卡、说明与回执均打包为需点开的 QQ 多分段合并转发卡片，彻底防止群聊刷屏；非 OneBot 平台或发送失败时自动降级。"
+  },
   "enable_card_image": {
     "description": "启用 Pillow 角色卡图片渲染",
     "type": "bool",

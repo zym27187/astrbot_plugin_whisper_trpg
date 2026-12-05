@@ -7,26 +7,82 @@ from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import At, Image, Plain
+from astrbot.api.message_components import At, Image, Node, Nodes, Plain
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .card_renderer import CharacterCardRenderer
 from .llm_client import AstrBotLlmBackend, TrpgLlmService
 from .models import BotPersonaProfile, RuleSystem
-from .orchestrator import OrchestratorConfig, ReplyPayload, TrpgOrchestrator
+from .orchestrator import (
+    ForwardSegment,
+    OrchestratorConfig,
+    ReplyPayload,
+    TrpgOrchestrator,
+)
 from .rules import parse_rule_system
 from .scenarios import ScenarioRepository
 from .storage import TrpgStorage
 
 
-class _AstrBotGroupMessenger:
-    """基于 AstrBot Context.send_message 的群聊主动推送适配器。"""
+def _build_forward_nodes(payload: ReplyPayload, bot_self_id: str = "") -> list[Node]:
+    """将 ReplyPayload 转换为 QQ 合并转发 Node 列表（文本与图片分别独立成节点确保兼容性）。"""
+    segments = list(payload.segments)
+    if not segments:
+        if payload.text:
+            segments.append(ForwardSegment(sender="🎭 脑内低语 · 跑团实况", text=payload.text))
+        if payload.image_path is not None and payload.image_path.is_file():
+            segments.append(
+                ForwardSegment(sender="🖼️ 角色卡面", image_path=payload.image_path)
+            )
 
-    def __init__(self, context: Context) -> None:
+    nodes: list[Node] = []
+    uid = bot_self_id.strip() if bot_self_id and str(bot_self_id).strip() != "0" else ""
+
+    def _make_node(content: list[Any], sender_name: str) -> Node:
+        if uid:
+            return Node(content=content, name=sender_name, uin=uid)
+        return Node(content=content, name=sender_name)
+
+    for seg in segments:
+        name = seg.sender.strip() or "🎭 脑内低语"
+        if seg.text.strip():
+            nodes.append(_make_node([Plain(seg.text.strip())], name))
+        if seg.image_path is not None and seg.image_path.is_file():
+            nodes.append(_make_node([Image.fromFileSystem(str(seg.image_path))], name))
+
+    if not nodes:
+        nodes.append(_make_node([Plain("（无内容）")], "🎭 脑内低语"))
+    return nodes
+
+
+class _AstrBotGroupMessenger:
+    """基于 AstrBot Context.send_message 的群聊主动推送适配器（默认多分段合并转发）。"""
+
+    def __init__(
+        self,
+        context: Context,
+        *,
+        use_forward: bool = True,
+        self_id_getter: Any = None,
+    ) -> None:
         self._context = context
+        self._use_forward = use_forward
+        self._self_id_getter = self_id_getter
 
     async def send(self, group_umo: str, payload: ReplyPayload) -> None:
-        chain = MessageChain()
+        if self._use_forward:
+            bot_uid = self._self_id_getter(group_umo) if callable(self._self_id_getter) else ""
+            nodes = _build_forward_nodes(payload, bot_self_id=bot_uid)
+            try:
+                chain = MessageChain([Nodes(nodes=nodes)]).use_t2i(False)
+                ok = await self._context.send_message(group_umo, chain)
+                if ok is not False:
+                    return
+                logger.warning("合并转发主动推送返回 False，自动降级为普通消息: umo=%s", group_umo)
+            except Exception as exc:
+                logger.warning("合并转发主动推送异常，自动降级为普通消息: %s", exc)
+
+        chain = MessageChain().use_t2i(False)
         if payload.text:
             chain.message(payload.text)
         if payload.image_path is not None and payload.image_path.is_file():
@@ -203,6 +259,9 @@ class WhisperTrpgPlugin(Star):
             max_reroll_count=max(0, int(config.get("max_reroll_count", 3) or 3)),
         )
         self._orch_cfg = orch_cfg
+        self._use_forward = bool(config.get("use_forward_message", True))
+        self._group_self_ids: dict[str, str] = {}
+        self._fallback_self_id: str = ""
         persona_provider = _AstrBotPersonaProvider(
             context,
             override_persona_id=str(config.get("override_persona_id", "") or ""),
@@ -212,7 +271,11 @@ class WhisperTrpgPlugin(Star):
             llm_service=llm_service,
             scenarios=scenarios,
             renderer=renderer,
-            messenger=_AstrBotGroupMessenger(context),
+            messenger=_AstrBotGroupMessenger(
+                context,
+                use_forward=self._use_forward,
+                self_id_getter=self._get_cached_self_id,
+            ),
             config=orch_cfg,
             persona_provider=persona_provider,
         )
@@ -235,7 +298,21 @@ class WhisperTrpgPlugin(Star):
     def _is_manager(self, event: AstrMessageEvent) -> bool:
         return bool(event.is_admin()) or str(event.get_sender_id()) in self._admin_users
 
+    def _remember_self_id(self, event: AstrMessageEvent) -> str:
+        sid = str(event.get_self_id() or "").strip()
+        if sid and sid != "0":
+            self._group_self_ids[event.unified_msg_origin] = sid
+            self._fallback_self_id = sid
+        return self._get_cached_self_id(event.unified_msg_origin)
+
+    def _get_cached_self_id(self, group_umo: str) -> str:
+        return self._group_self_ids.get(group_umo, self._fallback_self_id)
+
     def _build_event_result(self, event: AstrMessageEvent, payload: ReplyPayload) -> Any:
+        bot_uid = self._remember_self_id(event)
+        if self._use_forward:
+            nodes = _build_forward_nodes(payload, bot_self_id=bot_uid)
+            return event.chain_result([Nodes(nodes=nodes)]).use_t2i(False)
         components: list[Any] = []
         if payload.text:
             components.append(Plain(payload.text))
@@ -243,7 +320,14 @@ class WhisperTrpgPlugin(Star):
             components.append(Image.fromFileSystem(str(payload.image_path)))
         if not components:
             return event.plain_result("（无内容）")
-        return event.chain_result(components)
+        return event.chain_result(components).use_t2i(False)
+
+    def _plain_forward_result(self, event: AstrMessageEvent, text: str, sender: str = "🎭 脑内低语") -> Any:
+        """将简短提示或拦截消息也包装为合并转发卡片，统一防止刷屏。"""
+        return self._build_event_result(
+            event,
+            ReplyPayload(segments=[ForwardSegment(sender=sender, text=text)]),
+        )
 
     def _extract_command_args(self, raw_msg: str, prefixes: tuple[str, ...]) -> str:
         """从原始消息文本中剥离命令名，保留完整参数字符串。"""
@@ -300,61 +384,123 @@ class WhisperTrpgPlugin(Star):
 
         return target_id, target_name, sender_name, cleaned
 
-    def _help_text(self) -> str:
-        return (
-            "🎭 【脑内低语 · 第一视角跑团】指令手册\n"
-            "────────────────────────\n"
-            "📌 群聊与开团（绑定/解绑/结束需管理员）：\n"
-            "  /trpg 绑定        绑定本群为跑团实况群\n"
-            "  /trpg 解绑        解绑本群跑团监听\n"
-            "  /trpg 模组        查看可用内置与自定义剧本\n"
-            "  /trpg 开团 [主题或模组名]  开启一场新冒险\n"
-            "  /trpg 状态        查看当前场景、主角与低语进度\n"
-            "  /trpg 暂停 / 继续  暂停或恢复本群跑团\n"
-            "  /trpg 回溯        撤回上一回合（防翻车读档）\n"
-            "  /trpg 战报        生成本局精彩战报回顾\n"
-            "  /trpg 结束        结束当前跑团并归档战报\n\n"
-            "📜 主角车卡（默认 D&D 5e，自动关联 AstrBot 当前人格与外貌）：\n"
-            "  /trpg 车卡 随机 [dnd/coc/free] [职业]  基于当前人格一键随机车卡\n"
-            "  /trpg 车卡 定制 <自然语言描述>          基于当前人格定制微调车卡\n"
-            "  /trpg 车卡 向导                        3 步交互向导车卡（支持直接继承人格）\n"
-            "  /trpg 微调 <外貌/身份微调描述>          按模组需求微调当前主角设定\n"
-            "  /trpg 车卡 确认                        锁定草稿为主角卡\n"
-            "  /trpg 角色卡                           查看当前主角角色卡\n\n"
-            "🛡️ 群友队友 NPC（最多 5 人小队，支持 @其他群友 代车/拉入队）：\n"
-            "  /trpg 队友卡 [@群友] [随机/定制 <描述>]  给自己或帮其他群友车队友卡/查卡\n"
-            "  /trpg 入队 [@群友] / /trpg 离队 [@群友]  加入或退出小队（途中入队由 DM 剧情合流）\n"
-            "  /trpg 队伍                             查看当前全队阵容与血量状态\n"
-            "  /trpg 锁队 / 解锁                      管理员控制是否允许中途入队\n\n"
-            "🌀 群友脑内低语指挥与实况干预：\n"
-            "  /w 1~3 或 /w <自定义行动>（别名：/低语、/行动，或直接 @我 <内容>）\n"
-            "  /trpg 立即行动    提前结算低语；若无人低语则让主角立刻自主行动\n"
-            "  （每回合主角会自动给出 3 个预设行动，无人干预超时则由主角自主择一推进）"
+    def _build_manual_payload(self) -> ReplyPayload:
+        """构建多分段《脑内低语 · 使用说明书》载荷，点开即可按章节阅读。"""
+        return ReplyPayload(
+            segments=[
+                ForwardSegment(
+                    sender="📖 1/5 · 玩法简介（脑内低语）",
+                    text=(
+                        "🎭 【脑内低语 · 第一视角实况跑团】\n"
+                        "• Bot 本体作为【第一视角主角】深入冒险（自动继承当前群聊生效的 AstrBot 人格与外貌设定）。\n"
+                        "• 独立 DM LLM 负责世界推演与隐藏剧情，所有检定由 Python 真随机骰子引擎权威结算。\n"
+                        "• 群友既可作为【脑内低语参谋团】指挥主角，也可车卡【入队当随行队友 NPC】并肩作战！\n"
+                        "• 所有消息均采用多分段聊天记录折叠展示，彻底防刷屏。"
+                    ),
+                ),
+                ForwardSegment(
+                    sender="🚀 2/5 · 4 步快速开团流程",
+                    text=(
+                        "按以下顺序在目标群聊发送指令即可开跑：\n"
+                        "1️⃣ 管理员绑定本群：`/trpg 绑定`\n"
+                        "2️⃣ 给主角车卡（默认 D&D 5e）：`/trpg 车卡 随机`\n"
+                        "   （或 `/trpg 车卡 定制 <描述>` / `/trpg 车卡 向导`）\n"
+                        "3️⃣ 锁定主角卡：`/trpg 车卡 确认`\n"
+                        "4️⃣ 开启冒险：`/trpg 开团`（自动匹配内置模组）\n"
+                        "   或 `/trpg 开团 <模组名或任意自定义主题>`\n\n"
+                        "💡 先发 `/trpg 模组` 可查看所有内置与自定义剧本。"
+                    ),
+                ),
+                ForwardSegment(
+                    sender="📜 3/5 · 主角车卡、规则切换与微调",
+                    text=(
+                        "支持 3 套规则体系：`dnd`（西幻 d20，默认）、`coc`（克苏鲁 d100+SAN）、`free`（2d6 通用）：\n"
+                        "• `/trpg 车卡 随机 [dnd/coc/free] [职业]` — 基于当前人格随机车卡\n"
+                        "• `/trpg 车卡 定制 [规则] <描述>` — 基于当前人格定制微调车卡\n"
+                        "• `/trpg 车卡 向导` — 3 步交互车卡（第 2 步可回 `继承` 直接沿用当前人格）\n"
+                        "• `/trpg 微调 <外貌/身份描述>` — 按模组需求手动微调服饰、外貌或身份\n"
+                        "• `/trpg 车卡 确认` — 锁定草稿为主角卡\n"
+                        "• `/trpg 角色卡` — 查看当前主角档案与 Pillow 角色卡图片"
+                    ),
+                ),
+                ForwardSegment(
+                    sender="🛡️ 4/5 · 群友队友 NPC 与代车卡",
+                    text=(
+                        "单团全局上限 5 人（1 主角 + 最多 4 位群友队友，受模组推荐人数适配），支持 `@其他群友` 代车/代拉入队：\n"
+                        "• `/trpg 队友卡 [@群友] 随机 [规则] [职业]`（别名 `/trpg 我的卡`）\n"
+                        "• `/trpg 队友卡 [@群友] 定制 <设定描述>` — 定制队友卡\n"
+                        "• `/trpg 队友卡 [@群友]` — 查看自己或对方队友卡面\n"
+                        "• `/trpg 入队 [@群友]` — 开团前直接同行；开团中登记候补，下回合由 DM 安排剧情合流\n"
+                        "• `/trpg 离队 [@群友]` — 开团前直接退队；开团中由 DM 安排体面退场\n"
+                        "• `/trpg 队伍` — 查看全队血量/AC/SAN/状态与人数上限\n"
+                        "• `/trpg 锁队` / `/trpg 解锁` — 管理员控制是否允许中途入队"
+                    ),
+                ),
+                ForwardSegment(
+                    sender="🌀 5/5 · 实况干预、超时自动与团控",
+                    text=(
+                        "【每回合互动方式】\n"
+                        "• `/w 1~3`（或 `/w 选1`）— 选择主角拟定的预设行动\n"
+                        "• `/w <自定义内容>` 或 `@Bot <内容>` — 自由干预（别名 `/低语`、`/行动`）\n"
+                        "  · 在队群友发言自动作为其队友角色的亲自行动；离线时自动托管为活人感 AI 队友\n"
+                        "  · 未入队群友发言作为主角的脑内低语参谋团\n"
+                        "• 无人干预超过倒计时（默认 120 秒）主角将自主择一推进（连续 3 回合自动熔断防空转）\n"
+                        "• `/trpg 立即行动` — 提前结算低语；无低语时让主角立刻自主走下一步\n\n"
+                        "【团务管理与常用指令】\n"
+                        "• `/trpg 状态` / `/trpg 模组` / `/trpg 战报` / `/trpg 回溯`（撤回上回合）\n"
+                        "• `/trpg 暂停` / `/trpg 继续` / `/trpg 结束`（管理员）/ `/trpg 解绑`（管理员）\n"
+                        "• 随时发 `/trpg 使用说明` 或 `/跑团说明` 呼出本手册"
+                    ),
+                ),
+            ]
         )
+
+    @filter.command("跑团说明", alias={"跑团帮助", "跑团指南", "trpg说明", "脑内低语说明"})
+    async def cmd_trpg_manual(self, event: AstrMessageEvent) -> Any:
+        """快捷呼出《脑内低语》多分段使用说明。"""
+        await self._ensure_initialized()
+        yield self._build_event_result(event, self._build_manual_payload())
 
     @filter.command("trpg", alias={"跑团", "脑内低语"})
     async def cmd_trpg(self, event: AstrMessageEvent) -> Any:
-        """主指令入口：统一路由群聊管理、车卡与开团控制。"""
+        """主指令入口：统一路由群聊管理、车卡、队友与开团控制。"""
         await self._ensure_initialized()
-        if event.is_private_chat():
-            yield event.plain_result("⚠️ 请在目标群聊中使用跑团指令，以便群友共同参与脑内低语指挥。")
-            return
-
-        umo = event.unified_msg_origin
+        self._remember_self_id(event)
         args_str = self._extract_command_args(
             event.get_message_str(), ("trpg", "跑团", "脑内低语")
         )
-        if not args_str or args_str in ("help", "帮助", "?"):
-            yield event.plain_result(self._help_text())
+        if not args_str or args_str.lower() in (
+            "help",
+            "帮助",
+            "?",
+            "？",
+            "说明",
+            "使用说明",
+            "说明书",
+            "指南",
+            "玩法",
+            "手册",
+            "manual",
+            "guide",
+        ):
+            yield self._build_event_result(event, self._build_manual_payload())
             return
 
+        if event.is_private_chat():
+            yield self._plain_forward_result(
+                event,
+                "⚠️ 请在目标群聊中使用跑团指令，以便群友共同参与脑内低语与队友协同。",
+            )
+            return
+
+        umo = event.unified_msg_origin
         parts = args_str.split(maxsplit=1)
         sub = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
 
         if sub in ("绑定", "bind"):
             if not self._is_manager(event):
-                yield event.plain_result("⚠️ 仅管理员可执行 `/trpg 绑定`。")
+                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行 `/trpg 绑定`。")
                 return
             payload = await self.orchestrator.bind_group(umo, str(event.get_sender_id()))
             yield self._build_event_result(event, payload)
@@ -362,7 +508,7 @@ class WhisperTrpgPlugin(Star):
 
         if sub in ("解绑", "unbind"):
             if not self._is_manager(event):
-                yield event.plain_result("⚠️ 仅管理员可执行 `/trpg 解绑`。")
+                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行 `/trpg 解绑`。")
                 return
             payload = await self.orchestrator.unbind_group(umo)
             yield self._build_event_result(event, payload)
@@ -431,7 +577,7 @@ class WhisperTrpgPlugin(Star):
 
         if sub in ("锁队", "lock"):
             if not self._is_manager(event):
-                yield event.plain_result("⚠️ 仅管理员可执行 `/trpg 锁队`。")
+                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行 `/trpg 锁队`。")
                 return
             payload = await self.orchestrator.set_party_lock(umo, True)
             yield self._build_event_result(event, payload)
@@ -439,7 +585,7 @@ class WhisperTrpgPlugin(Star):
 
         if sub in ("解锁", "unlock"):
             if not self._is_manager(event):
-                yield event.plain_result("⚠️ 仅管理员可执行 `/trpg 解锁`。")
+                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行 `/trpg 解锁`。")
                 return
             payload = await self.orchestrator.set_party_lock(umo, False)
             yield self._build_event_result(event, payload)
@@ -477,7 +623,7 @@ class WhisperTrpgPlugin(Star):
 
         if sub in ("结束", "结团", "end", "stop"):
             if not self._is_manager(event):
-                yield event.plain_result("⚠️ 仅管理员可执行强制 `/trpg 结束`。")
+                yield self._plain_forward_result(event, "⚠️ 仅管理员可执行强制 `/trpg 结束`。")
                 return
             payload = await self.orchestrator.end_campaign(umo)
             yield self._build_event_result(event, payload)
@@ -489,7 +635,9 @@ class WhisperTrpgPlugin(Star):
                 yield self._build_event_result(event, payload)
             return
 
-        yield event.plain_result(f"❓ 未知子命令 `{sub}`，发送 `/trpg 帮助` 查看完整指令。")
+        yield self._plain_forward_result(
+            event, f"❓ 未知子命令 `{sub}`，发送 `/trpg 使用说明` 或 `/跑团说明` 查看完整指南。"
+        )
 
     async def _handle_char_subcommand(self, group_umo: str, rest: str) -> ReplyPayload:
         """分发 `/trpg 车卡 ...` 子命令。"""
@@ -652,6 +800,7 @@ class WhisperTrpgPlugin(Star):
     async def cmd_whisper(self, event: AstrMessageEvent) -> Any:
         """群友显式发送脑内低语指令。"""
         await self._ensure_initialized()
+        self._remember_self_id(event)
         if event.is_private_chat():
             return
         umo = event.unified_msg_origin
@@ -675,6 +824,7 @@ class WhisperTrpgPlugin(Star):
     async def on_group_message_whisper(self, event: AstrMessageEvent) -> Any:
         """监听绑定群聊中 @Bot（或开启前缀模式时的 > / ！ 开头）的脑内低语。"""
         await self._ensure_initialized()
+        self._remember_self_id(event)
         raw_text = (event.get_message_str() or "").strip()
         if not raw_text:
             return

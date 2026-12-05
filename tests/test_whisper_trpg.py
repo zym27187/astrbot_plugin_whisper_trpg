@@ -310,12 +310,15 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
 
         await asyncio.sleep(1.3)
 
-        # 应依次主动推送：Bot POV 独白 -> 骰点播报 -> DM 场景演绎
-        assert len(messenger.sent) == 3
-        assert "第一视角" in messenger.sent[0][1].text
-        assert "检定骰点结算" in messenger.sent[1][1].text
-        assert "第 1 回合" in messenger.sent[2][1].text
-        assert "半枚黄铜钥匙" in messenger.sent[2][1].text
+        # 整回合合并为 1 条多分段聊天记录推送：主角第一视角 -> 骰点 -> DM演绎 -> 小队状态 -> 下轮预设
+        assert len(messenger.sent) == 1
+        turn_payload = messenger.sent[0][1]
+        assert len(turn_payload.segments) == 5
+        assert "第一视角" in turn_payload.segments[0].text
+        assert "检定骰点结算" in turn_payload.segments[1].text
+        assert "第 1 回合" in turn_payload.segments[2].text
+        assert "半枚黄铜钥匙" in turn_payload.segments[3].text
+        assert "带着钥匙立刻摸上二楼齿轮间" in turn_payload.segments[4].text
 
         # 校验持久化状态
         campaign = await storage.get_active_campaign(umo)
@@ -330,7 +333,6 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
 
         # 验证调用角色隔离（开团pov预设 + 整合低语pov + 2次dm + 下轮pov预设）
         assert [c["role"] for c in backend.calls] == ["pov", "pov", "dm", "dm", "pov"]
-        assert "带着钥匙立刻摸上二楼齿轮间" in messenger.sent[2][1].text
 
         # 5. 测试回溯功能
         rb_res = await orchestrator.rollback_last_turn(umo)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -44,11 +44,30 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class ReplyPayload:
-    """统一消息载荷（支持文本与可选角色卡图片）。"""
+class ForwardSegment:
+    """合并转发聊天记录中的单个分段节点（支持自定义角色显示名、文本与图片）。"""
 
-    text: str
+    sender: str
+    text: str = ""
     image_path: Path | None = None
+
+
+@dataclass
+class ReplyPayload:
+    """统一消息载荷（支持多分段合并转发防刷屏，同时保留拼接纯文本便于日志与降级）。"""
+
+    text: str = ""
+    image_path: Path | None = None
+    segments: list[ForwardSegment] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.segments and not self.text:
+            self.text = "\n\n".join(s.text for s in self.segments if s.text)
+        if self.segments and self.image_path is None:
+            for seg in self.segments:
+                if seg.image_path is not None:
+                    self.image_path = seg.image_path
+                    break
 
 
 @dataclass
@@ -374,22 +393,40 @@ class TrpgOrchestrator:
     # ------------------------------------------------------------------
 
     def list_scenarios_payload(self) -> ReplyPayload:
-        """列出所有可用的内置与自定义模组。"""
+        """列出所有可用的内置与自定义模组（按模组分段防刷屏）。"""
         scenarios = self._scenarios.list_scenarios()
         if not scenarios:
             return ReplyPayload(
-                text="📚 当前暂无本地模组。你可以直接发 `/trpg 开团 <任意主题>` 由 DM 即兴生成隐藏剧本开团！"
+                segments=[
+                    ForwardSegment(
+                        sender="📚 模组库",
+                        text="当前暂无本地模组。你可以直接发 `/trpg 开团 <任意主题>` 由 DM 即兴生成隐藏剧本开团！",
+                    )
+                ]
             )
-        lines = ["📚 可用跑团模组列表："]
+        segments: list[ForwardSegment] = [
+            ForwardSegment(
+                sender="📚 可用跑团模组目录",
+                text=(
+                    f"共发现 {len(scenarios)} 个本地模组。\n"
+                    "发送 `/trpg 开团 <模组名或标识>` 游玩内置模组，或 `/trpg 开团 <自定义主题>` 即兴开团。"
+                ),
+            )
+        ]
         for idx, sc in enumerate(scenarios, start=1):
             tags = f" [{'/'.join(sc.tags)}]" if sc.tags else ""
             cap = min(sc.max_players, self._config.max_party_size)
-            lines.append(
-                f"{idx}. 《{sc.title}》（标识：`{sc.slug}`｜{rule_system_label(sc.rule_system)}｜推荐 {sc.min_players}~{cap} 人）{tags}\n"
-                f"   简介：{sc.summary}"
+            segments.append(
+                ForwardSegment(
+                    sender=f"📖 模组 {idx} · 《{sc.title}》",
+                    text=(
+                        f"标识：`{sc.slug}`\n"
+                        f"规则：{rule_system_label(sc.rule_system)}｜推荐 {sc.min_players}~{cap} 人{tags}\n"
+                        f"简介：{sc.summary}"
+                    ),
+                )
             )
-        lines.append("\n💡 使用 `/trpg 开团 <模组名或标识>` 游玩内置模组，或 `/trpg 开团 <自定义主题>` 即兴开团。")
-        return ReplyPayload(text="\n".join(lines))
+        return ReplyPayload(segments=segments)
 
     # ------------------------------------------------------------------
     # 车卡系统（随机 / 定制 / 向导 / 确认 / 查看）
@@ -403,6 +440,27 @@ class TrpgOrchestrator:
         except Exception as exc:
             logger.warning("渲染角色卡图片异常，自动降级为纯文本: %s", exc)
             return None
+
+    def _build_card_payload(
+        self, header: str, character: CharacterSheet, img: Path | None
+    ) -> ReplyPayload:
+        """构造角色卡多分段回复载荷（摘要段 + 独立卡面图片段或详细文本段）。"""
+        role_label = (
+            f"🛡️ 队友卡 · {character.name}"
+            if character.role_type == CharacterRole.COMPANION
+            else f"📜 主角档案 · {character.name}"
+        )
+        segments = [ForwardSegment(sender=role_label, text=header)]
+        if img is not None:
+            segments.append(ForwardSegment(sender=f"🖼️ 角色卡面 · {character.name}", image_path=img))
+        else:
+            segments.append(
+                ForwardSegment(
+                    sender=f"📋 详细面板 · {character.name}",
+                    text=format_character_text(character),
+                )
+            )
+        return ReplyPayload(segments=segments)
 
     async def create_random_character(
         self,
@@ -424,14 +482,11 @@ class TrpgOrchestrator:
                 reroll_count = existing_draft.reroll_count + 1
                 if reroll_count > self._config.max_reroll_count:
                     img = self._render_card_if_enabled(existing_draft)
-                    return ReplyPayload(
-                        text=(
-                            f"⚠️ 已达到最大重投次数（{self._config.max_reroll_count} 次），"
-                            "保留当前草稿卡！发送 `/trpg 车卡 确认` 锁定主角，或使用 `/trpg 车卡 定制 <描述>`。\n\n"
-                            + ("" if img else format_character_text(existing_draft))
-                        ).strip(),
-                        image_path=img,
+                    header = (
+                        f"⚠️ 已达到最大重投次数（{self._config.max_reroll_count} 次），"
+                        "保留当前草稿卡！发送 `/trpg 车卡 确认` 锁定主角，或使用 `/trpg 车卡 定制 <描述>`。"
                     )
+                    return self._build_card_payload(header, existing_draft, img)
                 await self._storage.archive_characters_by_status(group_umo, CharacterStatus.DRAFT)
 
             sheet = generate_random_character(
@@ -456,8 +511,7 @@ class TrpgOrchestrator:
                 f"🎲 随机车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
                 f"发送 `/trpg 车卡 确认` 锁定主角，`/trpg 微调 <描述>` 微调外貌/身份，或 `/trpg 车卡 随机` 重投（剩余 {remain} 次）。"
             )
-            text = header if img else f"{header}\n\n{format_character_text(sheet)}"
-            return ReplyPayload(text=text, image_path=img)
+            return self._build_card_payload(header, sheet, img)
 
     async def create_custom_character(
         self,
@@ -504,8 +558,7 @@ class TrpgOrchestrator:
                 f"✨ 定制车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
                 "数值已按规则点数上限校验。发送 `/trpg 车卡 确认` 锁定此主角，或 `/trpg 微调 <描述>` 继续微调。"
             )
-            text = header if img else f"{header}\n\n{format_character_text(sheet)}"
-            return ReplyPayload(text=text, image_path=img)
+            return self._build_card_payload(header, sheet, img)
 
     async def tweak_character(self, group_umo: str, instruction: str) -> ReplyPayload:
         """按群友或模组需求，手动微调当前主角（草稿或活跃）的外貌、身份或背景（保留核心数值与人格）。"""
@@ -549,10 +602,7 @@ class TrpgOrchestrator:
                 f"🎨 已完成主角设定微调：{char.name}（{char.occupation}）\n"
                 f"微调备注：{char.scenario_adaptation}"
             )
-            return ReplyPayload(
-                text=header if img else f"{header}\n\n{format_character_text(char)}",
-                image_path=img,
-            )
+            return self._build_card_payload(header, char, img)
 
     async def start_wizard(self, group_umo: str) -> ReplyPayload:
         """开启 4 步交互式向导车卡。"""
@@ -658,10 +708,7 @@ class TrpgOrchestrator:
                     f"🎉 向导车卡完成：{sheet.name}（{sheet.occupation}）！\n"
                     "发送 `/trpg 车卡 确认` 锁定为主角卡。"
                 )
-                return ReplyPayload(
-                    text=header if img else f"{header}\n\n{format_character_text(sheet)}",
-                    image_path=img,
-                )
+                return self._build_card_payload(header, sheet, img)
 
         desc = f"姓名：{wiz.name}；职业：{wiz.occupation}；性格：{wiz.personality}；补充设定：{ans}"
         return await self.create_custom_character(group_umo, desc, wiz.rule_system.value)
@@ -692,10 +739,7 @@ class TrpgOrchestrator:
                 f"🔒 主角档案已锁定：{draft.name}（{draft.occupation}｜{rule_system_label(draft.rule_system)}）！\n"
                 "现在可以发送 `/trpg 开团 [模组名或自定义主题]` 正式开启冒险！"
             )
-            return ReplyPayload(
-                text=header if img else f"{header}\n\n{format_character_text(draft)}",
-                image_path=img,
-            )
+            return self._build_card_payload(header, draft, img)
 
     async def get_character_payload(self, group_umo: str) -> ReplyPayload:
         """查看当前活跃（或最新草稿）角色卡。"""
@@ -705,12 +749,8 @@ class TrpgOrchestrator:
         if char is None:
             return ReplyPayload(text="ℹ️ 本群尚未创建角色卡，发送 `/trpg 车卡 随机` 即可快速开卡。")
         img = self._render_card_if_enabled(char)
-        if img is not None:
-            return ReplyPayload(
-                text=f"📜 当前主角档案：{char.name}（HP {char.hp}/{char.hp_max}｜SAN {char.san}/{char.san_max}）",
-                image_path=img,
-            )
-        return ReplyPayload(text=format_character_text(char))
+        header = f"📜 当前主角档案：{self._format_short_member_bar(char)}"
+        return self._build_card_payload(header, char, img)
 
     # ------------------------------------------------------------------
     # 群友个人队友车卡与小队管理（入队 / 离队 / 队伍 / 锁队）
@@ -786,10 +826,7 @@ class TrpgOrchestrator:
                 f"{by_prefix}{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
                 "发送 `/trpg 入队`（或 `/trpg 入队 @TA`）即可作为随行队友加入当前冒险小队。"
             )
-            return ReplyPayload(
-                text=header if img else f"{header}\n\n{format_character_text(sheet)}",
-                image_path=img,
-            )
+            return self._build_card_payload(header, sheet, img)
 
     async def create_user_custom_character(
         self,
@@ -861,10 +898,7 @@ class TrpgOrchestrator:
                 f"{by_prefix}{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
                 "发送 `/trpg 入队`（或 `/trpg 入队 @TA`）即可作为随行队友加入当前冒险小队！"
             )
-            return ReplyPayload(
-                text=header if img else f"{header}\n\n{format_character_text(sheet)}",
-                image_path=img,
-            )
+            return self._build_card_payload(header, sheet, img)
 
     async def get_user_character_payload(
         self, group_umo: str, user_id: str, user_name: str
@@ -879,17 +913,13 @@ class TrpgOrchestrator:
         if char is None:
             return ReplyPayload(
                 text=(
-                    f"ℹ️ [{user_name}] 你还没有自己的队友角色卡。\n"
-                    "发送 `/trpg 我的卡 随机` 或 `/trpg 我的卡 定制 <设定描述>` 即可快速车卡，车好后发 `/trpg 入队` 加入小队！"
+                    f"ℹ️ [{user_name}] 还没有队友角色卡。\n"
+                    "发送 `/trpg 队友卡 [@TA] 随机` 或 `/trpg 队友卡 [@TA] 定制 <设定描述>` 即可快速车卡，车好后发 `/trpg 入队` 加入小队！"
                 )
             )
         img = self._render_card_if_enabled(char)
-        if img is not None:
-            return ReplyPayload(
-                text=f"📜 [{user_name}] 的队友档案：{char.name}（{char.occupation}｜HP {char.hp}/{char.hp_max}）",
-                image_path=img,
-            )
-        return ReplyPayload(text=format_character_text(char))
+        header = f"📜 [{user_name}] 的队友档案：{self._format_short_member_bar(char)}"
+        return self._build_card_payload(header, char, img)
 
     async def join_party(
         self,
@@ -1321,7 +1351,7 @@ class TrpgOrchestrator:
                 names = "、".join(f"{c.name}({c.occupation})" for c in companions)
                 party_notice = f"🛡️ 同行队友（{total_party}/{max_players} 人）：{names}"
 
-            opening_text = self._format_scene_broadcast(
+            return self._build_scene_payload(
                 campaign=campaign,
                 character=character,
                 narration=world.current_narration,
@@ -1333,7 +1363,6 @@ class TrpgOrchestrator:
                 is_opening=True,
                 auto_scheduled=auto_scheduled,
             )
-            return ReplyPayload(text=opening_text)
 
     async def get_status_payload(self, group_umo: str) -> ReplyPayload:
         """返回本群当前跑团状态速览。"""
@@ -1369,13 +1398,19 @@ class TrpgOrchestrator:
             CampaignPhase.PAUSED: "已暂停",
         }.get(campaign.phase, campaign.phase.value)
 
-        lines = [
-            f"🎭 正在跑团：《{campaign.title}》｜第 {campaign.turn_count} 回合",
-            f"状态：{phase_zh}",
-            f"当前场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）",
+        segments: list[ForwardSegment] = [
+            ForwardSegment(
+                sender=f"🎭 跑团进度 · 《{campaign.title}》",
+                text=(
+                    f"回合：第 {campaign.turn_count} 回合\n"
+                    f"阶段：{phase_zh}\n"
+                    f"当前场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）"
+                ),
+            )
         ]
+        team_lines: list[str] = []
         if char:
-            lines.append("👑 主角：" + self._format_short_member_bar(char))
+            team_lines.append("👑 主角：" + self._format_short_member_bar(char))
         party_members = await self._storage.list_party_members(
             group_umo,
             campaign_id=int(campaign.id or 0),
@@ -1393,7 +1428,7 @@ class TrpgOrchestrator:
                 for m in party_members
                 if m.status in (PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN)
             )
-            lines.append(
+            team_lines.append(
                 f"🛡️ 随行队友（共 {1 + active_cnt}/{eff_max} 人）："
                 + "；".join(
                     f"{m.character.name}({'候补' if m.status == PartyMemberStatus.PENDING_JOIN else '待离队' if m.status == PartyMemberStatus.PENDING_LEAVE else f'HP {m.character.hp}/{m.character.hp_max}'})"
@@ -1401,14 +1436,23 @@ class TrpgOrchestrator:
                     if m.character is not None
                 )
             )
+        if team_lines:
+            segments.append(ForwardSegment(sender="📊 小队当前状态", text="\n".join(team_lines)))
         if campaign.world_state.clues:
-            lines.append(f"已获线索（{len(campaign.world_state.clues)}）：{'；'.join(campaign.world_state.clues[-5:])}")
-        if pending:
-            lines.append(
-                "本回合已收集低语：\n"
-                + "\n".join(f"- [{w.user_name}]: {w.content}" for w in pending.values())
+            segments.append(
+                ForwardSegment(
+                    sender=f"🔎 已获线索（{len(campaign.world_state.clues)}）",
+                    text="\n".join(f"- {c}" for c in campaign.world_state.clues[-8:]),
+                )
             )
-        return ReplyPayload(text="\n".join(lines))
+        if pending:
+            segments.append(
+                ForwardSegment(
+                    sender=f"🌀 本回合已收集指令（{len(pending)}）",
+                    text="\n".join(f"- [{w.user_name}]: {w.content}" for w in pending.values()),
+                )
+            )
+        return ReplyPayload(segments=segments)
 
     async def pause_campaign(self, group_umo: str) -> ReplyPayload:
         """暂停当前跑团与倒计时。"""
@@ -1472,7 +1516,15 @@ class TrpgOrchestrator:
             if char is not None
             else f"《{campaign.title}》已结束，共经历 {campaign.turn_count} 回合。"
         )
-        return ReplyPayload(text=f"🏁 跑团已结团：《{campaign.title}》\n\n{report}")
+        return ReplyPayload(
+            segments=[
+                ForwardSegment(
+                    sender=f"🏁 跑团结团 · 《{campaign.title}》",
+                    text=f"🏁 跑团已结团：《{campaign.title}》（共 {campaign.turn_count} 回合）",
+                ),
+                ForwardSegment(sender="📖 本局精彩战报", text=report),
+            ]
+        )
 
     async def rollback_last_turn(self, group_umo: str) -> ReplyPayload:
         """回溯到上一回合结束时的角色卡与世界状态。"""
@@ -1551,7 +1603,14 @@ class TrpgOrchestrator:
             campaign=campaign,
             turns=turns,
         )
-        return ReplyPayload(text=f"📖 《{campaign.title}》跑团战报\n\n{report}")
+        return ReplyPayload(
+            segments=[
+                ForwardSegment(
+                    sender=f"📖 跑团战报 · 《{campaign.title}》",
+                    text=report,
+                )
+            ]
+        )
 
     # ------------------------------------------------------------------
     # 群友低语收集与回合结算
@@ -1762,6 +1821,8 @@ class TrpgOrchestrator:
             )
 
             try:
+                turn_segments: list[ForwardSegment] = []
+
                 # 1. Bot 第一视角抉择（无人干预超时自主选择 / 整合队友动作与群友低语）
                 if autonomous:
                     pov = await self._llm.choose_autonomous_pov_action(
@@ -1773,15 +1834,15 @@ class TrpgOrchestrator:
                     )
                     bot_monologue = pov.monologue
                     bot_decision = pov.action
-                    await self._messenger.send(
-                        group_umo,
-                        ReplyPayload(
+                    turn_segments.append(
+                        ForwardSegment(
+                            sender=f"⏱️ {character.name} · 无人干预自主抉择",
                             text=(
                                 f"⏱️ 【无人干预 · {character.name} 自主抉择】\n"
                                 f"「{bot_monologue}」\n"
                                 f"▶ 自主行动：{bot_decision}"
-                            )
-                        ),
+                            ),
+                        )
                     )
                 elif self._config.pov_mode == "dual_llm":
                     pov = await self._llm.synthesize_bot_pov_action(
@@ -1794,15 +1855,15 @@ class TrpgOrchestrator:
                     )
                     bot_monologue = pov.monologue
                     bot_decision = pov.action
-                    await self._messenger.send(
-                        group_umo,
-                        ReplyPayload(
+                    turn_segments.append(
+                        ForwardSegment(
+                            sender=f"🧠 {character.name} · 第一视角",
                             text=(
                                 f"🧠 【{character.name} · 第一视角】\n"
                                 f"「{bot_monologue}」\n"
                                 f"▶ 最终行动：{bot_decision}"
-                            )
-                        ),
+                            ),
+                        )
                     )
                 else:
                     bot_monologue = ""
@@ -1812,9 +1873,11 @@ class TrpgOrchestrator:
                         else f"[{w.user_name}] {w.content}"
                         for w in whispers
                     )
-                    await self._messenger.send(
-                        group_umo,
-                        ReplyPayload(text=f"▶ 【{character.name} 与小队行动】{bot_decision}"),
+                    turn_segments.append(
+                        ForwardSegment(
+                            sender=f"▶ {character.name} · 小队行动",
+                            text=f"▶ 【{character.name} 与小队行动】{bot_decision}",
+                        )
                     )
 
                 # 2. DM 阶段 1：判断是否需要检定（支持指定队友主检定与队友协助）
@@ -1848,16 +1911,16 @@ class TrpgOrchestrator:
                         if matched_actor is not None:
                             actor_char = matched_actor
                     dice_res = perform_check(actor_char, check_req)
-                    await self._messenger.send(
-                        group_umo,
-                        ReplyPayload(
+                    turn_segments.append(
+                        ForwardSegment(
+                            sender=f"🎲 检定骰点 · {actor_char.name}",
                             text=format_dice_broadcast(
                                 dice_res,
                                 check_req.reason,
                                 actor_name=actor_char.name,
                                 assist_by=check_req.assist_by,
-                            )
-                        ),
+                            ),
+                        )
                     )
                     # 3. DM 阶段 2：依据真随机骰点演绎结果
                     resolved = await self._llm.dm_resolve_checked_action(
@@ -1966,8 +2029,8 @@ class TrpgOrchestrator:
                 await self._storage.save_character(character)
                 await self._storage.save_campaign(campaign)
 
-                # 5. 推送新场景或结局到群聊
-                scene_text = self._format_scene_broadcast(
+                # 5. 将整回合（主角决策 + 骰点 + DM演绎 + 状态变动 + 下轮预设 + 可选战报）合并为 1 条多分段聊天记录推送
+                scene_payload = self._build_scene_payload(
                     campaign=campaign,
                     character=character,
                     narration=dm_narration,
@@ -1980,9 +2043,8 @@ class TrpgOrchestrator:
                     auto_scheduled=auto_scheduled,
                     auto_limit_hit=auto_limit_hit,
                 )
-                await self._messenger.send(group_umo, ReplyPayload(text=scene_text))
+                turn_segments.extend(scene_payload.segments)
 
-                # 6. 定期滚动摘要压缩 / 结团战报
                 if ended:
                     all_turns = await self._storage.get_all_turns(int(campaign.id or 0))
                     report = await self._llm.generate_campaign_report(
@@ -1991,12 +2053,19 @@ class TrpgOrchestrator:
                         campaign=campaign,
                         turns=all_turns,
                     )
-                    await self._messenger.send(
-                        group_umo,
-                        ReplyPayload(text=f"🏁 冒险落幕 · 本局战报\n\n{report}"),
+                    turn_segments.append(
+                        ForwardSegment(
+                            sender=f"🏁 冒险落幕 · 《{campaign.title}》战报",
+                            text=report,
+                        )
                     )
-                elif (
-                    campaign.turn_count > 0
+
+                await self._messenger.send(group_umo, ReplyPayload(segments=turn_segments))
+
+                # 6. 定期滚动摘要压缩（后台静默落库，不打扰群聊）
+                if (
+                    not ended
+                    and campaign.turn_count > 0
                     and campaign.turn_count % self._config.summary_interval_turns == 0
                 ):
                     latest_chunk = await self._storage.get_recent_turns(
@@ -2031,7 +2100,7 @@ class TrpgOrchestrator:
                     ),
                 )
 
-    def _format_scene_broadcast(
+    def _build_scene_payload(
         self,
         *,
         campaign: CampaignState,
@@ -2047,62 +2116,85 @@ class TrpgOrchestrator:
         ending_type: str = "",
         auto_scheduled: bool = False,
         auto_limit_hit: bool = False,
-    ) -> str:
+    ) -> ReplyPayload:
+        """将场景播报拆分为结构清晰的多分段聊天记录载荷。"""
         ws = campaign.world_state
-        header = (
+        segments: list[ForwardSegment] = []
+
+        # 分段 A：标题 / 地点 / 入戏微调 / DM 剧情正文
+        title_line = (
             f"🎬 【开团序幕】《{campaign.title}》"
             if is_opening
             else f"🎭 【第 {campaign.turn_count} 回合】《{campaign.title}》"
         )
-        lines = [
-            header,
+        scene_header_lines = [
+            title_line,
             f"📍 {ws.scene_location}  ｜  🕒 {ws.time_label}  ｜  场景：{ws.scene_title}",
         ]
         if is_opening and adaptation_note:
             persona_tag = f"（关联人格：{character.persona_name}）" if character.persona_name else ""
-            lines.append(f"✨ 主角入戏微调{persona_tag}：{adaptation_note}")
+            scene_header_lines.append(f"✨ 主角入戏微调{persona_tag}：{adaptation_note}")
         if is_opening and party_notice:
-            lines.append(party_notice)
-        lines.extend(["─" * 24, narration.strip(), "─" * 24])
-        if changes:
-            lines.append("📊 本回合变动：" + " ｜ ".join(changes))
+            scene_header_lines.append(party_notice)
+        scene_header_lines.extend(["─" * 24, narration.strip()])
+        segments.append(
+            ForwardSegment(
+                sender=f"🎭 守秘人 DM · {'序幕' if is_opening else f'第 {campaign.turn_count} 回合'}",
+                text="\n".join(scene_header_lines),
+            )
+        )
 
-        lines.append("👑 " + self._format_short_member_bar(character))
+        # 分段 B：本回合变动 + 主角与随行队友状态栏
+        status_lines: list[str] = []
+        if changes:
+            status_lines.append("📊 本回合变动：" + " ｜ ".join(changes))
+        status_lines.append("👑 " + self._format_short_member_bar(character))
         if companions:
             for comp in companions:
-                lines.append("🤝 " + self._format_short_member_bar(comp))
-
+                status_lines.append("🤝 " + self._format_short_member_bar(comp))
         if ended:
             tag = f"（{ending_type}）" if ending_type else ""
-            lines.append(f"\n🏁 剧终{tag}！稍后将奉上本局精彩战报。")
-            return "\n".join(lines)
+            status_lines.append(f"\n🏁 剧终{tag}！")
+        segments.append(
+            ForwardSegment(sender="📊 小队状态面板", text="\n".join(status_lines))
+        )
 
+        if ended:
+            return ReplyPayload(segments=segments)
+
+        # 分段 C：主角即时内心反应 + 3 个预设行动 + 干预/超时操作提示
+        action_lines: list[str] = []
         if pov_reaction:
-            lines.append(f"\n💭 {character.name}心里嘀咕：「{pov_reaction}」")
-
+            action_lines.append(f"💭 {character.name}心里嘀咕：「{pov_reaction}」")
         if ws.suggested_actions:
             title_prefix = (
                 f"🧭 {character.name}盘算的预设行动："
                 if self._config.pov_mode == "dual_llm"
                 else "🧭 可选行动参考："
             )
-            lines.append(f"\n{title_prefix}")
+            action_lines.append(title_prefix)
             for idx, opt in enumerate(ws.suggested_actions, start=1):
-                lines.append(f"  {idx}. {opt}")
+                action_lines.append(f"  {idx}. {opt}")
 
         if auto_limit_hit:
-            lines.append(
+            action_lines.append(
                 f"\n💤 {character.name}已连续自主行动 {self._config.max_consecutive_auto_turns} 回合，"
                 "先原地喘口气等你回来！随时发送 `/w 1~3`、`/w <自定义干预>` 或 `@我` 即可接管并恢复实况自动推进。"
             )
         elif auto_scheduled:
-            lines.append(
-                f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>` / `@我` 随时干预（首条低语后 {self._config.whisper_collect_seconds} 秒结算）；"
-                f"\n⏱️ 若 {self._config.idle_auto_advance_seconds} 秒内无人干预，{character.name}将自主择一推进！"
+            action_lines.append(
+                f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>` / `@我` 随时干预（首条低语后 {self._config.whisper_collect_seconds} 秒结算）；\n"
+                f"⏱️ 若 {self._config.idle_auto_advance_seconds} 秒内无人干预，{character.name}将自主择一推进！"
             )
         else:
-            lines.append(
+            action_lines.append(
                 f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>` / `@我` 传递脑内低语！"
                 f"首条低语后 {self._config.whisper_collect_seconds} 秒结算。"
             )
-        return "\n".join(lines)
+        segments.append(
+            ForwardSegment(
+                sender=f"🧭 {character.name} · 下一步行动预设",
+                text="\n".join(action_lines),
+            )
+        )
+        return ReplyPayload(segments=segments)
