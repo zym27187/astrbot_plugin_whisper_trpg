@@ -428,7 +428,7 @@ class TrpgOrchestrator:
                                 segments=[
                                     ForwardSegment(
                                         sender="🎨 角色立绘",
-                                        text=f"⚠️ 为【{char_snapshot.name}】生成立绘未返回图片，请稍后重试或检查 GPT 生图 Provider 配置。",
+                                        text=f"⚠️ 为【{char_snapshot.name}】生成立绘未返回图片，请稍后重试。",
                                     )
                                 ]
                             ),
@@ -525,7 +525,7 @@ class TrpgOrchestrator:
                                 segments=[
                                     ForwardSegment(
                                         sender="🎨 实况场景 CG",
-                                        text="⚠️ 场景插画生图未返回图片，请稍后重试或检查 GPT 生图 Provider 配置。",
+                                        text="⚠️ 场景插画生图未返回图片，请稍后重试。",
                                     )
                                 ]
                             ),
@@ -573,12 +573,7 @@ class TrpgOrchestrator:
     ) -> ReplyPayload:
         """手动触发主角或群友队友的日系立绘生成（可选附带参考图二创）。"""
         if not self._is_image_gen_ready():
-            return ReplyPayload(
-                text=(
-                    "⚠️ 尚未开启 GPT 生图能力。请先在 AstrBot WebUI 插件配置中开启 `enable_gpt_image` "
-                    "并选择至少一个支持图片输出的 `image_provider_ids`。"
-                )
-            )
+            return ReplyPayload(text="⚠️ 当前暂未启用立绘生成功能。")
         if is_protagonist:
             char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
             if char is None:
@@ -668,12 +663,7 @@ class TrpgOrchestrator:
     ) -> ReplyPayload:
         """手动为当前跑团场景异步补画一张日系剧场 CG（不受自动冷却与张数上限限制）。"""
         if not self._is_image_gen_ready():
-            return ReplyPayload(
-                text=(
-                    "⚠️ 尚未开启 GPT 生图能力。请先在 AstrBot WebUI 插件配置中开启 `enable_gpt_image` "
-                    "并选择 `image_provider_ids`。"
-                )
-            )
+            return ReplyPayload(text="⚠️ 当前暂未启用场景插画生成功能。")
         campaign = await self._storage.get_active_campaign(group_umo)
         if campaign is None:
             return ReplyPayload(text="ℹ️ 当前没有进行中的跑团场景可供绘图。")
