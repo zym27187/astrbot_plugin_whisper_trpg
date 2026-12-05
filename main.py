@@ -671,7 +671,7 @@ class WhisperTrpgPlugin(Star):
         if payload is not None:
             yield self._build_event_result(event, payload)
 
-    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=10)
     async def on_group_message_whisper(self, event: AstrMessageEvent) -> Any:
         """监听绑定群聊中 @Bot（或开启前缀模式时的 > / ！ 开头）的脑内低语。"""
         await self._ensure_initialized()

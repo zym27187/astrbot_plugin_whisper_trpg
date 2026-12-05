@@ -896,9 +896,28 @@ async def test_companion_party_lifecycle_check_assist_cap_and_rollback(
         assert "伊蕾娜 协助" in dice_msgs[0]
         assert "2d20kh1" in dice_msgs[0]
 
-        # 校验 DM Prompt 中带入了候补李四剧情合流指令
+        # 校验 DM Prompt 中带入了候补李四剧情合流指令与队友自主意志防迫害边界
         dm_calls = [c for c in backend.calls if c["role"] == "dm"]
         assert any("本回合必须安排剧情合流的新队友" in c["user_prompt"] and "李四" in c["user_prompt"] for c in dm_calls)
+        assert any("队友自主意志铁律" in c["system_prompt"] for c in dm_calls)
+        pov_calls = [c for c in backend.calls if c["role"] == "pov"]
+        assert any("队友本人意志不可覆盖" in c["system_prompt"] for c in pov_calls)
+
+        # 校验 RESOLVING 结算期间仍拦截 @Bot（返回提示不漏给主聊天），而 PAUSED 暂停期间放行
+        camp_now = await storage.get_active_campaign(umo)
+        assert camp_now is not None
+        camp_now.phase = CampaignPhase.RESOLVING
+        await storage.save_campaign(camp_now)
+        assert await orchestrator.can_capture_whisper(umo) is True
+        busy_reply = await orchestrator.submit_whisper(umo, "u3", "王五", "结算时插嘴")
+        assert busy_reply is not None and "正在执行上一轮行动" in busy_reply.text
+
+        camp_now.phase = CampaignPhase.PAUSED
+        await storage.save_campaign(camp_now)
+        assert await orchestrator.can_capture_whisper(umo) is False
+
+        camp_now.phase = CampaignPhase.WAITING_WHISPERS
+        await storage.save_campaign(camp_now)
 
         # 校验张三独立状态补丁已持久化，且李四已从候补转正为在队
         z_after = await storage.get_character_by_id(int(z_before.id or 0))

@@ -357,13 +357,17 @@ class TrpgOrchestrator:
         return group_umo in self._wizards
 
     async def can_capture_whisper(self, group_umo: str) -> bool:
-        """判断当前群是否处于可接收群友脑内低语的状态。"""
+        """判断当前群是否处于跑团活跃交互阶段（含结算间隙，用于拦截 @Bot 避免主聊天抢答）。"""
         if not await self._storage.is_group_bound(group_umo):
             return False
         campaign = await self._storage.get_active_campaign(group_umo)
         if campaign is None:
             return False
-        return campaign.phase in (CampaignPhase.WAITING_WHISPERS, CampaignPhase.COLLECTING)
+        return campaign.phase in (
+            CampaignPhase.WAITING_WHISPERS,
+            CampaignPhase.COLLECTING,
+            CampaignPhase.RESOLVING,
+        )
 
     # ------------------------------------------------------------------
     # 模组列表
