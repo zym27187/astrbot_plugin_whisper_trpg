@@ -55,6 +55,8 @@ class OrchestratorConfig:
     default_rule_system: RuleSystem = RuleSystem.COC7_LITE
     default_target_umo: str = ""
     whisper_collect_seconds: int = 35
+    idle_auto_advance_seconds: int = 120
+    max_consecutive_auto_turns: int = 3
     max_whispers_per_turn: int = 12
     whisper_capture_mode: str = "command_only"
     suppress_default_chat: bool = True
@@ -95,6 +97,8 @@ class TrpgOrchestrator:
         self._locks: dict[str, asyncio.Lock] = {}
         self._pending_whispers: dict[str, dict[str, WhisperMessage]] = {}
         self._collect_tasks: dict[str, asyncio.Task[None]] = {}
+        self._idle_tasks: dict[str, asyncio.Task[None]] = {}
+        self._consecutive_auto_turns: dict[str, int] = {}
         self._wizards: dict[str, CreationWizardState] = {}
 
     def _get_lock(self, group_umo: str) -> asyncio.Lock:
@@ -110,6 +114,67 @@ class TrpgOrchestrator:
         if task is not None and task is not current and not task.done():
             task.cancel()
 
+    def _cancel_idle_task(self, group_umo: str) -> None:
+        task = self._idle_tasks.pop(group_umo, None)
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+
+    def _cancel_all_timers(self, group_umo: str) -> None:
+        self._cancel_collect_task(group_umo)
+        self._cancel_idle_task(group_umo)
+
+    def _is_auto_advance_paused_by_limit(self, group_umo: str) -> bool:
+        limit = self._config.max_consecutive_auto_turns
+        return limit > 0 and self._consecutive_auto_turns.get(group_umo, 0) >= limit
+
+    def _maybe_schedule_idle_advance(self, group_umo: str) -> bool:
+        """若启用了无人干预自动推进且未触达熔断上限，则启动超时自动决策计时器。"""
+        self._cancel_idle_task(group_umo)
+        if self._config.idle_auto_advance_seconds <= 0:
+            return False
+        if self._is_auto_advance_paused_by_limit(group_umo):
+            return False
+
+        async def _idle_worker() -> None:
+            try:
+                await asyncio.sleep(self._config.idle_auto_advance_seconds)
+                await self.resolve_turn(group_umo, autonomous=True)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.exception("无人干预自动推进任务异常: %s", exc)
+
+        self._idle_tasks[group_umo] = asyncio.create_task(_idle_worker())
+        return True
+
+    async def _refresh_pov_proposals(
+        self,
+        *,
+        group_umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        scene_narration: str,
+        recent_turns: list[TurnRecord],
+    ) -> str:
+        """在双引擎模式下由主视角 LLM 为当前场景生成预设行动，并返回主角即时内心反应。"""
+        if self._config.pov_mode != "dual_llm":
+            return ""
+        try:
+            proposal = await self._llm.propose_pov_actions(
+                umo=group_umo,
+                character=character,
+                campaign=campaign,
+                scene_narration=scene_narration,
+                recent_turns=recent_turns,
+            )
+            if proposal.proposed_actions:
+                campaign.world_state.suggested_actions = proposal.proposed_actions
+            return proposal.reaction
+        except Exception as exc:
+            logger.warning("主视角预设行动生成失败，沿用默认方向建议: %s", exc)
+            return ""
+
     async def initialize(self) -> None:
         """初始化存储并自动绑定配置里的默认目标群聊。"""
         await self._storage.initialize()
@@ -120,8 +185,8 @@ class TrpgOrchestrator:
 
     async def shutdown(self) -> None:
         """插件卸载时安全取消所有倒计时任务并关闭数据库。"""
-        for umo in list(self._collect_tasks.keys()):
-            self._cancel_collect_task(umo)
+        for umo in set(self._collect_tasks.keys()) | set(self._idle_tasks.keys()):
+            self._cancel_all_timers(umo)
         await self._storage.close()
 
     # ------------------------------------------------------------------
@@ -143,8 +208,9 @@ class TrpgOrchestrator:
 
     async def unbind_group(self, group_umo: str) -> ReplyPayload:
         """解除当前群聊的跑团绑定。"""
-        self._cancel_collect_task(group_umo)
+        self._cancel_all_timers(group_umo)
         self._pending_whispers.pop(group_umo, None)
+        self._consecutive_auto_turns.pop(group_umo, None)
         self._wizards.pop(group_umo, None)
         removed = await self._storage.unbind_group(group_umo)
         if not removed:
@@ -491,15 +557,26 @@ class TrpgOrchestrator:
                 story_summary="",
                 turn_count=0,
             )
+            pov_reaction = await self._refresh_pov_proposals(
+                group_umo=group_umo,
+                character=character,
+                campaign=campaign,
+                scene_narration=world.current_narration,
+                recent_turns=[],
+            )
             campaign = await self._storage.save_campaign(campaign)
             self._pending_whispers[group_umo] = {}
+            self._consecutive_auto_turns[group_umo] = 0
+            auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
 
             opening_text = self._format_scene_broadcast(
                 campaign=campaign,
                 character=character,
                 narration=world.current_narration,
                 changes=[],
+                pov_reaction=pov_reaction,
                 is_opening=True,
+                auto_scheduled=auto_scheduled,
             )
             return ReplyPayload(text=opening_text)
 
@@ -520,8 +597,18 @@ class TrpgOrchestrator:
 
         char = await self._storage.get_character_by_id(campaign.character_id)
         pending = self._pending_whispers.get(group_umo, {})
+        idle_active = group_umo in self._idle_tasks and not self._idle_tasks[group_umo].done()
+        if campaign.phase == CampaignPhase.WAITING_WHISPERS:
+            if idle_active:
+                wait_desc = f"等待干预（{self._config.idle_auto_advance_seconds}秒无人干预将由主角自动推进）"
+            elif self._is_auto_advance_paused_by_limit(group_umo):
+                wait_desc = "已达连续自动推进上限，等待群友低语唤醒"
+            else:
+                wait_desc = "等待首条脑内低语"
+        else:
+            wait_desc = ""
         phase_zh = {
-            CampaignPhase.WAITING_WHISPERS: "等待首条脑内低语",
+            CampaignPhase.WAITING_WHISPERS: wait_desc,
             CampaignPhase.COLLECTING: f"低语收集中（已收到 {len(pending)} 位群友）",
             CampaignPhase.RESOLVING: "DM 结算中",
             CampaignPhase.PAUSED: "已暂停",
@@ -554,7 +641,7 @@ class TrpgOrchestrator:
                 return ReplyPayload(text="ℹ️ 当前没有进行中的跑团。")
             if campaign.phase == CampaignPhase.PAUSED:
                 return ReplyPayload(text="ℹ️ 跑团已经处于暂停状态。")
-            self._cancel_collect_task(group_umo)
+            self._cancel_all_timers(group_umo)
             campaign.phase = CampaignPhase.PAUSED
             await self._storage.save_campaign(campaign)
             return ReplyPayload(text=f"⏸️ 已暂停《{campaign.title}》。发送 `/trpg 继续` 可随时恢复。")
@@ -570,10 +657,17 @@ class TrpgOrchestrator:
             campaign.phase = CampaignPhase.WAITING_WHISPERS
             await self._storage.save_campaign(campaign)
             self._pending_whispers[group_umo] = {}
+            self._consecutive_auto_turns[group_umo] = 0
+            auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
+            auto_tip = (
+                f"（若 {self._config.idle_auto_advance_seconds} 秒无人干预，主角将自主择一推进）"
+                if auto_scheduled
+                else ""
+            )
             return ReplyPayload(
                 text=(
                     f"▶️ 已恢复《{campaign.title}》（当前：{campaign.world_state.scene_location}）。\n"
-                    "群友们可以继续通过 `/w <建议>` 或 `@我` 传达脑内低语！"
+                    f"群友们可以继续通过 `/w 1~3`、`/w <建议>` 或 `@我` 传达脑内低语！{auto_tip}"
                 )
             )
 
@@ -583,8 +677,9 @@ class TrpgOrchestrator:
             campaign = await self._storage.get_active_campaign(group_umo)
             if campaign is None:
                 return ReplyPayload(text="ℹ️ 当前没有进行中的跑团。")
-            self._cancel_collect_task(group_umo)
+            self._cancel_all_timers(group_umo)
             self._pending_whispers.pop(group_umo, None)
+            self._consecutive_auto_turns.pop(group_umo, None)
             campaign.phase = CampaignPhase.ENDED
             await self._storage.save_campaign(campaign)
             char = await self._storage.get_character_by_id(campaign.character_id)
@@ -611,8 +706,9 @@ class TrpgOrchestrator:
             if campaign.phase == CampaignPhase.RESOLVING:
                 return ReplyPayload(text="⚠️ 当前回合正在结算中，请稍候再试。")
 
-            self._cancel_collect_task(group_umo)
+            self._cancel_all_timers(group_umo)
             self._pending_whispers[group_umo] = {}
+            self._consecutive_auto_turns[group_umo] = 0
 
             last_turn = await self._storage.pop_latest_turn(int(campaign.id or 0))
             if last_turn is None or not last_turn.pre_snapshot:
@@ -684,16 +780,21 @@ class TrpgOrchestrator:
             if campaign.phase == CampaignPhase.RESOLVING:
                 return ReplyPayload(text="⏳ 主角正在执行上一轮行动，DM 结算完毕后即可继续低语。")
 
+            # 收到群友干预：取消无人自动推进倒计时，重置连续自动熔断计数
+            self._cancel_idle_task(group_umo)
+            self._consecutive_auto_turns[group_umo] = 0
+
             bucket = self._pending_whispers.setdefault(group_umo, {})
             is_update = user_id in bucket
             was_empty = len(bucket) == 0
 
-            # 若群友直接回复数字 1/2/3，附带对应方向文本增强清晰度
+            # 若群友直接回复数字 1/2/3 或 选1/选2/选3，展开为对应的主角预设行动
             expanded = cleaned
-            if cleaned in ("1", "2", "3"):
-                idx = int(cleaned) - 1
+            choice_key = cleaned[1:].strip() if cleaned.startswith(("选", "#")) else cleaned
+            if choice_key in ("1", "2", "3"):
+                idx = int(choice_key) - 1
                 if 0 <= idx < len(campaign.world_state.suggested_actions):
-                    expanded = f"选择方向{cleaned}：{campaign.world_state.suggested_actions[idx]}"
+                    expanded = f"选择预设行动 {choice_key}：{campaign.world_state.suggested_actions[idx]}"
 
             bucket[user_id] = WhisperMessage(
                 user_id=user_id,
@@ -749,42 +850,53 @@ class TrpgOrchestrator:
         self._collect_tasks[group_umo] = asyncio.create_task(_timer_worker())
 
     async def trigger_resolve_now(self, group_umo: str) -> ReplyPayload | None:
-        """提前结束收集窗口并立即结算当前回合。"""
+        """提前结束收集窗口并立即结算当前回合；若无人低语则让主角立即自主抉择。"""
+        autonomous = False
         async with self._get_lock(group_umo):
             campaign = await self._storage.get_active_campaign(group_umo)
             if campaign is None:
                 return ReplyPayload(text="ℹ️ 当前没有进行中的跑团。")
             if campaign.phase == CampaignPhase.RESOLVING:
                 return ReplyPayload(text="⏳ 当前回合已在结算中，请稍候。")
+            if campaign.phase == CampaignPhase.PAUSED:
+                return ReplyPayload(text="⏸️ 当前跑团已暂停，请先 `/trpg 继续`。")
             if not self._pending_whispers.get(group_umo):
-                return ReplyPayload(text="ℹ️ 本回合还没有收到任何脑内低语，请先发 `/w <建议>`。")
-            self._cancel_collect_task(group_umo)
+                autonomous = True
+            self._cancel_all_timers(group_umo)
 
-        await self.resolve_turn(group_umo)
+        await self.resolve_turn(group_umo, autonomous=autonomous)
         return None
 
-    async def resolve_turn(self, group_umo: str) -> None:
-        """执行完整回合结算（POV 整合 -> DM 裁定 -> 真随机检定 -> DM 演绎 -> 持久化与播报）。"""
+    async def resolve_turn(self, group_umo: str, *, autonomous: bool = False) -> None:
+        """执行完整回合结算（POV 整合或自主抉择 -> DM 裁定 -> 真随机检定 -> DM 演绎 -> 生成下轮预设 -> 定时推进）。"""
         async with self._get_lock(group_umo):
             campaign = await self._storage.get_active_campaign(group_umo)
-            if campaign is None or campaign.phase not in (
-                CampaignPhase.WAITING_WHISPERS,
-                CampaignPhase.COLLECTING,
-            ):
+            if campaign is None:
                 return
-            bucket = self._pending_whispers.get(group_umo)
-            if not bucket:
-                campaign.phase = CampaignPhase.WAITING_WHISPERS
-                await self._storage.save_campaign(campaign)
-                return
+
+            bucket = self._pending_whispers.get(group_umo) or {}
+            if autonomous:
+                # 若倒计时到期瞬间群友已发来低语或团状态已变，则放弃自动推进，交给低语收集流程
+                if campaign.phase != CampaignPhase.WAITING_WHISPERS or bucket:
+                    return
+            else:
+                if campaign.phase not in (
+                    CampaignPhase.WAITING_WHISPERS,
+                    CampaignPhase.COLLECTING,
+                ):
+                    return
+                if not bucket:
+                    campaign.phase = CampaignPhase.WAITING_WHISPERS
+                    await self._storage.save_campaign(campaign)
+                    return
 
             character = await self._storage.get_character_by_id(campaign.character_id)
             if character is None:
                 return
 
-            whispers = list(bucket.values())
+            whispers = [] if autonomous else list(bucket.values())
             self._pending_whispers[group_umo] = {}
-            self._cancel_collect_task(group_umo)
+            self._cancel_all_timers(group_umo)
 
             pre_snapshot = build_snapshot(character, campaign)
             campaign.phase = CampaignPhase.RESOLVING
@@ -795,8 +907,27 @@ class TrpgOrchestrator:
             )
 
             try:
-                # 1. Bot 第一视角整合脑内低语（dual_llm 或 dm_only）
-                if self._config.pov_mode == "dual_llm":
+                # 1. Bot 第一视角抉择（无人干预超时自主选择 / 整合群友低语）
+                if autonomous:
+                    pov = await self._llm.choose_autonomous_pov_action(
+                        umo=group_umo,
+                        character=character,
+                        campaign=campaign,
+                        recent_turns=recent_turns,
+                    )
+                    bot_monologue = pov.monologue
+                    bot_decision = pov.action
+                    await self._messenger.send(
+                        group_umo,
+                        ReplyPayload(
+                            text=(
+                                f"⏱️ 【无人干预 · {character.name} 自主抉择】\n"
+                                f"「{bot_monologue}」\n"
+                                f"▶ 自主行动：{bot_decision}"
+                            )
+                        ),
+                    )
+                elif self._config.pov_mode == "dual_llm":
                     pov = await self._llm.synthesize_bot_pov_action(
                         umo=group_umo,
                         character=character,
@@ -887,6 +1018,32 @@ class TrpgOrchestrator:
                     pre_snapshot=pre_snapshot,
                 )
                 await self._storage.append_turn(turn_record)
+
+                # 若尚未结团，由主视角 LLM 为新场景拟定下一轮预设行动
+                pov_reaction = ""
+                auto_scheduled = False
+                auto_limit_hit = False
+                if not ended:
+                    if autonomous:
+                        self._consecutive_auto_turns[group_umo] = (
+                            self._consecutive_auto_turns.get(group_umo, 0) + 1
+                        )
+                    else:
+                        self._consecutive_auto_turns[group_umo] = 0
+
+                    updated_recent = [*recent_turns, turn_record][-self._config.recent_turns_window :]
+                    pov_reaction = await self._refresh_pov_proposals(
+                        group_umo=group_umo,
+                        character=character,
+                        campaign=campaign,
+                        scene_narration=dm_narration,
+                        recent_turns=updated_recent,
+                    )
+                    auto_limit_hit = self._is_auto_advance_paused_by_limit(group_umo)
+                    auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
+                else:
+                    self._consecutive_auto_turns.pop(group_umo, None)
+
                 await self._storage.save_character(character)
                 await self._storage.save_campaign(campaign)
 
@@ -896,9 +1053,12 @@ class TrpgOrchestrator:
                     character=character,
                     narration=dm_narration,
                     changes=changes,
+                    pov_reaction=pov_reaction,
                     is_opening=False,
                     ended=ended,
                     ending_type=state_patch.ending_type,
+                    auto_scheduled=auto_scheduled,
+                    auto_limit_hit=auto_limit_hit,
                 )
                 await self._messenger.send(group_umo, ReplyPayload(text=scene_text))
 
@@ -931,16 +1091,22 @@ class TrpgOrchestrator:
 
             except Exception as exc:
                 logger.exception("跑团回合结算发生异常，自动恢复等待态: %s", exc)
-                # 恢复等待低语状态，并把未消费低语放回，避免状态机锁死
+                # 恢复等待低语状态；若非自动推进则保留未消费低语，避免状态机锁死
                 campaign.phase = CampaignPhase.WAITING_WHISPERS
                 await self._storage.save_campaign(campaign)
-                self._pending_whispers[group_umo] = {w.user_id: w for w in whispers}
+                if not autonomous:
+                    self._pending_whispers[group_umo] = {w.user_id: w for w in whispers}
+                hint = (
+                    "可发送 `/w <建议>` 指挥或 `/trpg 立即行动` 重试。"
+                    if autonomous
+                    else "已保留大家的脑内低语，可稍后发送 `/trpg 立即行动` 重试，或补充新低语。"
+                )
                 await self._messenger.send(
                     group_umo,
                     ReplyPayload(
                         text=(
                             f"⚠️ 守秘人信号受到未知干扰（{type(exc).__name__}: {exc}），本回合尚未生效。\n"
-                            "已保留大家的脑内低语，可稍后发送 `/trpg 立即行动` 重试，或补充新低语。"
+                            f"{hint}"
                         )
                     ),
                 )
@@ -952,9 +1118,12 @@ class TrpgOrchestrator:
         character: CharacterSheet,
         narration: str,
         changes: list[str],
+        pov_reaction: str = "",
         is_opening: bool = False,
         ended: bool = False,
         ending_type: str = "",
+        auto_scheduled: bool = False,
+        auto_limit_hit: bool = False,
     ) -> str:
         ws = campaign.world_state
         header = (
@@ -996,13 +1165,32 @@ class TrpgOrchestrator:
             lines.append(f"\n🏁 剧终{tag}！稍后将奉上本局精彩战报。")
             return "\n".join(lines)
 
+        if pov_reaction:
+            lines.append(f"\n💭 {character.name}心里嘀咕：「{pov_reaction}」")
+
         if ws.suggested_actions:
-            lines.append("\n🧭 脑内浮现的方向参考：")
+            title_prefix = (
+                f"🧭 {character.name}盘算的预设行动："
+                if self._config.pov_mode == "dual_llm"
+                else "🧭 可选行动参考："
+            )
+            lines.append(f"\n{title_prefix}")
             for idx, opt in enumerate(ws.suggested_actions, start=1):
                 lines.append(f"  {idx}. {opt}")
 
-        lines.append(
-            f"\n💬 请发送 `/w <行动建议>`（或 `/w 1~3` / `@我 <建议>`）向主角传递脑内低语！"
-            f"首条低语后 {self._config.whisper_collect_seconds} 秒结算。"
-        )
+        if auto_limit_hit:
+            lines.append(
+                f"\n💤 {character.name}已连续自主行动 {self._config.max_consecutive_auto_turns} 回合，"
+                "先原地喘口气等你回来！随时发送 `/w 1~3`、`/w <自定义干预>` 或 `@我` 即可接管并恢复实况自动推进。"
+            )
+        elif auto_scheduled:
+            lines.append(
+                f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>` / `@我` 随时干预（首条低语后 {self._config.whisper_collect_seconds} 秒结算）；"
+                f"\n⏱️ 若 {self._config.idle_auto_advance_seconds} 秒内无人干预，{character.name}将自主择一推进！"
+            )
+        else:
+            lines.append(
+                f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>` / `@我` 传递脑内低语！"
+                f"首条低语后 {self._config.whisper_collect_seconds} 秒结算。"
+            )
         return "\n".join(lines)

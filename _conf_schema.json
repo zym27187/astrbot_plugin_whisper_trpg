@@ -48,6 +48,22 @@
     "maximum": 300,
     "hint": "场景发出后等待第 1 条低语，收到首条低语后启动此倒计时，给其他群友留出补充或反对的时间。"
   },
+  "idle_auto_advance_seconds": {
+    "description": "无人干预自动推进倒计时（秒）",
+    "type": "int",
+    "default": 120,
+    "minimum": 0,
+    "maximum": 1800,
+    "hint": "新场景与主角预设行动发出后，若超过此时间仍无群友低语干预，则由主视角 LLM 自动从预设行动中选择推进；设为 0 表示关闭自动推进。"
+  },
+  "max_consecutive_auto_turns": {
+    "description": "连续无人干预自动推进上限（回合）",
+    "type": "int",
+    "default": 3,
+    "minimum": 0,
+    "maximum": 50,
+    "hint": "防止半夜无人看群时无限空转消耗 Token。达到连续自动回合数后主角会原地等待群友低语唤醒；设为 0 表示不限制。"
+  },
   "max_whispers_per_turn": {
     "description": "单回合最多收集的低语条数",
     "type": "int",

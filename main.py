@@ -79,6 +79,8 @@ class WhisperTrpgPlugin(Star):
             backend=backend,
             bot_persona_hint=str(config.get("bot_persona_hint", "") or ""),
         )
+        raw_idle = config.get("idle_auto_advance_seconds", 120)
+        raw_auto_limit = config.get("max_consecutive_auto_turns", 3)
         orch_cfg = OrchestratorConfig(
             pov_mode=str(config.get("pov_mode", "dual_llm") or "dual_llm"),
             default_rule_system=parse_rule_system(
@@ -88,6 +90,12 @@ class WhisperTrpgPlugin(Star):
             default_target_umo=str(config.get("default_target_umo", "") or ""),
             whisper_collect_seconds=max(
                 5, int(config.get("whisper_collect_seconds", 35) or 35)
+            ),
+            idle_auto_advance_seconds=max(
+                0, int(120 if raw_idle is None else raw_idle)
+            ),
+            max_consecutive_auto_turns=max(
+                0, int(3 if raw_auto_limit is None else raw_auto_limit)
             ),
             max_whispers_per_turn=max(
                 1, int(config.get("max_whispers_per_turn", 12) or 12)
@@ -184,9 +192,10 @@ class WhisperTrpgPlugin(Star):
             "  /trpg 车卡 向导                        3 步交互向导车卡\n"
             "  /trpg 车卡 确认                        锁定草稿为主角卡\n"
             "  /trpg 角色卡                           查看当前主角角色卡\n\n"
-            "🌀 群友脑内低语指挥：\n"
-            "  /w <行动建议>（别名：/低语、/行动，或直接 @我 <建议>）\n"
-            "  /trpg 立即行动    提前结束低语倒计时，立刻结算"
+            "🌀 群友脑内低语指挥与实况干预：\n"
+            "  /w 1~3 或 /w <自定义行动>（别名：/低语、/行动，或直接 @我 <内容>）\n"
+            "  /trpg 立即行动    提前结算低语；若无人低语则让主角立刻自主行动\n"
+            "  （每回合主角会自动给出 3 个预设行动，无人干预超时则由主角自主择一推进）"
         )
 
     @filter.command("trpg", alias={"跑团", "脑内低语"})

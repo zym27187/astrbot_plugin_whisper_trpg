@@ -172,8 +172,16 @@ def extract_json_object(raw_text: str) -> dict[str, Any] | None:
 
 
 @dataclass
+class PovSceneProposal:
+    """Bot 第一视角面对新场景时的即时反应与自主提出的预设行动。"""
+
+    reaction: str
+    proposed_actions: list[str]
+
+
+@dataclass
 class PovDecisionResult:
-    """Bot 第一视角对群友低语的反应与最终行动。"""
+    """Bot 第一视角对群友低语（或自主决策）的反应与最终行动。"""
 
     monologue: str
     action: str
@@ -359,6 +367,110 @@ class TrpgLlmService:
                 "ending_conditions": "揭开核心真相并逃离或化解危机。",
             },
         }
+
+    async def propose_pov_actions(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        scene_narration: str,
+        recent_turns: list[TurnRecord],
+    ) -> PovSceneProposal:
+        """由 Bot 第一视角 LLM 面对当前场景生成即时心理反应与 3 个预设行动选项。"""
+        system_prompt = (
+            f"{self._bot_persona_hint}\n"
+            "你现在是一场实况跑团的【第一视角主角本人】。\n"
+            "DM 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
+            "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】供脑海里的群友挑选（群友也可以无视这些预设自行下令）。\n"
+            "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 利用自身特长或道具）。\n"
+            "严格只输出一个 JSON 对象：\n"
+            "{\n"
+            '  "reaction": "30~80字第一人称“我”面对当前场景的即时反应或内心吐槽",\n'
+            '  "proposed_actions": ["预设行动1（简短具体）", "预设行动2（简短具体）", "预设行动3（简短具体）"]\n'
+            "}"
+        )
+        user_prompt = (
+            f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
+            f"【你的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
+            f"{scene_narration}\n\n"
+            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}"
+        )
+        parsed, _ = await self._complete_json(
+            role="pov",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        if parsed:
+            reaction = str(parsed.get("reaction", "")).strip()[:120]
+            raw_actions = parsed.get("proposed_actions")
+            actions = (
+                [str(x).strip()[:60] for x in raw_actions if str(x).strip()][:3]
+                if isinstance(raw_actions, list)
+                else []
+            )
+            if actions:
+                return PovSceneProposal(reaction=reaction, proposed_actions=actions)
+
+        fallback_actions = list(campaign.world_state.suggested_actions)[:3] or [
+            "谨慎观察周围环境与潜在线索",
+            "检查随身装备并试探性地向前推进",
+            "先寻找掩体聆听四周动静",
+        ]
+        return PovSceneProposal(
+            reaction="脑子里的声音还没动静，我先自己盘算了几个备选办法……",
+            proposed_actions=fallback_actions,
+        )
+
+    async def choose_autonomous_pov_action(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        recent_turns: list[TurnRecord],
+    ) -> PovDecisionResult:
+        """无人干预超时后，由 Bot 第一视角 LLM 从当前预设行动中自行择一推进。"""
+        options = campaign.world_state.suggested_actions
+        options_text = (
+            "\n".join(f"{idx + 1}. {opt}" for idx, opt in enumerate(options))
+            or "（暂无预设选项，请自行决定一个合理行动）"
+        )
+        system_prompt = (
+            f"{self._bot_persona_hint}\n"
+            "你现在是一场实况跑团的【第一视角主角本人】。\n"
+            "等待了一段时间后，你脑海里的群友低语难得一片寂静，没有人给你出主意或干预。\n"
+            "请结合你的角色卡性格、当前理智/体力状态和眼前危局，**自主从你刚才列出的预设行动中选择最符合你当下心境的一项**（也可以略作细节发挥），果断行动推进剧情！\n"
+            "严格只输出一个 JSON 对象：\n"
+            "- monologue: 50~120字的第一人称“我”内心独白（自然吐槽脑内安静没人理你，说明为什么自己选了这个方案）\n"
+            "- action: 1~2句清晰、可执行的具体行动宣言（将交给 DM 进行规则裁决与检定）"
+        )
+        user_prompt = (
+            f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
+            f"【你当前的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
+            f"{campaign.world_state.current_narration}\n\n"
+            f"【你刚才拟定的预设行动】\n{options_text}\n\n"
+            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}"
+        )
+        parsed, raw = await self._complete_json(
+            role="pov",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        if parsed and (parsed.get("action") or parsed.get("monologue")):
+            monologue = str(parsed.get("monologue", "")).strip()
+            action = str(parsed.get("action", "")).strip() or monologue
+            return PovDecisionResult(monologue=monologue, action=action)
+
+        picked = options[0] if options else "深吸一口气，顺着眼前的线索谨慎向前探索"
+        return PovDecisionResult(
+            monologue=raw[:140] if raw else "脑海里居然一点声音都没有……算了，靠人不如靠己，我先按第一个想法动手！",
+            action=picked,
+        )
 
     async def synthesize_bot_pov_action(
         self,

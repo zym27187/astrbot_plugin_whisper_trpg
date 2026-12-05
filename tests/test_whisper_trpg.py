@@ -191,6 +191,18 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
     storage = TrpgStorage(tmp_path / "test.db")
     backend = FakeLlmBackend(
         responses=[
+            # 0. 开团后由 Bot POV 生成序幕预设行动
+            json.dumps(
+                {
+                    "reaction": "这钟楼阴森森的，门厅里居然还有湿脚印……",
+                    "proposed_actions": [
+                        "拿手电检查忏悔室门缝",
+                        "轻手轻脚上二楼齿轮间",
+                        "查看门厅石碑与值班日志",
+                    ],
+                },
+                ensure_ascii=False,
+            ),
             # 1. Bot POV 整合群友低语
             json.dumps(
                 {
@@ -223,16 +235,23 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
                         "scene_title": "忏悔室的秘密",
                         "scene_location": "圣奥古斯丁旧钟楼 · 忏悔室",
                         "time_label": "暴雨夜 · 23:22",
-                        "suggested_actions": [
-                            "立刻携带钥匙沿石梯上二楼齿轮间",
-                            "细读剪报上关于钟表匠的段落",
-                            "留在门厅监听头顶齿轮声的变化",
-                        ],
                     },
                 },
                 ensure_ascii=False,
             ),
-            # 4. 战报生成
+            # 4. 第 1 回合结束后由 Bot POV 生成下一轮预设行动
+            json.dumps(
+                {
+                    "reaction": "半枚带血钥匙？我后背发凉了，下一步去哪儿好……",
+                    "proposed_actions": [
+                        "带着钥匙立刻摸上二楼齿轮间",
+                        "先在原地把火灾剪报读完",
+                        "躲进忏悔室暗处聆听楼上动静",
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            # 5. 战报生成
             "这是一场跌宕起伏的钟楼调查，张三与李四的脑内争吵意外救了主角一命。",
         ]
     )
@@ -247,6 +266,7 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
         config=OrchestratorConfig(
             pov_mode="dual_llm",
             whisper_collect_seconds=1,
+            idle_auto_advance_seconds=0,
             max_whispers_per_turn=5,
             enable_card_image=True,
         ),
@@ -296,8 +316,9 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
         assert active_char is not None
         assert "半枚黄铜钥匙" in active_char.inventory
 
-        # 验证调用角色隔离（1次 pov + 2次 dm）
-        assert [c["role"] for c in backend.calls] == ["pov", "dm", "dm"]
+        # 验证调用角色隔离（开团pov预设 + 整合低语pov + 2次dm + 下轮pov预设）
+        assert [c["role"] for c in backend.calls] == ["pov", "pov", "dm", "dm", "pov"]
+        assert "带着钥匙立刻摸上二楼齿轮间" in messenger.sent[2][1].text
 
         # 5. 测试回溯功能
         rb_res = await orchestrator.rollback_last_turn(umo)
@@ -410,5 +431,156 @@ async def test_wizard_dm_only_summary_and_error_recovery(tmp_path: Path) -> None
         c2 = await storage.get_active_campaign(umo)
         assert c2 is not None and c2.turn_count == 2
         assert "潮汐铭文" in c2.story_summary
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pov_preset_actions_and_autonomous_timeout_with_circuit_breaker(
+    tmp_path: Path,
+) -> None:
+    """验证主视角 LLM 提供预设行动、无人干预超时自动选择推进、连续上限熔断与群友干预唤醒。"""
+    storage = TrpgStorage(tmp_path / "auto.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 开团序幕：POV 提出 3 个预设行动
+            json.dumps(
+                {
+                    "reaction": "门厅湿漉漉的，脑海里还挺安静，我自己先想三条路吧。",
+                    "proposed_actions": [
+                        "POV预设A：检查忏悔室木门",
+                        "POV预设B：试探走上二楼石梯",
+                        "POV预设C：先翻查随身手电和委托信",
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            # 自动回合 1：POV 自主选择
+            json.dumps(
+                {
+                    "monologue": "脑内居然没人搭理我，那我自己选预设A推开忏悔室看看！",
+                    "action": "执行POV预设A：推开忏悔室木门检查内部",
+                },
+                ensure_ascii=False,
+            ),
+            # 自动回合 1：DM 结算（无需检定）
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "忏悔室门轴发出刺耳吱呀声，你看见座位上放着一盏熄灭的油灯。",
+                    "state_patch": {"add_items": ["旧油灯"], "scene_title": "空荡忏悔室"},
+                },
+                ensure_ascii=False,
+            ),
+            # 自动回合 1 结束：POV 提供下轮预设
+            json.dumps(
+                {
+                    "reaction": "捡到盏旧油灯，楼上传来更响的齿轮声了。",
+                    "proposed_actions": ["点燃油灯上二楼", "检查油灯底部刻字", "原地等待动静"],
+                },
+                ensure_ascii=False,
+            ),
+            # 自动回合 2：POV 再次自主选择（将触发 2 回合熔断）
+            json.dumps(
+                {
+                    "monologue": "大家还在摸鱼啊……那我顺手看看油灯底下有没有线索！",
+                    "action": "检查旧油灯底部是否刻有暗记",
+                },
+                ensure_ascii=False,
+            ),
+            # 自动回合 2：DM 结算
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你在灯底刮开泥垢，辨认出一串数字：1996。",
+                    "state_patch": {"add_clues": ["油灯底部的1996刻痕"]},
+                },
+                ensure_ascii=False,
+            ),
+            # 自动回合 2 结束：POV 提供下轮预设
+            json.dumps(
+                {
+                    "reaction": "1996？我得缓口气，顺便等脑子里的参谋团醒醒。",
+                    "proposed_actions": ["拿着油灯冲上二楼", "在门厅大喊守夜人", "再搜索门厅角落"],
+                },
+                ensure_ascii=False,
+            ),
+            # 第 3 回合：群友自定义低语唤醒干预 -> POV 整合
+            json.dumps(
+                {
+                    "monologue": "终于有声音了！王五让我别磨蹭直接拉响门厅警铃，行，听你的！",
+                    "action": "用力拉响门厅墙边的铜制警铃测试守夜人反应",
+                },
+                ensure_ascii=False,
+            ),
+            # 第 3 回合：DM 结算
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "刺耳的铃声划破雨夜，二楼楼梯口很快探出一盏晃动的马灯与瘸腿老人的身影。",
+                    "state_patch": {"npc_updates": {"守夜人老周": "闻声下楼查看"}},
+                },
+                ensure_ascii=False,
+            ),
+            # 第 3 回合结束：POV 提供预设
+            json.dumps(
+                {
+                    "reaction": "还真把人摇出来了！",
+                    "proposed_actions": ["主动迎上去套话", "先躲柱子后暗中观察", "举起委托信试探老人"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            whisper_collect_seconds=1,
+            idle_auto_advance_seconds=1,
+            max_consecutive_auto_turns=2,
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:30001"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        await orchestrator.create_random_character(umo, "coc")
+        await orchestrator.confirm_character(umo)
+
+        # 1. 开团应展示 POV 提供的预设行动和无人干预自动推进提示
+        opened = await orchestrator.start_campaign(umo, "午夜钟楼")
+        assert "POV预设A：检查忏悔室木门" in opened.text
+        assert "1 秒内无人干预" in opened.text
+
+        # 2. 不做任何干预，等待 2.5 秒让系统连续自动推进 2 回合后触发熔断
+        await asyncio.sleep(2.5)
+        c_mid = await storage.get_active_campaign(umo)
+        assert c_mid is not None and c_mid.turn_count == 2
+        auto_msgs = [m[1].text for m in messenger.sent if "自主抉择" in m[1].text]
+        assert len(auto_msgs) == 2
+        assert any("连续自主行动 2 回合" in m[1].text for m in messenger.sent)
+
+        # 3. 熔断后继续等待 1.2 秒，确认不再自动推进第 3 回合（防空转）
+        await asyncio.sleep(1.2)
+        c_still = await storage.get_active_campaign(umo)
+        assert c_still is not None and c_still.turn_count == 2
+
+        # 4. 群友发送自定义干预唤醒，触发第 3 回合并恢复自动推进计时
+        w_reply = await orchestrator.submit_whisper(umo, "u5", "王五", "别磨蹭了，直接拉门厅警铃！")
+        assert w_reply is not None and "王五" in w_reply.text
+        await orchestrator.trigger_resolve_now(umo)
+
+        c_after = await storage.get_active_campaign(umo)
+        assert c_after is not None and c_after.turn_count == 3
+        assert "守夜人老周" in c_after.world_state.npcs
+        # 群友干预后熔断计数已归零，最新播报应恢复自动推进倒计时提示
+        assert "1 秒内无人干预" in messenger.sent[-1][1].text
     finally:
         await orchestrator.shutdown()
