@@ -602,6 +602,23 @@ class ScenarioDefinition:
 
 
 @dataclass
+class CampaignPreparation:
+    """群聊开团前选定的待筹备模组（先选团再车卡，严格一团一卡）。"""
+
+    group_umo: str = ""
+    scenario_slug: str = ""
+    title: str = ""
+    rule_system: RuleSystem = RuleSystem.DND5E_LITE
+    summary: str = ""
+    opening_scene: str = ""
+    min_players: int = 1
+    max_players: int = 5
+    force_mutator: bool | None = None
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass
 class CreationWizardState:
     """分步向导车卡的内存态会话。"""
 

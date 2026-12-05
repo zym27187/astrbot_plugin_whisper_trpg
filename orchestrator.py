@@ -22,6 +22,7 @@ from .llm_client import TrpgLlmService, format_llm_error, pick_random_mutator
 from .models import (
     BotPersonaProfile,
     CampaignPhase,
+    CampaignPreparation,
     CampaignState,
     CharacterRole,
     CharacterSheet,
@@ -223,6 +224,7 @@ class TrpgOrchestrator:
         sheet: CharacterSheet,
         persona: BotPersonaProfile,
         occupation_hint: str = "",
+        prep: CampaignPreparation | None = None,
     ) -> str | None:
         """将 AstrBot 当前人格（含外貌与性格）注入到角色卡中，同时保留规则掷骰数值。
 
@@ -242,6 +244,9 @@ class TrpgOrchestrator:
                 base_skills=sheet.skills,
                 base_attributes=sheet.attributes,
                 base_inventory=sheet.inventory,
+                scenario_title=prep.title if prep else "",
+                scenario_summary=prep.summary if prep else "",
+                opening_scene=prep.opening_scene if prep else "",
             )
             if not extracted:
                 failure_reason = "模型未返回有效 JSON 格式的角色设定"
@@ -727,10 +732,11 @@ class TrpgOrchestrator:
         return ReplyPayload(
             text=(
                 "✅ 本群已绑定为【脑内低语 · 第一视角跑团】实况群！\n"
-                "下一步：\n"
-                "1. 车卡：`/trpg 车卡 随机`、`/trpg 车卡 定制 <描述>` 或 `/trpg 车卡 向导`\n"
-                "2. 确认主角：`/trpg 车卡 确认`\n"
-                "3. 开团：`/trpg 开团 [模组名或自定义主题]`（可先发 `/trpg 模组` 查看内置剧本）"
+                "下一步（先选团、再车卡，严格一团一卡）：\n"
+                "1. 选团：发 `/trpg 模组` 查看内置剧本，再发 `/trpg 选团 <模组名或自定义主题>`\n"
+                "2. 车卡：`/trpg 车卡 随机`、`/trpg 车卡 定制 <描述>` 或 `/trpg 车卡 向导`\n"
+                "3. 确认主角：`/trpg 车卡 确认`（群友也可发 `/trpg 队友卡 随机` + `/trpg 入队` 集结）\n"
+                "4. 正式开团：`/trpg 开团`"
             )
         )
 
@@ -740,6 +746,7 @@ class TrpgOrchestrator:
         self._pending_whispers.pop(group_umo, None)
         self._consecutive_auto_turns.pop(group_umo, None)
         self._wizards.pop(group_umo, None)
+        await self._storage.delete_preparation(group_umo)
         removed = await self._storage.unbind_group(group_umo)
         if not removed:
             return ReplyPayload(text="ℹ️ 当前群聊尚未绑定跑团。")
@@ -778,7 +785,7 @@ class TrpgOrchestrator:
                 segments=[
                     ForwardSegment(
                         sender="📚 模组库",
-                        text="当前暂无本地模组。你可以直接发 `/trpg 开团 <任意主题>` 由 DM 即兴生成隐藏剧本开团！",
+                        text="当前暂无本地模组。你可以直接发 `/trpg 选团 <任意主题>` 由 DM 筹备即兴剧本！",
                     )
                 ]
             )
@@ -787,7 +794,7 @@ class TrpgOrchestrator:
                 sender="📚 可用跑团模组目录",
                 text=(
                     f"共发现 {len(scenarios)} 个本地模组。\n"
-                    "发送 `/trpg 开团 <模组名或标识>` 游玩内置模组，或 `/trpg 开团 <自定义主题>` 即兴开团。"
+                    "发送 `/trpg 选团 <模组名或标识>` 选定本局剧本并锁定规则，或 `/trpg 选团 <自定义主题> [dnd/coc/free]` 筹备即兴团。"
                 ),
             )
         ]
@@ -805,6 +812,206 @@ class TrpgOrchestrator:
                 )
             )
         return ReplyPayload(segments=segments)
+
+    # ------------------------------------------------------------------
+    # 选团筹备（先选团再车卡，严格一团一卡）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_topic_modifiers(topic: str) -> tuple[str, RuleSystem | None, bool | None]:
+        """解析选团/开团命令中的主体名称、可选规则提示与变体/原版后缀。"""
+        rule_aliases = {
+            "coc",
+            "coc7",
+            "coc7_lite",
+            "克苏鲁",
+            "dnd",
+            "dnd5e",
+            "dnd5e_lite",
+            "西幻",
+            "龙与地下城",
+            "奇幻",
+            "free",
+            "freeform",
+            "自由",
+            "通用",
+            "2d6",
+            "轻规则",
+        }
+        tokens = topic.strip().split()
+        force_mutator: bool | None = None
+        explicit_rule: RuleSystem | None = None
+        if tokens and tokens[-1].lower() in ("变体", "词缀", "扭曲", "mutator"):
+            force_mutator = True
+            tokens.pop()
+        elif tokens and tokens[-1].lower() in ("原版", "经典", "vanilla"):
+            force_mutator = False
+            tokens.pop()
+        if len(tokens) >= 2 and tokens[-1].lower() in rule_aliases:
+            explicit_rule = parse_rule_system(tokens.pop())
+        elif len(tokens) >= 2 and tokens[0].lower() in rule_aliases:
+            explicit_rule = parse_rule_system(tokens.pop(0))
+        return " ".join(tokens).strip(), explicit_rule, force_mutator
+
+    async def _archive_session_characters(self, group_umo: str) -> int:
+        """按【一团一卡】归档当前群内全部活跃/草稿角色卡并清理待集结队列与筹备记录。"""
+        archived_count = await self._storage.archive_all_active_characters(group_umo)
+        await self._storage.clear_waiting_party(group_umo)
+        await self._storage.delete_preparation(group_umo)
+        self._wizards.pop(group_umo, None)
+        return archived_count
+
+    async def select_scenario(self, group_umo: str, topic: str = "") -> ReplyPayload:
+        """选定本局要游玩的模组或自定义主题并进入筹备态（先选团，再车卡）。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+
+        raw = topic.strip()
+        if raw.lower() in ("取消", "清空", "退出", "cancel", "clear"):
+            return await self.cancel_preparation(group_umo)
+
+        async with self._get_lock(group_umo):
+            active_campaign = await self._storage.get_active_campaign(group_umo)
+            if active_campaign is not None:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ 当前正在进行《{active_campaign.title}》（第 {active_campaign.turn_count} 回合）。\n"
+                        "请先 `/trpg 结束` 当前团，再通过 `/trpg 选团 <模组名或主题>` 筹备下一局。"
+                    )
+                )
+
+            if not raw:
+                existing_prep = await self._storage.get_preparation(group_umo)
+                if existing_prep is not None:
+                    cap = min(existing_prep.max_players, self._config.max_party_size)
+                    return ReplyPayload(
+                        text=(
+                            f"📋 当前已选定筹备模组：《{existing_prep.title}》\n"
+                            f"规则：{rule_system_label(existing_prep.rule_system)}｜推荐 {existing_prep.min_players}~{cap} 人\n"
+                            f"简介：{existing_prep.summary or '自定义即兴主题'}\n\n"
+                            "下一步：发送 `/trpg 车卡 随机`（或定制/向导）为本局车卡，确认后发 `/trpg 开团`。\n"
+                            "如需更换模组请发 `/trpg 选团 <新模组名或主题>`，取消筹备发 `/trpg 选团 取消`。"
+                        )
+                    )
+                return self.list_scenarios_payload()
+
+            query, explicit_rule, force_mutator = self._parse_topic_modifiers(raw)
+            if not query:
+                return ReplyPayload(
+                    text="请指定模组名或自定义主题，例如：`/trpg 选团 星夜庭` 或 `/trpg 选团 暴风雪山庄悬案 coc`。"
+                )
+
+            scenario = self._scenarios.find_scenario(query)
+            if scenario is not None:
+                prep = CampaignPreparation(
+                    group_umo=group_umo,
+                    scenario_slug=scenario.slug,
+                    title=scenario.title,
+                    rule_system=scenario.rule_system,
+                    summary=scenario.summary,
+                    opening_scene=scenario.opening_scene,
+                    min_players=scenario.min_players,
+                    max_players=min(scenario.max_players, self._config.max_party_size),
+                    force_mutator=force_mutator,
+                )
+                source_tag = f"内置模组（`{scenario.slug}`）"
+            else:
+                chosen_rule = explicit_rule or self._config.default_rule_system
+                prep = CampaignPreparation(
+                    group_umo=group_umo,
+                    scenario_slug="",
+                    title=query[:30],
+                    rule_system=chosen_rule,
+                    summary=query[:200],
+                    opening_scene="",
+                    min_players=1,
+                    max_players=self._config.max_party_size,
+                    force_mutator=force_mutator,
+                )
+                source_tag = "即兴自定义主题"
+
+            existing_prep = await self._storage.get_preparation(group_umo)
+            switched = existing_prep is not None and (
+                existing_prep.title != prep.title
+                or existing_prep.scenario_slug != prep.scenario_slug
+                or existing_prep.rule_system != prep.rule_system
+            )
+            reset_note = ""
+            if switched or existing_prep is None:
+                archived = await self._storage.archive_all_active_characters(group_umo)
+                await self._storage.clear_waiting_party(group_umo)
+                self._wizards.pop(group_umo, None)
+                if archived > 0:
+                    reset_note = f"\n🧹 已按【一团一卡】自动归档先前的 {archived} 张筹备/旧角色卡并清空待集结队列，请为新模组重新车卡。"
+
+            await self._storage.save_preparation(prep)
+            past_runs = await self._storage.count_campaigns_by_title(group_umo, prep.title)
+            run_number = past_runs + 1
+            mutator_tip = ""
+            if force_mutator is True:
+                mutator_tip = "\n🌀 本局已手动开启【多周目扭曲词缀】。"
+            elif force_mutator is False:
+                mutator_tip = "\n📖 本局已手动锁定为【原版剧情】。"
+            elif self._config.enable_replay_mutator and run_number >= 2:
+                mutator_tip = f"\n🌀 检测到本群第 {run_number} 次游玩此模组，开团时将自动启用逻辑自洽扭曲词缀（如需原版请加 `原版`）。"
+
+            return ReplyPayload(
+                segments=[
+                    ForwardSegment(
+                        sender=f"📋 选团筹备 · 《{prep.title}》",
+                        text=(
+                            f"🎯 已选定本局模组：《{prep.title}》（{source_tag}）\n"
+                            f"规则锁定：{rule_system_label(prep.rule_system)}｜推荐人数：{prep.min_players}~{prep.max_players} 人\n"
+                            f"简介：{prep.summary}"
+                            f"{mutator_tip}"
+                            f"{reset_note}\n\n"
+                            "下一步（按本模组世界观车卡，严格一团一卡）：\n"
+                            "1️⃣ 主角车卡：`/trpg 车卡 随机 [职业]`、`/trpg 车卡 定制 <描述>` 或 `/trpg 车卡 向导`\n"
+                            "2️⃣ 确认主角：`/trpg 车卡 确认`\n"
+                            "3️⃣ 群友组队（可选）：`/trpg 队友卡 [@群友] 随机/定制` → `/trpg 入队`\n"
+                            "4️⃣ 正式启程：`/trpg 开团`"
+                        ),
+                    )
+                ]
+            )
+
+    async def cancel_preparation(self, group_umo: str) -> ReplyPayload:
+        """取消当前尚未开团的选团筹备，并归档筹备中的角色卡与集结队列。"""
+        async with self._get_lock(group_umo):
+            active = await self._storage.get_active_campaign(group_umo)
+            if active is not None:
+                return ReplyPayload(
+                    text=f"⚠️ 当前正在进行《{active.title}》，如需结束请使用 `/trpg 结束`。"
+                )
+            prep = await self._storage.get_preparation(group_umo)
+            if prep is None:
+                return ReplyPayload(text="ℹ️ 当前没有待开团的选团筹备。")
+            archived = await self._archive_session_characters(group_umo)
+            extra = f"（已同步归档 {archived} 张筹备角色卡）" if archived > 0 else ""
+            return ReplyPayload(
+                text=f"🗑️ 已取消《{prep.title}》的开团筹备{extra}。发送 `/trpg 选团 <模组名或主题>` 可重新选团。"
+            )
+
+    async def _require_preparation_for_protagonist(
+        self, group_umo: str
+    ) -> tuple[CampaignPreparation | None, ReplyPayload | None]:
+        """校验主角车卡前置条件：群已绑定、无进行中团、且已先选定本局模组。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return None, ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        active_campaign = await self._storage.get_active_campaign(group_umo)
+        if active_campaign is not None:
+            return None, ReplyPayload(
+                text=f"⚠️ 当前正在进行《{active_campaign.title}》，不可中途重车主角卡；如需开新团请先 `/trpg 结束`。"
+            )
+        prep = await self._storage.get_preparation(group_umo)
+        if prep is None:
+            return None, ReplyPayload(
+                text=(
+                    "⚠️ 请先选定本局模组再车卡（先选团、再车卡，严格一团一卡）！\n"
+                    "发送 `/trpg 模组` 查看内置剧本，再发 `/trpg 选团 <模组名或自定义主题>`（例如 `/trpg 选团 星夜庭`）。"
+                )
+            )
+        return prep, None
 
     # ------------------------------------------------------------------
     # 车卡系统（随机 / 定制 / 向导 / 确认 / 查看）
@@ -846,12 +1053,21 @@ class TrpgOrchestrator:
         rule_text: str = "",
         occupation_hint: str = "",
     ) -> ReplyPayload:
-        """一键随机生成（或重投）草稿角色卡。"""
-        if not await self._storage.is_group_bound(group_umo):
-            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
-
+        """为当前已选定模组随机生成（或重投）主角草稿角色卡。"""
         async with self._get_lock(group_umo):
-            rule_system = parse_rule_system(rule_text, default=self._config.default_rule_system)
+            prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
+            if err_payload is not None or prep is None:
+                return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
+
+            rule_system = prep.rule_system
+            rule_notice = ""
+            if rule_text.strip():
+                req_rule = parse_rule_system(rule_text, default=rule_system)
+                if req_rule != rule_system:
+                    rule_notice = (
+                        f"ℹ️ 当前已选定《{prep.title}》，已自动锁定规则为 {rule_system_label(rule_system)}。\n"
+                    )
+
             existing_draft = await self._storage.get_latest_character(
                 group_umo, CharacterStatus.DRAFT
             )
@@ -881,6 +1097,7 @@ class TrpgOrchestrator:
                     sheet=sheet,
                     persona=persona,
                     occupation_hint=occupation_hint,
+                    prep=prep,
                 )
                 if persona_error and existing_draft is not None:
                     # 人格提炼超时或失败时不白白消耗玩家重投机会
@@ -901,8 +1118,8 @@ class TrpgOrchestrator:
             else:
                 persona_tip = f"｜已关联人格「{sheet.persona_name}」" if sheet.persona_name else ""
             header = (
-                f"{warning_prefix}"
-                f"🎲 随机车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
+                f"{warning_prefix}{rule_notice}"
+                f"🎲 随机车卡完成（本局《{prep.title}》）：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
                 f"发送 `/trpg 车卡 确认` 锁定主角，`/trpg 微调 <描述>` 微调外貌/身份，或 `/trpg 车卡 随机` 重投（剩余 {remain} 次）。"
             )
             return self._build_card_payload(header, sheet, img)
@@ -913,16 +1130,26 @@ class TrpgOrchestrator:
         description: str,
         rule_text: str = "",
     ) -> ReplyPayload:
-        """根据自然语言描述生成经规则校验的定制角色卡。"""
-        if not await self._storage.is_group_bound(group_umo):
-            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        """为当前已选定模组根据自然语言描述生成经规则校验的定制角色卡。"""
         if not description.strip():
             return ReplyPayload(
                 text="请附上角色设定描述，例如：`/trpg 车卡 定制 一个怕黑但极擅长撬锁和吐槽的落魄私家侦探`"
             )
 
         async with self._get_lock(group_umo):
-            rule_system = parse_rule_system(rule_text, default=self._config.default_rule_system)
+            prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
+            if err_payload is not None or prep is None:
+                return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
+
+            rule_system = prep.rule_system
+            rule_notice = ""
+            if rule_text.strip():
+                req_rule = parse_rule_system(rule_text, default=rule_system)
+                if req_rule != rule_system:
+                    rule_notice = (
+                        f"ℹ️ 当前已选定《{prep.title}》，已自动锁定规则为 {rule_system_label(rule_system)}。\n"
+                    )
+
             persona = await self._resolve_persona(group_umo)
             llm_error: str | None = None
             try:
@@ -931,6 +1158,9 @@ class TrpgOrchestrator:
                     rule_system=rule_system,
                     description=description.strip(),
                     persona=persona,
+                    scenario_title=prep.title,
+                    scenario_summary=prep.summary,
+                    opening_scene=prep.opening_scene,
                 )
                 if not raw_data:
                     llm_error = "模型未返回有效 JSON 格式的角色设定"
@@ -960,8 +1190,8 @@ class TrpgOrchestrator:
                 else ""
             )
             header = (
-                f"{warning_prefix}"
-                f"✨ 定制车卡完成：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
+                f"{warning_prefix}{rule_notice}"
+                f"✨ 定制车卡完成（本局《{prep.title}》）：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
                 "数值已按规则点数上限校验。发送 `/trpg 车卡 确认` 锁定此主角，或 `/trpg 微调 <描述>` 继续微调。"
             )
             return self._build_card_payload(header, sheet, img)
@@ -1018,19 +1248,25 @@ class TrpgOrchestrator:
             return self._build_card_payload(header, char, img)
 
     async def start_wizard(self, group_umo: str) -> ReplyPayload:
-        """开启 4 步交互式向导车卡。"""
-        if not await self._storage.is_group_bound(group_umo):
-            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        """为当前已选定模组开启交互式向导车卡（自动锁定模组规则，2 步完成）。"""
+        prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
+        if err_payload is not None or prep is None:
+            return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
+
         self._wizards[group_umo] = CreationWizardState(
-            step=1, rule_system=self._config.default_rule_system
+            step=2, rule_system=prep.rule_system
+        )
+        persona = await self._resolve_persona(group_umo)
+        inherit_hint = (
+            f"\n（检测到当前人格「{persona.name}」，也可直接回复 `/trpg 车卡 答 继承` 按《{prep.title}》世界观本地化继承）"
+            if persona is not None
+            else ""
         )
         return ReplyPayload(
             text=(
-                "🧭 已开启【脑内低语 · 交互式车卡向导】（共 3 步，随时可发 `/trpg 车卡 取消` 退出）：\n"
-                "第 1 步：请发 `/trpg 车卡 答 <规则>` 选择规则体系：\n"
-                "- `coc`（克苏鲁精简版 d100 + SAN）\n"
-                "- `dnd`（西幻精简版 d20）\n"
-                "- `free`（通用叙事 2d6）"
+                f"🧭 已为《{prep.title}》开启【交互式车卡向导】（已锁定规则：{rule_system_label(prep.rule_system)}，共 2 步，随时可发 `/trpg 车卡 取消` 退出）：\n"
+                "第 1 步：请发 `/trpg 车卡 答 <姓名> <职业> <一句话性格>`\n"
+                f"例如：`/trpg 车卡 答 林深 游荡者 嘴硬心软但好奇心过剩`{inherit_hint}"
             )
         )
 
@@ -1050,23 +1286,6 @@ class TrpgOrchestrator:
         if not ans:
             return ReplyPayload(text="请在 `/trpg 车卡 答` 后输入你的回答。")
 
-        if wiz.step == 1:
-            wiz.rule_system = parse_rule_system(ans, default=self._config.default_rule_system)
-            wiz.step = 2
-            persona = await self._resolve_persona(group_umo)
-            inherit_hint = (
-                f"\n（检测到当前人格「{persona.name}」，也可直接回复 `/trpg 车卡 答 继承` 沿用当前人格的姓名、外貌与性格）"
-                if persona is not None
-                else ""
-            )
-            return ReplyPayload(
-                text=(
-                    f"✅ 已选择规则：{rule_system_label(wiz.rule_system)}\n"
-                    "第 2 步：请发 `/trpg 车卡 答 <姓名> <职业> <一句话性格>`\n"
-                    f"例如：`/trpg 车卡 答 林深 民俗记者 嘴硬心软但极度怕黑`{inherit_hint}"
-                )
-            )
-
         if wiz.step == 2:
             if ans in ("继承", "默认", "人格"):
                 persona = await self._resolve_persona(group_umo)
@@ -1076,8 +1295,8 @@ class TrpgOrchestrator:
                 wiz.step = 3
                 return ReplyPayload(
                     text=(
-                        f"✅ 将直接继承当前人格「{wiz.name or '默认人格'}」的姓名、外貌与性格！\n"
-                        "第 3 步：请发 `/trpg 车卡 答 <针对模组的补充/微调>`（或填 `自动` 直接完成建卡）"
+                        f"✅ 将基于当前人格「{wiz.name or '默认人格'}」按本局模组世界观本地化建卡！\n"
+                        "第 2 步：请发 `/trpg 车卡 答 <针对模组的补充/微调>`（或填 `自动` 直接完成建卡）"
                     )
                 )
             parts = ans.split(maxsplit=2)
@@ -1088,7 +1307,7 @@ class TrpgOrchestrator:
             return ReplyPayload(
                 text=(
                     f"✅ 已记录主角：{wiz.name}（{wiz.occupation}｜{wiz.personality}）\n"
-                    "第 3 步：请发 `/trpg 车卡 答 <背景与擅长方向>`（或填 `自动` 由引擎生成），完成最终建卡！"
+                    "第 2 步：请发 `/trpg 车卡 答 <背景与擅长方向>`（或填 `自动` 由引擎生成），完成最终建卡！"
                 )
             )
 
@@ -1096,10 +1315,13 @@ class TrpgOrchestrator:
         self._wizards.pop(group_umo, None)
         if ans in ("自动", "跳过", "skip"):
             async with self._get_lock(group_umo):
+                prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
+                if err_payload is not None or prep is None:
+                    return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
                 await self._storage.archive_characters_by_status(group_umo, CharacterStatus.DRAFT)
                 sheet = generate_random_character(
                     group_umo=group_umo,
-                    rule_system=wiz.rule_system,
+                    rule_system=prep.rule_system,
                     name_hint=wiz.name,
                     occupation_hint=wiz.occupation,
                 )
@@ -1111,6 +1333,7 @@ class TrpgOrchestrator:
                         sheet=sheet,
                         persona=persona,
                         occupation_hint=wiz.occupation,
+                        prep=prep,
                     )
                     if wiz.name and wiz.name != persona.name:
                         sheet.name = wiz.name
@@ -1126,7 +1349,7 @@ class TrpgOrchestrator:
                 )
                 header = (
                     f"{warning_prefix}"
-                    f"🎉 向导车卡完成：{sheet.name}（{sheet.occupation}）！\n"
+                    f"🎉 向导车卡完成（本局《{prep.title}》）：{sheet.name}（{sheet.occupation}）！\n"
                     "发送 `/trpg 车卡 确认` 锁定为主角卡。"
                 )
                 return self._build_card_payload(header, sheet, img)
@@ -1135,21 +1358,35 @@ class TrpgOrchestrator:
         return await self.create_custom_character(group_umo, desc, wiz.rule_system.value)
 
     async def confirm_character(self, group_umo: str) -> ReplyPayload:
-        """确认当前草稿角色卡为活跃主角卡。"""
+        """确认当前草稿角色卡为本局活跃主角卡。"""
         async with self._get_lock(group_umo):
+            active_campaign = await self._storage.get_active_campaign(group_umo)
+            if active_campaign is not None:
+                return ReplyPayload(
+                    text=f"⚠️ 当前正在进行《{active_campaign.title}》，请先 `/trpg 结束` 当前团再筹备新主角。"
+                )
+
+            prep = await self._storage.get_preparation(group_umo)
+            if prep is None:
+                return ReplyPayload(
+                    text="⚠️ 当前未选定筹备模组，请先 `/trpg 选团 <模组名或主题>` 再车卡确认。"
+                )
+
             draft = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
             if draft is None:
                 active = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
                 if active is not None:
                     return ReplyPayload(
-                        text=f"ℹ️ 当前已有活跃主角「{active.name}」，可直接 `/trpg 开团` 或重新 `/trpg 车卡 随机`。"
+                        text=f"ℹ️ 本局《{prep.title}》已有锁定主角「{active.name}」，可直接 `/trpg 开团` 或重新 `/trpg 车卡 随机`。"
                     )
                 return ReplyPayload(text="⚠️ 暂无待确认的草稿角色卡，请先 `/trpg 车卡 随机` 或 `/trpg 车卡 定制 <描述>`。")
 
-            active_campaign = await self._storage.get_active_campaign(group_umo)
-            if active_campaign is not None:
+            if draft.rule_system != prep.rule_system:
                 return ReplyPayload(
-                    text=f"⚠️ 当前正在进行《{active_campaign.title}》，请先 `/trpg 结束` 当前团再更换主角。"
+                    text=(
+                        f"⚠️ 该草稿卡规则（{rule_system_label(draft.rule_system)}）与当前选定模组《{prep.title}》"
+                        f"（{rule_system_label(prep.rule_system)}）不一致，请重新 `/trpg 车卡 随机`。"
+                    )
                 )
 
             await self._storage.archive_characters_by_status(group_umo, CharacterStatus.ACTIVE)
@@ -1165,8 +1402,8 @@ class TrpgOrchestrator:
                 else ""
             )
             header = (
-                f"🔒 主角档案已锁定：{draft.name}（{draft.occupation}｜{rule_system_label(draft.rule_system)}）！\n"
-                f"现在可以发送 `/trpg 开团 [模组名或自定义主题]` 正式开启冒险！{portrait_tip}"
+                f"🔒 本局主角档案已锁定（《{prep.title}》）：{draft.name}（{draft.occupation}｜{rule_system_label(draft.rule_system)}）！\n"
+                f"现在可以发送 `/trpg 开团` 正式踏入《{prep.title}》！（群友也可发 `/trpg 队友卡 随机` + `/trpg 入队` 同行）{portrait_tip}"
             )
             return self._build_card_payload(header, draft, img)
 
@@ -1185,19 +1422,27 @@ class TrpgOrchestrator:
     # 群友个人队友车卡与小队管理（入队 / 离队 / 队伍 / 锁队）
     # ------------------------------------------------------------------
 
-    async def _resolve_companion_rule_system(
-        self, group_umo: str, rule_text: str = ""
-    ) -> RuleSystem:
-        """确定群友车个人卡时的规则体系：显式指定 > 当前活跃团规则 > 活跃主角规则 > 全局默认。"""
-        if rule_text.strip():
-            return parse_rule_system(rule_text, default=self._config.default_rule_system)
+    async def _resolve_companion_context(
+        self, group_umo: str
+    ) -> tuple[RuleSystem, str, str, str] | None:
+        """确定群友车队友卡所绑定的本局规则与模组背景（活跃团 > 筹备选团；均无则返回 None）。"""
         campaign = await self._storage.get_active_campaign(group_umo)
         if campaign is not None:
-            return campaign.rule_system
-        protag = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
-        if protag is not None:
-            return protag.rule_system
-        return self._config.default_rule_system
+            return (
+                campaign.rule_system,
+                campaign.title,
+                "",
+                campaign.world_state.current_narration,
+            )
+        prep = await self._storage.get_preparation(group_umo)
+        if prep is not None:
+            return (
+                prep.rule_system,
+                prep.title,
+                prep.summary,
+                prep.opening_scene,
+            )
+        return None
 
     async def create_user_random_character(
         self,
@@ -1208,12 +1453,20 @@ class TrpgOrchestrator:
         occupation_hint: str = "",
         operator_name: str = "",
     ) -> ReplyPayload:
-        """群友为自己（或代其他群友）随机车一张队友角色卡。"""
+        """群友为自己（或代其他群友）按当前已选/进行中模组随机车一张队友角色卡。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
 
         async with self._get_lock(group_umo):
-            rule_system = await self._resolve_companion_rule_system(group_umo, rule_text)
+            ctx = await self._resolve_companion_context(group_umo)
+            if ctx is None:
+                return ReplyPayload(
+                    text=(
+                        "⚠️ 当前尚未选定本局模组，请先发 `/trpg 选团 <模组名或主题>`（例如 `/trpg 选团 星夜庭`），"
+                        "锁定规则后再车队友卡！"
+                    )
+                )
+            rule_system, scenario_title, _, _ = ctx
             await self._storage.archive_characters_by_status(
                 group_umo,
                 CharacterStatus.ACTIVE,
@@ -1247,9 +1500,9 @@ class TrpgOrchestrator:
 
             img = self._render_card_if_enabled(sheet)
             by_prefix = (
-                f"🎲 [{operator_name}] 已帮 [{sheet.owner_name}] 随机车好队友卡："
+                f"🎲 [{operator_name}] 已帮 [{sheet.owner_name}] 为《{scenario_title}》随机车好队友卡："
                 if operator_name and operator_name != sheet.owner_name
-                else f"🎲 [{sheet.owner_name}] 的队友角色卡已生成："
+                else f"🎲 [{sheet.owner_name}] 的《{scenario_title}》队友角色卡已生成："
             )
             header = (
                 f"{by_prefix}{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
@@ -1266,7 +1519,7 @@ class TrpgOrchestrator:
         rule_text: str = "",
         operator_name: str = "",
     ) -> ReplyPayload:
-        """群友为自己（或代其他群友）通过自然语言描述定制队友角色卡。"""
+        """群友为自己（或代其他群友）按当前已选/进行中模组通过自然语言定制队友角色卡。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
         if not description.strip():
@@ -1275,7 +1528,15 @@ class TrpgOrchestrator:
             )
 
         async with self._get_lock(group_umo):
-            rule_system = await self._resolve_companion_rule_system(group_umo, rule_text)
+            ctx = await self._resolve_companion_context(group_umo)
+            if ctx is None:
+                return ReplyPayload(
+                    text=(
+                        "⚠️ 当前尚未选定本局模组，请先发 `/trpg 选团 <模组名或主题>`（例如 `/trpg 选团 星夜庭`），"
+                        "锁定规则后再定制队友卡！"
+                    )
+                )
+            rule_system, scenario_title, scenario_summary, opening_scene = ctx
             llm_error: str | None = None
             try:
                 raw_data = await self._llm.generate_custom_character(
@@ -1283,6 +1544,9 @@ class TrpgOrchestrator:
                     rule_system=rule_system,
                     description=description.strip(),
                     persona=None,
+                    scenario_title=scenario_title,
+                    scenario_summary=scenario_summary,
+                    opening_scene=opening_scene,
                 )
                 if not raw_data:
                     llm_error = "模型未返回有效 JSON 格式的角色设定"
@@ -1324,9 +1588,9 @@ class TrpgOrchestrator:
 
             img = self._render_card_if_enabled(sheet)
             by_prefix = (
-                f"✨ [{operator_name}] 已帮 [{sheet.owner_name}] 定制好队友卡："
+                f"✨ [{operator_name}] 已帮 [{sheet.owner_name}] 为《{scenario_title}》定制好队友卡："
                 if operator_name and operator_name != sheet.owner_name
-                else f"✨ [{sheet.owner_name}] 的定制队友卡完成："
+                else f"✨ [{sheet.owner_name}] 的《{scenario_title}》定制队友卡完成："
             )
             warning_prefix = (
                 f"⚠️ 定制队友卡 LLM 调用失败：{llm_error}\n"
@@ -1393,6 +1657,20 @@ class TrpgOrchestrator:
             campaign = await self._storage.get_active_campaign(group_umo)
             # 1. 开团前集结阶段
             if campaign is None:
+                prep = await self._storage.get_preparation(group_umo)
+                if prep is None:
+                    return ReplyPayload(
+                        text="⚠️ 请先发 `/trpg 选团 <模组名或主题>` 确定本局模组后再集结入队。"
+                    )
+                if char.rule_system != prep.rule_system:
+                    return ReplyPayload(
+                        text=(
+                            f"⚠️ [{user_name}] 的队友卡规则为「{rule_system_label(char.rule_system)}」，"
+                            f"与当前筹备模组《{prep.title}》的「{rule_system_label(prep.rule_system)}」不一致。\n"
+                            "请重新发 `/trpg 队友卡 [@TA] 随机`（自动匹配本局规则）后再入队。"
+                        )
+                    )
+                effective_max = min(prep.max_players, self._config.max_party_size)
                 waiting = await self._storage.list_party_members(
                     group_umo,
                     campaign_id=None,
@@ -1405,13 +1683,13 @@ class TrpgOrchestrator:
                         m.owner_name = user_name or user_id
                         await self._storage.save_party_member(m)
                         return ReplyPayload(
-                            text=f"ℹ️ [{user_name}] 的队友【{char.name}】已在开团集结队列中（当前集结 {1 + len(waiting)}/{self._config.max_party_size} 人，含主角）。"
+                            text=f"ℹ️ [{user_name}] 的队友【{char.name}】已在《{prep.title}》集结队列中（当前集结 {1 + len(waiting)}/{effective_max} 人，含主角）。"
                         )
 
-                if 1 + len(waiting) >= self._config.max_party_size:
+                if 1 + len(waiting) >= effective_max:
                     return ReplyPayload(
                         text=(
-                            f"⚠️ 当前小队集结人数已达全局上限（{self._config.max_party_size} 人，含 Bot 主角）。\n"
+                            f"⚠️ 《{prep.title}》小队集结人数已达上限（{effective_max} 人，含 Bot 主角）。\n"
                             "开团后你依然可以通过 `/w <建议>` 作为脑内低语参谋团参与指挥！"
                         )
                     )
@@ -1432,8 +1710,8 @@ class TrpgOrchestrator:
                     p_tip = "\n🎨 已在后台异步绘制该队友的日系立绘，完成后将自动补发！"
                 return ReplyPayload(
                     text=(
-                        f"🛡️ {who_prefix}队友【{char.name}（{char.occupation}）】已加入冒险集结小队！\n"
-                        f"当前总人数：{1 + len(waiting) + 1}/{self._config.max_party_size} 人（含主角），开团时将直接同行。{p_tip}"
+                        f"🛡️ {who_prefix}队友【{char.name}（{char.occupation}）】已加入《{prep.title}》冒险集结小队！\n"
+                        f"当前总人数：{1 + len(waiting) + 1}/{effective_max} 人（含主角），开团时将直接同行。{p_tip}"
                     )
                 )
 
@@ -1573,6 +1851,7 @@ class TrpgOrchestrator:
 
         campaign = await self._storage.get_active_campaign(group_umo)
         if campaign is None:
+            prep = await self._storage.get_preparation(group_umo)
             protag = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
             waiting = await self._storage.list_party_members(
                 group_umo,
@@ -1580,15 +1859,26 @@ class TrpgOrchestrator:
                 statuses=(PartyMemberStatus.READY,),
                 with_characters=True,
             )
+            eff_max = (
+                min(prep.max_players, self._config.max_party_size)
+                if prep is not None
+                else self._config.max_party_size
+            )
+            title_tag = (
+                f"《{prep.title}》（{rule_system_label(prep.rule_system)}｜推荐 {prep.min_players}~{eff_max} 人）"
+                if prep is not None
+                else "尚未选团（请先 `/trpg 选团 <模组名或主题>`）"
+            )
             lines = [
-                f"🛡️ 开团前集结小队（当前 {(1 if protag else 0) + len(waiting)}/{self._config.max_party_size} 人）"
+                f"🛡️ 开团前集结小队（当前 {(1 if protag else 0) + len(waiting)}/{eff_max} 人）",
+                f"📋 筹备模组：{title_tag}",
             ]
             if protag:
                 lines.append(
                     f"👑 主角：{protag.name}（{protag.occupation}｜{rule_system_label(protag.rule_system)}）"
                 )
             else:
-                lines.append("👑 主角：尚未锁定（请先 `/trpg 车卡 随机` 并 `/trpg 车卡 确认`）")
+                lines.append("👑 主角：尚未锁定（选团后请 `/trpg 车卡 随机` 并 `/trpg 车卡 确认`）")
             if waiting:
                 for idx, m in enumerate(waiting, start=1):
                     c = m.character
@@ -1597,7 +1887,7 @@ class TrpgOrchestrator:
                             f"  {idx}. {c.name}（{c.occupation}｜操控者：{m.owner_name}｜❤️ HP {c.hp}/{c.hp_max}）"
                         )
             else:
-                lines.append("（暂无群友队友入队，发送 `/trpg 我的卡 随机` + `/trpg 入队` 即可组队同行）")
+                lines.append("（暂无群友队友入队，选团后发 `/trpg 队友卡 随机` + `/trpg 入队` 即可组队同行）")
             return ReplyPayload(text="\n".join(lines))
 
         protag = await self._storage.get_character_by_id(campaign.character_id)
@@ -1666,9 +1956,16 @@ class TrpgOrchestrator:
     # ------------------------------------------------------------------
 
     async def start_campaign(self, group_umo: str, topic: str = "") -> ReplyPayload:
-        """使用当前活跃角色卡开启一场跑团。"""
+        """使用当前已选定筹备模组与锁定主角卡正式开启一场跑团（先选团再车卡，严格一团一卡）。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+
+        # 快捷入口：若尚未选团但用户直接发了 `/trpg 开团 <模组名或主题>`，自动转入选团筹备态
+        if topic.strip():
+            existing_campaign = await self._storage.get_active_campaign(group_umo)
+            existing_prep = await self._storage.get_preparation(group_umo)
+            if existing_campaign is None and existing_prep is None:
+                return await self.select_scenario(group_umo, topic)
 
         async with self._get_lock(group_umo):
             existing = await self._storage.get_active_campaign(group_umo)
@@ -1677,29 +1974,61 @@ class TrpgOrchestrator:
                     text=f"⚠️ 本群已有进行中的团《{existing.title}》（第 {existing.turn_count} 回合）。如需重开请先 `/trpg 结束`。"
                 )
 
+            prep = await self._storage.get_preparation(group_umo)
+            if prep is None:
+                return ReplyPayload(
+                    text=(
+                        "⚠️ 尚未选定本局模组！本系统采用【先选团、再车卡、一团一卡】流程：\n"
+                        "1. 发 `/trpg 模组` 查看内置剧本，再发 `/trpg 选团 <模组名或自定义主题>`\n"
+                        "2. 为本局车卡并确认：`/trpg 车卡 随机` → `/trpg 车卡 确认`\n"
+                        "3. 发送 `/trpg 开团` 正式出发！"
+                    )
+                )
+
+            # 解析开团指令中可选的 `变体/原版` 覆盖，若附带了其他不同模组名则拦截防串团
+            query, _, override_mutator = self._parse_topic_modifiers(topic)
+            if query:
+                matched_query = self._scenarios.find_scenario(query)
+                same_scenario = (
+                    (matched_query is not None and matched_query.slug == prep.scenario_slug)
+                    or query.lower() == prep.title.lower()
+                    or (prep.scenario_slug and query.lower() == prep.scenario_slug.lower())
+                    or query.lower() in prep.title.lower()
+                )
+                if not same_scenario:
+                    return ReplyPayload(
+                        text=(
+                            f"⚠️ 当前已为《{prep.title}》筹备开团，不能直接开另一个模组「{query}」。\n"
+                            "如需更换模组请先发送 `/trpg 选团 <新模组名或主题>` 并重新车卡，或直接发 `/trpg 开团` 启动当前已筹备的团。"
+                        )
+                    )
+
             character = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
             if character is None:
                 return ReplyPayload(
-                    text="⚠️ 尚未锁定主角角色卡！请先 `/trpg 车卡 随机` 并 `/trpg 车卡 确认`。"
+                    text=(
+                        f"⚠️ 尚未为《{prep.title}》锁定主角角色卡！\n"
+                        "请先发 `/trpg 车卡 随机`（或定制/向导）并 `/trpg 车卡 确认`，再发 `/trpg 开团`。"
+                    )
                 )
 
-            # 解析可选后缀：变体/词缀（强制开启本局词缀）或 原版/经典（强制本局关闭词缀）
-            raw_tokens = topic.strip().split()
-            force_mutator: bool | None = None
-            if raw_tokens and raw_tokens[-1].lower() in ("变体", "词缀", "扭曲", "mutator"):
-                force_mutator = True
-                raw_tokens.pop()
-            elif raw_tokens and raw_tokens[-1].lower() in ("原版", "经典", "vanilla"):
-                force_mutator = False
-                raw_tokens.pop()
-            query = " ".join(raw_tokens).strip()
+            if character.rule_system != prep.rule_system:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ 当前主角卡规则（{rule_system_label(character.rule_system)}）与已选模组《{prep.title}》"
+                        f"（{rule_system_label(prep.rule_system)}）不一致。\n"
+                        "请重新发送 `/trpg 车卡 随机` 并 `/trpg 车卡 确认` 后再开团。"
+                    )
+                )
 
-            scenario = self._scenarios.find_scenario(query) if query else None
-            if not query and not scenario:
-                # 未指定主题时，优先挑选与主角规则匹配的内置模组
-                all_sc = self._scenarios.list_scenarios()
-                matched = [s for s in all_sc if s.rule_system == character.rule_system]
-                scenario = matched[0] if matched else (all_sc[0] if all_sc else None)
+            force_mutator = (
+                override_mutator if override_mutator is not None else prep.force_mutator
+            )
+            scenario = (
+                self._scenarios.find_scenario(prep.scenario_slug)
+                if prep.scenario_slug
+                else None
+            )
 
             if scenario is not None:
                 title = scenario.title
@@ -1716,10 +2045,10 @@ class TrpgOrchestrator:
                     suggested_actions=list(scenario.suggested_actions),
                 )
             else:
-                theme = query or "暴风雪山庄的诡异委托"
-                scenario_summary = theme
-                min_players = 1
-                max_players = self._config.max_party_size
+                theme = prep.title or "暴风雪山庄的诡异委托"
+                scenario_summary = prep.summary or theme
+                min_players = prep.min_players
+                max_players = min(prep.max_players, self._config.max_party_size)
                 waiting_preview = await self._storage.list_party_members(
                     group_umo,
                     campaign_id=None,
@@ -1730,6 +2059,7 @@ class TrpgOrchestrator:
                     m.character
                     for m in waiting_preview[: max(0, max_players - 1)]
                     if m.character is not None
+                    and m.character.rule_system == character.rule_system
                 ]
                 try:
                     generated = await self._llm.generate_improv_scenario(
@@ -1744,7 +2074,7 @@ class TrpgOrchestrator:
                     return ReplyPayload(
                         text=(
                             f"⚠️ 即兴剧本生成失败：{err_desc}\n"
-                            "本次开团未启动，请稍后重试，或发送 `/trpg 模组` 选择内置模组开团。"
+                            "本次开团未启动，请稍后重试，或发送 `/trpg 选团 <内置模组名>` 更换内置模组。"
                         )
                     )
                 title = str(generated.get("title", theme))[:30]
@@ -1838,6 +2168,8 @@ class TrpgOrchestrator:
                 party_locked=False,
             )
             campaign = await self._storage.save_campaign(campaign)
+            # 筹备已转为正式团，清除筹备槽
+            await self._storage.delete_preparation(group_umo)
 
             # 将开团前已集结的同规则队友编入本局（按先来后到至 max_players - 1）
             admitted_members = await self._storage.bind_waiting_party_to_campaign(
@@ -1845,7 +2177,12 @@ class TrpgOrchestrator:
                 int(campaign.id or 0),
                 max_companions=max(0, max_players - 1),
             )
-            companions = [m.character for m in admitted_members if m.character is not None]
+            companions = [
+                m.character
+                for m in admitted_members
+                if m.character is not None
+                and m.character.rule_system == campaign.rule_system
+            ]
 
             pov_reaction = await self._refresh_pov_proposals(
                 group_umo=group_umo,
@@ -1914,12 +2251,42 @@ class TrpgOrchestrator:
 
         campaign = await self._storage.get_active_campaign(group_umo)
         if campaign is None:
+            prep = await self._storage.get_preparation(group_umo)
+            if prep is None:
+                return ReplyPayload(
+                    text="🟡 已绑定｜尚未选团。发 `/trpg 模组` 查看内置剧本，再发 `/trpg 选团 <模组名或主题>` 开始筹备！"
+                )
             char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+            draft = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+            waiting = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=None,
+                statuses=(PartyMemberStatus.READY,),
+                with_characters=False,
+            )
+            eff_max = min(prep.max_players, self._config.max_party_size)
             if char:
                 return ReplyPayload(
-                    text=f"🟢 已就绪｜活跃主角：{char.name}（{char.occupation}），尚未开团。发送 `/trpg 开团` 开始冒险！"
+                    text=(
+                        f"🟢 筹备就绪｜模组：《{prep.title}》（{rule_system_label(prep.rule_system)}）\n"
+                        f"主角：{char.name}（{char.occupation}）｜已集结队友：{len(waiting)} 人（编制上限 {eff_max} 人）\n"
+                        "发送 `/trpg 开团` 正式踏入冒险！"
+                    )
                 )
-            return ReplyPayload(text="🟡 已绑定｜尚未车卡，发送 `/trpg 车卡 随机` 即可快速开卡。")
+            if draft:
+                return ReplyPayload(
+                    text=(
+                        f"🟡 筹备中｜模组：《{prep.title}》（{rule_system_label(prep.rule_system)}）\n"
+                        f"主角草稿：{draft.name}（{draft.occupation}，待确认）｜已集结队友：{len(waiting)} 人\n"
+                        "发送 `/trpg 车卡 确认` 锁定主角，或 `/trpg 车卡 随机` 重投。"
+                    )
+                )
+            return ReplyPayload(
+                text=(
+                    f"🟡 筹备中｜模组：《{prep.title}》（{rule_system_label(prep.rule_system)}｜推荐 {prep.min_players}~{eff_max} 人）\n"
+                    "尚未创建主角卡，请发送 `/trpg 车卡 随机`、`/trpg 车卡 定制 <描述>` 或 `/trpg 车卡 向导`。"
+                )
+            )
 
         char = await self._storage.get_character_by_id(campaign.character_id)
         pending = self._pending_whispers.get(group_umo, {})
@@ -2059,6 +2426,8 @@ class TrpgOrchestrator:
             await self._storage.save_campaign(campaign)
             char = await self._storage.get_character_by_id(campaign.character_id)
             turns = await self._storage.get_all_turns(int(campaign.id or 0))
+            # 严格一团一卡：结团自动归档本局主角与所有参战/活跃队友卡
+            archived_count = await self._archive_session_characters(group_umo)
 
         if char is not None:
             try:
@@ -2078,11 +2447,20 @@ class TrpgOrchestrator:
                 )
         else:
             report = f"《{campaign.title}》已结束，共经历 {campaign.turn_count} 回合。"
+        archive_tip = (
+            f"\n📦 本局 {archived_count} 张角色卡已按【一团一卡】自动归档留念。"
+            if archived_count > 0
+            else "\n📦 本局角色卡已按【一团一卡】封存留念。"
+        )
         return ReplyPayload(
             segments=[
                 ForwardSegment(
                     sender=f"🏁 跑团结团 · 《{campaign.title}》",
-                    text=f"🏁 跑团已结团：《{campaign.title}》（共 {campaign.turn_count} 回合）",
+                    text=(
+                        f"🏁 跑团已结团：《{campaign.title}》（共 {campaign.turn_count} 回合）"
+                        f"{archive_tip}\n"
+                        "开启下一场冒险请先发 `/trpg 选团 <模组名或主题>` 再重新车卡。"
+                    ),
                 ),
                 ForwardSegment(sender="📖 本局精彩战报", text=report),
             ]
@@ -2638,6 +3016,9 @@ class TrpgOrchestrator:
 
                 await self._storage.save_character(character)
                 await self._storage.save_campaign(campaign)
+                if ended:
+                    # 严格一团一卡：剧情自然完结或主角阵亡/失智后自动归档本局全部存活角色卡
+                    await self._archive_session_characters(group_umo)
 
                 # 5. 将整回合（主角决策 + 骰点 + DM演绎 + 状态变动 + 下轮预设 + 可选战报）合并为 1 条多分段聊天记录推送
                 scene_payload = self._build_scene_payload(
@@ -2674,7 +3055,10 @@ class TrpgOrchestrator:
                     turn_segments.append(
                         ForwardSegment(
                             sender=f"🏁 冒险落幕 · 《{campaign.title}》战报",
-                            text=report,
+                            text=(
+                                f"{report}\n\n"
+                                "📦 本局角色卡已按【一团一卡】自动归档留念。开启下一局请先发 `/trpg 选团 <模组名或主题>` 再重新车卡。"
+                            ),
                         )
                     )
 

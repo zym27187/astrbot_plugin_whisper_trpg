@@ -10,6 +10,7 @@ import aiosqlite
 
 from .models import (
     CampaignPhase,
+    CampaignPreparation,
     CampaignState,
     CharacterRole,
     CharacterSheet,
@@ -31,6 +32,20 @@ CREATE TABLE IF NOT EXISTS group_bindings (
     group_umo TEXT PRIMARY KEY,
     bound_by TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS campaign_preparations (
+    group_umo TEXT PRIMARY KEY,
+    scenario_slug TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    rule_system TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    opening_scene TEXT NOT NULL DEFAULT '',
+    min_players INTEGER NOT NULL DEFAULT 1,
+    max_players INTEGER NOT NULL DEFAULT 5,
+    force_mutator INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS characters (
@@ -223,6 +238,129 @@ class TrpgStorage:
         )
         rows = await cursor.fetchall()
         return [str(r["group_umo"]) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 选团筹备管理（先选团再车卡）
+    # ------------------------------------------------------------------
+
+    async def save_preparation(self, prep: CampaignPreparation) -> CampaignPreparation:
+        """保存或覆盖群聊当前选定的筹备模组。"""
+        now = utc_now_iso()
+        if not prep.created_at:
+            prep.created_at = now
+        prep.updated_at = now
+        force_val = (
+            None
+            if prep.force_mutator is None
+            else (1 if prep.force_mutator else 0)
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO campaign_preparations (
+                group_umo, scenario_slug, title, rule_system, summary,
+                opening_scene, min_players, max_players, force_mutator,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(group_umo) DO UPDATE SET
+                scenario_slug = excluded.scenario_slug,
+                title = excluded.title,
+                rule_system = excluded.rule_system,
+                summary = excluded.summary,
+                opening_scene = excluded.opening_scene,
+                min_players = excluded.min_players,
+                max_players = excluded.max_players,
+                force_mutator = excluded.force_mutator,
+                updated_at = excluded.updated_at
+            """,
+            (
+                prep.group_umo,
+                prep.scenario_slug,
+                prep.title,
+                prep.rule_system.value,
+                prep.summary,
+                prep.opening_scene,
+                prep.min_players,
+                prep.max_players,
+                force_val,
+                prep.created_at,
+                prep.updated_at,
+            ),
+        )
+        await self.conn.commit()
+        return prep
+
+    async def get_preparation(self, group_umo: str) -> CampaignPreparation | None:
+        """读取群聊当前已选定的筹备模组。"""
+        cursor = await self.conn.execute(
+            "SELECT * FROM campaign_preparations WHERE group_umo = ?",
+            (group_umo,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        raw_force = row["force_mutator"]
+        return CampaignPreparation(
+            group_umo=str(row["group_umo"]),
+            scenario_slug=str(row["scenario_slug"] or ""),
+            title=str(row["title"] or ""),
+            rule_system=RuleSystem(row["rule_system"]),
+            summary=str(row["summary"] or ""),
+            opening_scene=str(row["opening_scene"] or ""),
+            min_players=int(row["min_players"]),
+            max_players=int(row["max_players"]),
+            force_mutator=None if raw_force is None else bool(raw_force),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    async def delete_preparation(self, group_umo: str) -> bool:
+        """清除群聊当前的选团筹备记录。"""
+        cursor = await self.conn.execute(
+            "DELETE FROM campaign_preparations WHERE group_umo = ?",
+            (group_umo,),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def clear_waiting_party(self, group_umo: str) -> None:
+        """清空群聊开团前未绑定正式团的集结队列。"""
+        await self.conn.execute(
+            "DELETE FROM party_members WHERE group_umo = ? AND campaign_id IS NULL",
+            (group_umo,),
+        )
+        await self.conn.commit()
+
+    async def archive_all_active_characters(self, group_umo: str) -> int:
+        """将群内所有 DRAFT/ACTIVE 状态的角色卡（含主角与群友队友）归档为 ARCHIVED。
+
+        已标记为 DEAD 的阵亡卡保持原状；返回本次归档的角色卡数量。
+        """
+        cursor = await self.conn.execute(
+            """
+            SELECT id, sheet_json FROM characters
+            WHERE group_umo = ? AND status IN (?, ?)
+            """,
+            (group_umo, CharacterStatus.DRAFT.value, CharacterStatus.ACTIVE.value),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return 0
+        now = utc_now_iso()
+        for row in rows:
+            data = json.loads(row["sheet_json"])
+            data["status"] = CharacterStatus.ARCHIVED.value
+            data["updated_at"] = now
+            await self.conn.execute(
+                "UPDATE characters SET status = ?, sheet_json = ?, updated_at = ? WHERE id = ?",
+                (
+                    CharacterStatus.ARCHIVED.value,
+                    json.dumps(data, ensure_ascii=False),
+                    now,
+                    row["id"],
+                ),
+            )
+        await self.conn.commit()
+        return len(rows)
 
     # ------------------------------------------------------------------
     # 角色卡管理

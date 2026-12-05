@@ -453,8 +453,11 @@ class TrpgLlmService:
         base_skills: dict[str, int] | None = None,
         base_attributes: dict[str, int] | None = None,
         base_inventory: list[str] | None = None,
+        scenario_title: str = "",
+        scenario_summary: str = "",
+        opening_scene: str = "",
     ) -> dict[str, Any]:
-        """将 AstrBot 当前人格按目标规则世界观本地化转译为跑团角色档案（保留灵魂、杜绝原文照抄）。"""
+        """将 AstrBot 当前人格按目标规则与已选模组世界观本地化转译为跑团角色档案（保留灵魂、杜绝原文照抄）。"""
         localization_guide = _build_rule_localization_guide(rule_system)
         chassis_rule = (
             "5. 【规则职业与技能底盘一致性】本次随机车卡已由骰子引擎掷出基础职业、属性与核心技能。"
@@ -464,18 +467,25 @@ class TrpgLlmService:
             if base_occupation.strip()
             else ""
         )
+        scenario_rule = (
+            "6. 【贴合本局已选模组】本次车卡已预先选定模组，请让角色的外貌着装（含气候/时代细节）、"
+            "随身物品与背景入场缘由天然契合该模组世界观，且严禁剧透任何未知幕后真相。\n"
+            if scenario_title.strip()
+            else ""
+        )
         system_prompt = (
             "你是资深 TRPG 车卡与世界观本土化顾问。请把下方给定的 Bot 原人格，转化为完全融入当前规则世界观的跑团主角档案。\n"
             f"当前规则：{rule_system_label(rule_system)}。\n\n"
             f"{localization_guide}\n"
-            f"{chassis_rule}\n"
+            f"{chassis_rule}"
+            f"{scenario_rule}\n"
             "严格只输出一个 JSON 对象：\n"
             "- name: 主角姓名（优先保留原人格中的角色名/昵称）\n"
             "- race: 种族（契合当前规则与原人格设定；未提及时填 人类）\n"
             "- occupation: 契合当前规则、已掷出技能底盘与原人格气质的本土化职业/身份（12字以内）\n"
-            "- appearance: 50~130字【世界观本地化后】的流畅人物外貌与着装描写（保留发色、瞳色、发型轮廓、配色与气质，服饰必须已转译为当前世界观制式，禁止照抄现代服饰与画图 tag）\n"
+            "- appearance: 50~130字【世界观本地化后】的流畅人物外貌与着装描写（保留发色、瞳色、发型轮廓、配色与气质，服饰必须已转译为当前世界观与模组气候制式，禁止照抄现代服饰与画图 tag）\n"
             "- personality: 一句话本土化的核心性格与气质描写（自然有戏味，严禁抄写 AI 回复规则或网络热梗）\n"
-            "- background: 60~135字【完全融入当前世界观】的背景故事，保留原人格处事底色并自然融入“脑海里能听见陌生/异界低语”的伏笔（严禁出现“群友”“摸鱼”“搭子”等出戏词）\n"
+            "- background: 60~135字【完全融入当前世界观与本局模组】的背景故事，保留原人格处事底色并自然融入“脑海里能听见陌生/异界低语”的伏笔（严禁出现“群友”“摸鱼”“搭子”等出戏词）\n"
             "- traits: 2~3个贴合该世界观与角色灵魂的特质短语列表（简练有跑团风味，无网络热梗）\n"
             "- flaws: 1~2个贴合该世界观与角色灵魂的弱点短语列表（不要带“弱点·”前缀，直接写弱点内容）\n"
             "- inventory: 3~5件 100% 符合当前世界观与本角色职业的随身物品列表（可融合 1 件经本地化转译的原人格标志小物）"
@@ -498,12 +508,21 @@ class TrpgLlmService:
             if chassis_lines
             else ""
         )
+        scenario_block = ""
+        if scenario_title.strip():
+            sc_lines = [f"模组标题：《{scenario_title.strip()}》"]
+            if scenario_summary.strip():
+                sc_lines.append(f"模组简介：{scenario_summary.strip()[:300]}")
+            if opening_scene.strip():
+                sc_lines.append(f"开场氛围参考：{opening_scene.strip()[:260]}")
+            scenario_block = "\n\n【本局已选模组背景（请贴合此时代与气候设计着装和入场缘由）】\n" + "\n".join(sc_lines)
         occ_line = f"\n玩家指定职业偏好：{occupation_hint.strip()}" if occupation_hint.strip() else ""
         user_prompt = (
             f"人格名称：{persona.name}\n"
             f"原人格设定参考（仅提炼灵魂、性格与标志特征，必须做世界观本地化改写，严禁照抄原文）：\n"
             f"{persona.system_prompt[:2500]}"
             f"{chassis_block}"
+            f"{scenario_block}"
             f"{occ_line}"
         )
         parsed, _ = await self._complete_json(
@@ -568,8 +587,11 @@ class TrpgLlmService:
         rule_system: RuleSystem,
         description: str,
         persona: BotPersonaProfile | None = None,
+        scenario_title: str = "",
+        scenario_summary: str = "",
+        opening_scene: str = "",
     ) -> dict[str, Any]:
-        """根据玩家自然语言描述（可叠加当前 AstrBot 人格基底并做世界观本地化）生成定制角色卡 JSON。"""
+        """根据玩家自然语言描述（可叠加当前 AstrBot 人格与已选模组背景并做世界观本地化）生成定制角色卡 JSON。"""
         localization_guide = _build_rule_localization_guide(rule_system)
         persona_rule = (
             "本次车卡关联了 Bot 当前使用的人格：请以该人格的姓名、核心性格底色与标志性生理外貌/配色神韵为默认灵魂基底，"
@@ -577,16 +599,22 @@ class TrpgLlmService:
             if persona is not None
             else ""
         )
+        scenario_rule = (
+            "本次车卡已预先选定本局模组：请确保角色外貌着装、背景切入点与随身物品自然契合该模组时代与气候。\n"
+            if scenario_title.strip()
+            else ""
+        )
         system_prompt = (
             "你是资深 TRPG 车卡与世界观本土化助手。请根据设定严格输出一个 JSON 对象，不要包含额外说明。\n"
             f"{persona_rule}"
+            f"{scenario_rule}"
             f"当前规则：{rule_system_label(rule_system)}。\n\n"
             f"{localization_guide}\n\n"
             "输出字段：\n"
             "- name: 角色中文姓名\n"
             "- race: 种族\n"
             "- occupation: 契合当前规则世界观的职业或身份\n"
-            "- appearance: 50~130字【贴合当前世界观】的流畅外貌与着装描写（禁止照抄现代服饰或画图 tag）\n"
+            "- appearance: 50~130字【贴合当前世界观与模组环境】的流畅外貌与着装描写（禁止照抄现代服饰或画图 tag）\n"
             "- personality: 一句话本土化性格（有趣、带一点弱点，无 AI 指令腔与网络热梗）\n"
             "- background: 60~135字贴合世界观的背景故事，自然融入“脑海中偶尔响起陌生/异界低语”的伏笔（严禁写“群友”）\n"
             "- attributes: 属性字典（COC用 STR/CON/DEX/APP/POW/SIZ/INT/EDU 范围为35~75的5倍数；"
@@ -602,7 +630,15 @@ class TrpgLlmService:
             if persona is not None
             else ""
         )
-        user_prompt = f"{persona_block}玩家定制/微调描述：{description}"
+        scenario_block = ""
+        if scenario_title.strip():
+            sc_lines = [f"模组标题：《{scenario_title.strip()}》"]
+            if scenario_summary.strip():
+                sc_lines.append(f"模组简介：{scenario_summary.strip()[:300]}")
+            if opening_scene.strip():
+                sc_lines.append(f"开场氛围参考：{opening_scene.strip()[:260]}")
+            scenario_block = "【本局已选模组背景】\n" + "\n".join(sc_lines) + "\n\n"
+        user_prompt = f"{persona_block}{scenario_block}玩家定制/微调描述：{description}"
         parsed, _ = await self._complete_json(
             role="dm",
             umo=umo,
