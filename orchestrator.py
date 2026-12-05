@@ -18,7 +18,7 @@ from .image_gen import (
     evaluate_key_moment,
     save_validated_png,
 )
-from .llm_client import TrpgLlmService
+from .llm_client import TrpgLlmService, pick_random_mutator
 from .models import (
     BotPersonaProfile,
     CampaignPhase,
@@ -88,6 +88,7 @@ class OrchestratorConfig:
     max_party_size: int = 5
     use_astrbot_persona: bool = True
     adapt_persona_to_scenario: bool = True
+    enable_replay_mutator: bool = True
     whisper_collect_seconds: int = 35
     idle_auto_advance_seconds: int = 120
     max_consecutive_auto_turns: int = 3
@@ -1611,7 +1612,17 @@ class TrpgOrchestrator:
                     text="⚠️ 尚未锁定主角角色卡！请先 `/trpg 车卡 随机` 并 `/trpg 车卡 确认`。"
                 )
 
-            query = topic.strip()
+            # 解析可选后缀：变体/词缀（强制开启本局词缀）或 原版/经典（强制本局关闭词缀）
+            raw_tokens = topic.strip().split()
+            force_mutator: bool | None = None
+            if raw_tokens and raw_tokens[-1].lower() in ("变体", "词缀", "扭曲", "mutator"):
+                force_mutator = True
+                raw_tokens.pop()
+            elif raw_tokens and raw_tokens[-1].lower() in ("原版", "经典", "vanilla"):
+                force_mutator = False
+                raw_tokens.pop()
+            query = " ".join(raw_tokens).strip()
+
             scenario = self._scenarios.find_scenario(query) if query else None
             if not query and not scenario:
                 # 未指定主题时，优先挑选与主角规则匹配的内置模组
@@ -1624,7 +1635,8 @@ class TrpgOrchestrator:
                 scenario_summary = scenario.summary
                 min_players = scenario.min_players
                 max_players = min(scenario.max_players, self._config.max_party_size)
-                secret = scenario.secret_outline
+                # 深拷贝一份本局独立大纲，确保绝不污染原模组定义
+                secret = dict(scenario.secret_outline)
                 world = WorldState(
                     scene_title="序幕",
                     scene_location=scenario.initial_location,
@@ -1667,6 +1679,53 @@ class TrpgOrchestrator:
                         if str(x).strip()
                     ][:3],
                 )
+
+            # 周目检测与逻辑自洽扭曲词缀（仅写入本局 campaigns.scenario_secret，严格周目隔离）
+            past_runs = await self._storage.count_campaigns_by_title(group_umo, title)
+            run_number = past_runs + 1
+            should_mutate = (
+                force_mutator
+                if force_mutator is not None
+                else (self._config.enable_replay_mutator and run_number >= 2)
+            )
+            mutator_notice = ""
+            if should_mutate:
+                m_code, m_label, m_directive = pick_random_mutator()
+                try:
+                    mutated = await self._llm.apply_scenario_mutator(
+                        umo=group_umo,
+                        title=title,
+                        rule_system=character.rule_system,
+                        opening_scene=world.current_narration,
+                        secret_outline=secret,
+                        mutator_code=m_code,
+                        mutator_label=m_label,
+                        mutator_directive=m_directive,
+                        run_number=run_number,
+                    )
+                except Exception as exc:
+                    logger.warning("周目扭曲词缀改写失败，安全回退为原模组大纲: %s", exc)
+                    mutated = {}
+
+                if mutated and isinstance(mutated.get("secret_outline"), dict):
+                    secret = dict(mutated["secret_outline"])
+                    m_name = str(mutated.get("mutator_name", "")).strip()[:24] or m_label
+                    m_hint = (
+                        str(mutated.get("public_hint", "")).strip()[:120]
+                        or "今晚的气息似乎与传闻略有不同，请小心应对。"
+                    )
+                    if mutated.get("opening_scene"):
+                        world.current_narration = str(mutated["opening_scene"]).strip()
+                    secret["_mutator"] = {
+                        "code": m_code,
+                        "label": m_label,
+                        "name": m_name,
+                        "public_hint": m_hint,
+                        "run_number": run_number,
+                    }
+                    mutator_notice = (
+                        f"🌀 第 {run_number} 周目专属词缀【{m_name}】（仅本局生效）：{m_hint}"
+                    )
 
             adaptation_note = await self._adapt_character_for_scenario(
                 group_umo=group_umo,
@@ -1759,6 +1818,7 @@ class TrpgOrchestrator:
                 pov_reaction=pov_reaction,
                 adaptation_note=adaptation_note,
                 party_notice=party_notice,
+                mutator_notice=mutator_notice,
                 is_opening=True,
                 auto_scheduled=auto_scheduled,
             )
@@ -1797,6 +1857,17 @@ class TrpgOrchestrator:
             CampaignPhase.PAUSED: "已暂停",
         }.get(campaign.phase, campaign.phase.value)
 
+        mutator_meta = (
+            campaign.scenario_secret.get("_mutator")
+            if isinstance(campaign.scenario_secret, dict)
+            else None
+        )
+        mutator_line = ""
+        if isinstance(mutator_meta, dict) and mutator_meta.get("name"):
+            mutator_line = (
+                f"\n本周目词缀：🌀 【{mutator_meta['name']}】"
+                f"（第 {mutator_meta.get('run_number', 1)} 周目，仅本局生效）"
+            )
         segments: list[ForwardSegment] = [
             ForwardSegment(
                 sender=f"🎭 跑团进度 · 《{campaign.title}》",
@@ -1804,6 +1875,7 @@ class TrpgOrchestrator:
                     f"回合：第 {campaign.turn_count} 回合\n"
                     f"阶段：{phase_zh}\n"
                     f"当前场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）"
+                    f"{mutator_line}"
                 ),
             )
         ]
@@ -2563,6 +2635,7 @@ class TrpgOrchestrator:
         pov_reaction: str = "",
         adaptation_note: str = "",
         party_notice: str = "",
+        mutator_notice: str = "",
         is_opening: bool = False,
         ended: bool = False,
         ending_type: str = "",
@@ -2586,6 +2659,8 @@ class TrpgOrchestrator:
         if is_opening and adaptation_note:
             persona_tag = f"（关联人格：{character.persona_name}）" if character.persona_name else ""
             scene_header_lines.append(f"✨ 主角入戏微调{persona_tag}：{adaptation_note}")
+        if is_opening and mutator_notice:
+            scene_header_lines.append(mutator_notice)
         if is_opening and party_notice:
             scene_header_lines.append(party_notice)
         scene_header_lines.extend(["─" * 24, narration.strip()])

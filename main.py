@@ -234,6 +234,7 @@ class WhisperTrpgPlugin(Star):
             ),
             use_astrbot_persona=bool(config.get("use_astrbot_persona", True)),
             adapt_persona_to_scenario=bool(config.get("adapt_persona_to_scenario", True)),
+            enable_replay_mutator=bool(config.get("enable_replay_mutator", True)),
             whisper_collect_seconds=max(
                 5, int(config.get("whisper_collect_seconds", 35) or 35)
             ),
@@ -476,7 +477,8 @@ class WhisperTrpgPlugin(Star):
                         "   （或 `/trpg 车卡 定制 <描述>` / `/trpg 车卡 向导`）\n"
                         "3️⃣ 锁定主角卡：`/trpg 车卡 确认`\n"
                         "4️⃣ 开启冒险：`/trpg 开团`（自动匹配内置模组）\n"
-                        "   或 `/trpg 开团 <模组名或任意自定义主题>`\n\n"
+                        "   或 `/trpg 开团 <模组名或任意自定义主题> [变体/原版]`\n"
+                        "   （同模组二周目起自动启用符合剧情逻辑的专属扭曲词缀，仅在本周目持久化生效）\n\n"
                         "💡 先发 `/trpg 模组` 可查看所有内置与自定义剧本。"
                     ),
                 ),

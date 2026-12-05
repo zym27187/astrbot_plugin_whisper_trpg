@@ -217,11 +217,23 @@ def test_builtin_scenarios_load() -> None:
     """验证内置 YAML 模组可正确加载与检索。"""
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
     items = repo.list_scenarios()
-    assert len(items) >= 2
+    assert len(items) >= 3
     bell = repo.find_scenario("午夜钟楼")
     assert bell is not None
     assert bell.slug == "midnight_belltower"
     assert "core_truth" in bell.secret_outline
+
+    court = repo.find_scenario("星夜庭")
+    assert court is not None
+    assert court.slug == "theran_starlight_court"
+    assert court.title == "冷寂秘林星夜庭"
+    assert court.rule_system == RuleSystem.DND5E_LITE
+    assert court.min_players == 3
+    assert court.max_players == 5
+    assert len(court.suggested_actions) == 3
+    assert "core_truth" in court.secret_outline
+    assert "chapters_and_locations" in court.secret_outline
+    assert repo.find_scenario("theran_starlight_court") is not None
 
 
 @pytest.mark.asyncio
@@ -1180,5 +1192,113 @@ async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
         assert "已提交" in manual.text
         await asyncio.sleep(0.15)
         assert "第一人称仰视穹顶月光" in str(img_backend.calls[-1]["prompt"])
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_replay_mutator_scoping_and_logical_persistence(tmp_path: Path) -> None:
+    """验证周目词缀：一周目还原原版、二周目自动触发逻辑改写并持久化于本局、三周目可回原版且零污染原模组。"""
+    storage = TrpgStorage(tmp_path / "mutator.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 一周目开团：仅调用 POV 预设行动（不触发词缀改写）
+            json.dumps(
+                {"reaction": "第一次进礼拜堂。", "proposed_actions": ["看祭坛", "看圣骨室", "查长椅"]},
+                ensure_ascii=False,
+            ),
+            # 一周目结团战报
+            "一周目顺利结束。",
+            # 二周目开团：先由 DM 按逻辑重写本局专属大纲与微调开场白
+            json.dumps(
+                {
+                    "mutator_name": "黑雾竞速",
+                    "public_hint": "今晚退潮后的礼拜堂笼罩着异常浓重的寒雾，远处似乎还有别人的火把光。",
+                    "opening_scene": "咸涩的寒雾漫过断壁残垣，你刚滑进沉没礼拜堂中殿，就隐约听见祭坛另一侧传来陌生寻宝者的低声交谈……",
+                    "secret_outline": {
+                        "core_truth": "敌对黑帆寻宝团已提前潜入并试图强行撬走潮汐星盘，导致铁傀儡提前半苏醒。",
+                        "key_npcs": {"黑帆队长": "企图夺取星盘牟利的竞争者"},
+                        "key_clues": ["地面新鲜的钉鞋泥印", "被撬松的星盘底座"],
+                        "threat_clock": ["敌对寻宝团触动机关", "铁傀儡苏醒无差别攻击", "大潮倒灌"],
+                        "ending_conditions": "抢先用海神圣徽完成替换并甩开黑帆团逃离。",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # 二周目开团：POV 预设行动
+            json.dumps(
+                {"reaction": "雾这么大还有同行？", "proposed_actions": ["潜行偷听", "先去圣骨室", "正面威慑"]},
+                ensure_ascii=False,
+            ),
+            # 二周目结团战报
+            "二周目黑雾竞速惊险收官。",
+            # 三周目显式「原版」开团：跳过词缀改写，仅调用 POV 预设行动
+            json.dumps(
+                {"reaction": "回到熟悉的海风中殿。", "proposed_actions": ["看祭坛", "看圣骨室", "查长椅"]},
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
+    orig_scenario = repo.find_scenario("沉没礼拜堂")
+    assert orig_scenario is not None
+    orig_truth = orig_scenario.secret_outline["core_truth"]
+
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=repo,
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            default_rule_system=RuleSystem.DND5E_LITE,
+            adapt_persona_to_scenario=False,
+            enable_replay_mutator=True,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:70001"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        await orchestrator.create_random_character(umo, "dnd")
+        await orchestrator.confirm_character(umo)
+
+        # 1. 一周目：默认纯原版，无词缀
+        r1 = await orchestrator.start_campaign(umo, "沉没礼拜堂")
+        assert "专属词缀" not in r1.text
+        c1 = await storage.get_active_campaign(umo)
+        assert c1 is not None
+        assert "_mutator" not in c1.scenario_secret
+        assert c1.scenario_secret["core_truth"] == orig_truth
+        await orchestrator.end_campaign(umo)
+
+        # 2. 二周目：自动触发逻辑自洽词缀，并持久化在该周目 campaign 中
+        r2 = await orchestrator.start_campaign(umo, "沉没礼拜堂")
+        assert "第 2 周目专属词缀【黑雾竞速】" in r2.text
+        assert "黑帆" not in r2.text  # 绝不向群友剧透隐藏真相
+        c2 = await storage.get_active_campaign(umo)
+        assert c2 is not None
+        assert c2.scenario_secret["_mutator"]["name"] == "黑雾竞速"
+        assert "黑帆寻宝团" in c2.scenario_secret["core_truth"]
+
+        # 状态查询能看到本周目词缀标识（同样不剧透真相）
+        st2 = await orchestrator.get_status_payload(umo)
+        assert "黑雾竞速" in st2.text
+        await orchestrator.end_campaign(umo)
+
+        # 3. 三周目显式指定「原版」：不受二周目词缀污染，且原 YAML 模组保持原貌
+        r3 = await orchestrator.start_campaign(umo, "沉没礼拜堂 原版")
+        assert "专属词缀" not in r3.text
+        c3 = await storage.get_active_campaign(umo)
+        assert c3 is not None
+        assert "_mutator" not in c3.scenario_secret
+        assert c3.scenario_secret["core_truth"] == orig_truth
+        # 原模组文件与加载对象丝毫未变
+        fresh_sc = repo.find_scenario("沉没礼拜堂")
+        assert fresh_sc is not None and fresh_sc.secret_outline["core_truth"] == orig_truth
     finally:
         await orchestrator.shutdown()

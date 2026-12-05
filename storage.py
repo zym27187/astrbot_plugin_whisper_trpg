@@ -459,6 +459,15 @@ class TrpgStorage:
         row = await cursor.fetchone()
         return self._row_to_campaign(row) if row is not None else None
 
+    async def count_campaigns_by_title(self, group_umo: str, title: str) -> int:
+        """统计指定群聊历史上已开过同一标题模组的周目总数。"""
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM campaigns WHERE group_umo = ? AND title = ?",
+            (group_umo, title),
+        )
+        row = await cursor.fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
     def _row_to_campaign(self, row: aiosqlite.Row) -> CampaignState:
         return CampaignState(
             id=int(row["id"]),

@@ -174,6 +174,12 @@
     "default": true,
     "hint": "开启后，开团时会保留人格核心与关键外貌特征，同时根据模组时代/题材温和微调服饰、身份切入点与背景缘由。"
   },
+  "enable_replay_mutator": {
+    "description": "多周目启用逻辑自洽扭曲词缀（反背板）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，同一群聊第 2 次及以上重开同一模组时自动抽取一条符合剧情逻辑的隐藏变体词缀，仅在该周目内持久化生效；一周目默认还原原版（也可用 /trpg 开团 <模组> 变体 或 原版 手动指定）。"
+  },
   "bot_persona_hint": {
     "description": "Bot 主角备用底色提示",
     "type": "string",

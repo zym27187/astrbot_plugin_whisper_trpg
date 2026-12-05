@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .dice import pick_random
 from .models import (
     BotPersonaProfile,
     CampaignState,
@@ -170,6 +171,55 @@ def extract_json_object(raw_text: str) -> dict[str, Any] | None:
         start = text.find("{", start + 1)
 
     return None
+
+
+# 符合跑团叙事规律的多周目扭曲词缀池（仅作方向引导，由 DM 开团前重写为完全自洽的本局大纲）
+SCENARIO_MUTATOR_POOL: tuple[tuple[str, str, str], ...] = (
+    (
+        "hidden_agenda",
+        "暗流易位",
+        "温和反转或深化一位关键 NPC 的隐藏动机与阵营立场，给出合乎世界观的前因后果，避免人物强行 OOC。",
+    ),
+    (
+        "third_party",
+        "不速之客",
+        "引入一股完全契合时代与题材的第三方竞争者/调查势力同时觊觎核心目标，制造三方博弈与偶发交锋。",
+    ),
+    (
+        "env_anomaly",
+        "天象异变",
+        "对当前场景的气候、时间窗口或物理环境施加合乎逻辑的异常变数（如提前倒灌、致幻浓雾、骤寒封路），重塑探索路线与紧迫感。",
+    ),
+    (
+        "clue_shift",
+        "迷踪错位",
+        "保留核心真相框架，但调整关键道具/线索的藏匿位置与触发条件，并自然埋入一处合乎逻辑的误导性假线索。",
+    ),
+    (
+        "bargain_shadow",
+        "禁忌交易",
+        "让原本单纯敌对或守卫性质的关键存在拥有可沟通、可交易的隐秘执念，开辟高代价或智取的新通关路线。",
+    ),
+    (
+        "accelerated_omen",
+        "灾兆提前",
+        "幕后危机比原设定更早进入发酵阶段，开场便已显现反常先兆，迫使小队更快做出关键抉择。",
+    ),
+)
+
+_POV_MOOD_SEEDS: tuple[str, ...] = (
+    "此刻格外警觉，习惯先审视环境里的异常细节",
+    "此刻好奇心占了上风，隐约想试探最反常的那个线索",
+    "此刻有点想耍帅/亲自动手证明实力，不甘心只躲在后面",
+    "此刻偏向稳扎稳打，更看重退路、补给与队友掩护",
+    "此刻直觉敏锐且略带吐槽欲，对表面看起来太顺利的东西充满怀疑",
+)
+
+
+def pick_random_mutator() -> tuple[str, str, str]:
+    """真随机抽取一条多周目扭曲词缀 (code, label, directive)。"""
+    idx_str = pick_random([str(i) for i in range(len(SCENARIO_MUTATOR_POOL))])
+    return SCENARIO_MUTATOR_POOL[int(idx_str)]
 
 
 @dataclass
@@ -442,6 +492,55 @@ class TrpgLlmService:
         )
         return parsed or {}
 
+    async def apply_scenario_mutator(
+        self,
+        *,
+        umo: str,
+        title: str,
+        rule_system: RuleSystem,
+        opening_scene: str,
+        secret_outline: dict[str, Any],
+        mutator_code: str,
+        mutator_label: str,
+        mutator_directive: str,
+        run_number: int,
+    ) -> dict[str, Any]:
+        """开团前由 DM LLM 按抽中的词缀方向，重写出一套 100% 逻辑自洽且仅限本周目生效的大纲与开场伏笔。"""
+        system_prompt = (
+            "你是顶级 TRPG 模组编剧与守秘人（DM）。\n"
+            f"玩家群即将第 {run_number} 次游玩模组《{title}》（{rule_system_label(rule_system)}）。\n"
+            "为了让本周目拥有新鲜感且防止背板，系统为本周目抽取了专属【扭曲词缀】。\n"
+            "【核心铁律】\n"
+            "1. 扭曲必须 100% 符合原模组的世界观与剧情逻辑，绝不能生硬魔改或前后矛盾；\n"
+            "2. 请完整重写本局专属的 secret_outline（core_truth、key_npcs、key_clues、threat_clock、ending_conditions），确保真相、NPC 动机、线索位置与结局条件严丝合缝；\n"
+            "3. 仅在原开场白基础上温和微调 1~2 处环境/氛围细节埋下伏笔，绝不在 opening_scene 或 public_hint 中直接剧透核心反转！\n"
+            "严格只输出一个 JSON 对象：\n"
+            "{\n"
+            '  "mutator_name": "4~10字贴合本模组的专属词缀雅称（如：失信的修女、黑雾倒灌）",\n'
+            '  "public_hint": "25~60字不剧透的开局异样氛围提示（展示给群友）",\n'
+            '  "opening_scene": "基于原开场白自然微调后的完整开场描写（180~340字）",\n'
+            '  "secret_outline": {\n'
+            '    "core_truth": "逻辑闭环的新核心真相",\n'
+            '    "key_npcs": {"NPC名": "更新后的立场与隐藏动机"},\n'
+            '    "key_clues": ["更新后的线索1", "线索2", "线索3"],\n'
+            '    "threat_clock": ["阶段1", "阶段2", "阶段3"],\n'
+            '    "ending_conditions": "更新后的好/普通/坏结局条件"\n'
+            "  }\n"
+            "}"
+        )
+        user_prompt = (
+            f"【抽中的词缀方向】{mutator_label}（{mutator_code}）：{mutator_directive}\n\n"
+            f"【原模组开场白】\n{opening_scene}\n\n"
+            f"【原模组隐藏大纲】\n{json.dumps(secret_outline, ensure_ascii=False)}"
+        )
+        parsed, _ = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return parsed or {}
+
     async def generate_improv_scenario(
         self,
         *,
@@ -531,9 +630,11 @@ class TrpgLlmService:
             '  "proposed_actions": ["预设行动1（简短具体）", "预设行动2（简短具体）", "预设行动3（简短具体）"]\n'
             "}"
         )
+        mood_seed = pick_random(_POV_MOOD_SEEDS)
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
-            f"【你的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【你的精神与生理状态】{character.mental_state_hint}\n"
+            f"【本回合临场心境倾向（仅作细微灵感参考，不要违背核心人格）】{mood_seed}\n\n"
             f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{scene_narration}\n\n"
@@ -590,9 +691,11 @@ class TrpgLlmService:
             "- monologue: 50~120字的第一人称“我”内心独白（自然吐槽脑内安静没人理你，说明为什么自己选了这个方案）\n"
             "- action: 1~2句清晰、可执行的具体行动宣言（可含与随行队友的协同分工，将交给 DM 进行规则裁决与检定）"
         )
+        mood_seed = pick_random(_POV_MOOD_SEEDS)
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
-            f"【你当前的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【你当前的精神与生理状态】{character.mental_state_hint}\n"
+            f"【本回合临场心境倾向】{mood_seed}\n\n"
             f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{campaign.world_state.current_narration}\n\n"
