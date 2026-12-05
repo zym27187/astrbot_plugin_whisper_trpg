@@ -490,7 +490,25 @@ class WhisperTrpgPlugin(Star):
         return None
 
     def _build_manual_payload(self) -> ReplyPayload:
-        """构建多分段《脑内低语 · 使用说明书》载荷，点开即可按章节阅读。"""
+        """构建《脑内低语 · 指令速查》载荷：优先返回固定渲染的高清指令图，无字体时优雅降级为分段文字。"""
+        manual_img = self.orchestrator.render_manual_image()
+        if manual_img is not None and manual_img.is_file():
+            return ReplyPayload(
+                segments=[
+                    ForwardSegment(
+                        sender="📖 脑内低语 · 指令速查图",
+                        text=(
+                            "🎭 【脑内低语 · 跑团指令速查】\n"
+                            "★ 高频常用：`/w 1~3` 或 `/w <内容>`｜`/trpg 立即行动`｜`/trpg 状态`｜`/trpg 角色卡`｜`/trpg 队伍`｜`/trpg 暂停` / `继续`\n"
+                            "🚀 开团 4 步：`/trpg 选团 <模组>` → `/trpg 车卡 随机` → `/trpg 车卡 确认` → `/trpg 开团`"
+                        ),
+                    ),
+                    ForwardSegment(
+                        sender="🖼️ 完整指令速查卡（点击放大查看）",
+                        image_path=manual_img,
+                    ),
+                ]
+            )
         return ReplyPayload(
             segments=[
                 ForwardSegment(

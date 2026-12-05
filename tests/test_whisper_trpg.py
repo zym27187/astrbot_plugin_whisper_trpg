@@ -205,7 +205,7 @@ def test_extract_json_object_robustness() -> None:
 
 
 def test_pillow_character_card_renderer(tmp_path: Path) -> None:
-    """验证三套规则体系的 Pillow 角色卡图片渲染均可正常产出 PNG。"""
+    """验证三套规则体系的 Pillow 角色卡图片与固定缓存指令速查图均可正常产出 PNG。"""
     renderer = CharacterCardRenderer(output_dir=tmp_path)
     for rule in (RuleSystem.COC7_LITE, RuleSystem.DND5E_LITE, RuleSystem.FREEFORM):
         char = generate_random_character("g_render", rule)
@@ -216,6 +216,16 @@ def test_pillow_character_card_renderer(tmp_path: Path) -> None:
         if out_path is not None:
             assert out_path.is_file()
             assert out_path.stat().st_size > 10_000
+
+    manual_path_1 = renderer.render_command_manual()
+    if manual_path_1 is not None:
+        assert manual_path_1.is_file()
+        assert manual_path_1.stat().st_size > 20_000
+        mtime_1 = manual_path_1.stat().st_mtime_ns
+        # 第二次调用应直接命中固定缓存文件，不再重复生成新路径
+        manual_path_2 = renderer.render_command_manual()
+        assert manual_path_2 == manual_path_1
+        assert manual_path_2.stat().st_mtime_ns == mtime_1
 
 
 def test_builtin_scenarios_load() -> None:
