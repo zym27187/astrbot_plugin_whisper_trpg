@@ -603,22 +603,26 @@ async def test_pov_preset_actions_and_autonomous_timeout_with_circuit_breaker(
         assert "POV预设A：检查忏悔室木门" in opened.text
         assert "1 秒内无人干预" in opened.text
 
-        # 2. 不做任何干预，等待 2.5 秒让系统连续自动推进 2 回合后触发熔断
+        # 2. 不做任何干预，等待 2.5 秒让系统连续自动推进 2 回合后触发熔断并自动切入 PAUSED 休眠存档
         await asyncio.sleep(2.5)
         c_mid = await storage.get_active_campaign(umo)
         assert c_mid is not None and c_mid.turn_count == 2
+        assert c_mid.phase == CampaignPhase.PAUSED
+        assert await orchestrator.can_capture_whisper(umo) is False
         auto_msgs = [m[1].text for m in messenger.sent if "自主抉择" in m[1].text]
         assert len(auto_msgs) == 2
-        assert any("连续自主行动 2 回合" in m[1].text for m in messenger.sent)
+        assert any("自动扎营休眠存档" in m[1].text for m in messenger.sent)
 
-        # 3. 熔断后继续等待 1.2 秒，确认不再自动推进第 3 回合（防空转）
+        # 3. 熔断休眠后继续等待 1.2 秒，确认不再自动推进第 3 回合（防空转）
         await asyncio.sleep(1.2)
         c_still = await storage.get_active_campaign(umo)
         assert c_still is not None and c_still.turn_count == 2
 
-        # 4. 群友发送自定义干预唤醒，触发第 3 回合并恢复自动推进计时
-        w_reply = await orchestrator.submit_whisper(umo, "u5", "王五", "别磨蹭了，直接拉门厅警铃！")
-        assert w_reply is not None and "王五" in w_reply.text
+        # 4. 群友发送显式 /w 干预直接从 PAUSED 唤醒续跑，触发第 3 回合并恢复自动推进计时
+        w_reply = await orchestrator.submit_whisper(
+            umo, "u5", "王五", "别磨蹭了，直接拉门厅警铃！", auto_resume_from_pause=True
+        )
+        assert w_reply is not None and "王五" in w_reply.text and "唤醒" in w_reply.text
         await orchestrator.trigger_resolve_now(umo)
 
         c_after = await storage.get_active_campaign(umo)

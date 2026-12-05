@@ -70,7 +70,7 @@
     "default": 3,
     "minimum": 0,
     "maximum": 50,
-    "hint": "防止半夜无人看群时无限空转消耗 Token。达到连续自动回合数后主角会原地等待群友低语唤醒；设为 0 表示不限制。"
+    "hint": "防止半夜无人看群时无限空转消耗 Token。达到连续自动回合数后本局自动切入休眠存档（PAUSED，绝不干扰日常聊天），随时发 /trpg 继续 或 /w <建议> 即可唤醒；设为 0 表示不限制。"
   },
   "max_whispers_per_turn": {
     "description": "单回合最多收集的低语条数",
@@ -83,12 +83,13 @@
   "whisper_capture_mode": {
     "description": "群友低语触发方式",
     "type": "string",
-    "default": "command_only",
+    "default": "strict_command",
     "options": [
-      "command_only",
-      "prefix_enabled"
+      "strict_command",
+      "prefix_enabled",
+      "command_and_at"
     ],
-    "hint": "command_only=仅通过 /w、/低语、/行动 或 @Bot 触发（默认，零误触）；prefix_enabled=额外允许用 > 或 ！ 开头直接低语。"
+    "hint": "strict_command=仅通过 /w、/低语、/行动 触发，@Bot 始终保留给主聊天（默认，零冲突）；prefix_enabled=额外允许 > 或 ！ 开头（同样不抢 @Bot）；command_and_at=额外允许 @Bot 作为低语触发。"
   },
   "suppress_default_chat": {
     "description": "命中跑团低语时拦截默认聊天回复",

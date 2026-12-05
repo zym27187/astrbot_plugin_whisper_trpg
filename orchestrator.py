@@ -92,7 +92,7 @@ class OrchestratorConfig:
     idle_auto_advance_seconds: int = 120
     max_consecutive_auto_turns: int = 3
     max_whispers_per_turn: int = 12
-    whisper_capture_mode: str = "command_only"
+    whisper_capture_mode: str = "strict_command"
     suppress_default_chat: bool = True
     enable_card_image: bool = True
     enable_gpt_image: bool = False
@@ -2021,21 +2021,28 @@ class TrpgOrchestrator:
         user_id: str,
         user_name: str,
         content: str,
+        *,
+        auto_resume_from_pause: bool = False,
     ) -> ReplyPayload | None:
-        """记录一条群友的脑内低语，首条低语自动激活倒计时。"""
+        """记录一条群友的脑内低语（或队友配合行动），首条自动激活倒计时。"""
         cleaned = content.strip()
         if not cleaned:
             return ReplyPayload(text="💬 请在低语后附上你的指挥建议，例如：`/w 先躲在柱子后观察门缝`")
 
         trigger_now = False
         reply: ReplyPayload | None = None
+        woke_from_pause = False
 
         async with self._get_lock(group_umo):
             campaign = await self._storage.get_active_campaign(group_umo)
             if campaign is None:
                 return ReplyPayload(text="ℹ️ 当前群聊没有进行中的跑团，请先 `/trpg 开团`。")
             if campaign.phase == CampaignPhase.PAUSED:
-                return ReplyPayload(text="⏸️ 当前跑团已暂停，发送 `/trpg 继续` 后再指挥。")
+                if not auto_resume_from_pause:
+                    return ReplyPayload(text="⏸️ 当前跑团已休眠暂停，发送 `/trpg 继续` 或 `/w <建议>` 即可唤醒续跑。")
+                campaign.phase = CampaignPhase.WAITING_WHISPERS
+                await self._storage.save_campaign(campaign)
+                woke_from_pause = True
             if campaign.phase == CampaignPhase.RESOLVING:
                 return ReplyPayload(text="⏳ 主角正在执行上一轮行动，DM 结算完毕后即可继续低语。")
 
@@ -2088,9 +2095,12 @@ class TrpgOrchestrator:
             if was_empty:
                 campaign.phase = CampaignPhase.COLLECTING
                 await self._storage.save_campaign(campaign)
+                wake_prefix = "🔥 已从休眠存档唤醒跑团！\n" if woke_from_pause else ""
                 if count >= self._config.max_whispers_per_turn:
                     trigger_now = True
-                    reply = ReplyPayload(text=f"🌀 收到 {speaker_tag} 的行动指令，小队立刻行动……")
+                    reply = ReplyPayload(
+                        text=f"{wake_prefix}🌀 收到 {speaker_tag} 的行动指令，小队立刻行动……"
+                    )
                 else:
                     self._start_collect_timer(group_umo)
                     lead = (
@@ -2098,11 +2108,14 @@ class TrpgOrchestrator:
                         if is_companion
                         else f"🌀 脑海里响起了 {speaker_tag} 的低语！"
                     )
+                    at_hint = (
+                        "或 `@我` " if self._config.whisper_capture_mode == "command_and_at" else ""
+                    )
                     reply = ReplyPayload(
                         text=(
-                            f"{lead}\n"
+                            f"{wake_prefix}{lead}\n"
                             f"⏳ 将在 {self._config.whisper_collect_seconds} 秒后汇总小队与低语并行动"
-                            "（其他群友可继续发 `/w` 或 `@我` 补充/配合，或发 `/trpg 立即行动` 提前结算）。"
+                            f"（其他群友可继续发 `/w` {at_hint}补充/配合，或发 `/trpg 立即行动` 提前结算）。"
                         )
                     )
             else:
@@ -2444,7 +2457,12 @@ class TrpgOrchestrator:
                         companions=next_active_companions,
                     )
                     auto_limit_hit = self._is_auto_advance_paused_by_limit(group_umo)
-                    auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
+                    if auto_limit_hit:
+                        # 触达连续无人干预上限：自动切入休眠存档（PAUSED），绝不长期占坑影响群聊
+                        campaign.phase = CampaignPhase.PAUSED
+                        auto_scheduled = False
+                    else:
+                        auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
                 else:
                     self._consecutive_auto_turns.pop(group_umo, None)
 
@@ -2610,20 +2628,28 @@ class TrpgOrchestrator:
             for idx, opt in enumerate(ws.suggested_actions, start=1):
                 action_lines.append(f"  {idx}. {opt}")
 
+        at_hint = (
+            " / `@我`"
+            if self._config.whisper_capture_mode == "command_and_at"
+            else " / `>指令`"
+            if self._config.whisper_capture_mode == "prefix_enabled"
+            else ""
+        )
         if auto_limit_hit:
             action_lines.append(
                 f"\n💤 {character.name}已连续自主行动 {self._config.max_consecutive_auto_turns} 回合，"
-                "先原地喘口气等你回来！随时发送 `/w 1~3`、`/w <自定义干预>` 或 `@我` 即可接管并恢复实况自动推进。"
+                "已自动扎营休眠存档（不干扰日常 `@Bot` 聊天）！\n"
+                "随时发送 `/trpg 继续` 或直接 `/w 1~3`、`/w <自定义干预>` 即可立刻唤醒续跑。"
             )
         elif auto_scheduled:
             action_lines.append(
-                f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>` / `@我` 随时干预（首条低语后 {self._config.whisper_collect_seconds} 秒结算）；\n"
+                f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>`{at_hint} 随时干预（首条指令后 {self._config.whisper_collect_seconds} 秒结算）；\n"
                 f"⏱️ 若 {self._config.idle_auto_advance_seconds} 秒内无人干预，{character.name}将自主择一推进！"
             )
         else:
             action_lines.append(
-                f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>` / `@我` 传递脑内低语！"
-                f"首条低语后 {self._config.whisper_collect_seconds} 秒结算。"
+                f"\n💬 回复 `/w 1~3` 选择预设，或 `/w <自定义指令>`{at_hint} 传递脑内低语！"
+                f"首条指令后 {self._config.whisper_collect_seconds} 秒结算。"
             )
         segments.append(
             ForwardSegment(

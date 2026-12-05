@@ -247,7 +247,7 @@ class WhisperTrpgPlugin(Star):
                 1, int(config.get("max_whispers_per_turn", 12) or 12)
             ),
             whisper_capture_mode=str(
-                config.get("whisper_capture_mode", "command_only") or "command_only"
+                config.get("whisper_capture_mode", "strict_command") or "strict_command"
             ),
             suppress_default_chat=bool(config.get("suppress_default_chat", True)),
             enable_card_image=bool(config.get("enable_card_image", True)),
@@ -514,10 +514,10 @@ class WhisperTrpgPlugin(Star):
                     text=(
                         "【每回合互动方式】\n"
                         "• `/w 1~3`（或 `/w 选1`）— 选择主角拟定的预设行动\n"
-                        "• `/w <自定义内容>` 或 `@Bot <内容>` — 自由干预（别名 `/低语`、`/行动`）\n"
+                        "• `/w <自定义内容>` — 自由干预（别名 `/低语`、`/行动`；`@Bot` 默认保留给日常主聊天不冲突）\n"
                         "  · 在队群友发言自动作为其队友角色的亲自行动；离线时自动托管为活人感 AI 队友\n"
                         "  · 未入队群友发言作为主角的脑内低语参谋团\n"
-                        "• 无人干预超过倒计时（默认 120 秒）主角将自主择一推进（连续 3 回合自动熔断防空转）\n"
+                        "• 无人干预超过倒计时（默认 120 秒）主角将自主择一推进；连续 3 回合无人理会自动休眠存档（随时发 `/w` 或 `/trpg 继续` 唤醒）\n"
                         "• `/trpg 立即行动` — 提前结算低语；无低语时让主角立刻自主走下一步\n\n"
                         "【日系实况 CG 与团务管理】\n"
                         "• 开启 GPT 生图后，开团序幕/大成功/大失败/新地点/新队友合流/终局与 DM 提名将后台异步补发日系 CG（自动锁脸参考立绘）\n"
@@ -942,6 +942,7 @@ class WhisperTrpgPlugin(Star):
             user_id=str(event.get_sender_id()),
             user_name=str(event.get_sender_name() or event.get_sender_id()),
             content=content,
+            auto_resume_from_pause=True,
         )
         if self._orch_cfg.suppress_default_chat:
             event.stop_event()
@@ -950,9 +951,13 @@ class WhisperTrpgPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=10)
     async def on_group_message_whisper(self, event: AstrMessageEvent) -> Any:
-        """监听绑定群聊中 @Bot（或开启前缀模式时的 > / ！ 开头）的脑内低语。"""
+        """按配置监听绑定群聊中的快捷前缀或 @Bot 脑内低语（默认 strict_command 不抢占 @Bot 主聊天）。"""
         await self._ensure_initialized()
         self._remember_self_id(event)
+        mode = self._orch_cfg.whisper_capture_mode
+        if mode not in ("prefix_enabled", "command_and_at"):
+            return
+
         raw_text = (event.get_message_str() or "").strip()
         if not raw_text:
             return
@@ -965,11 +970,10 @@ class WhisperTrpgPlugin(Star):
             return
 
         captured_content = ""
-        if self._is_at_bot(event):
+        if mode == "command_and_at" and self._is_at_bot(event):
             captured_content = raw_text
-        elif self._orch_cfg.whisper_capture_mode == "prefix_enabled":
-            if raw_text.startswith((">", "＞", "！", "!")):
-                captured_content = raw_text[1:].strip()
+        elif mode == "prefix_enabled" and raw_text.startswith((">", "＞", "！", "!")):
+            captured_content = raw_text[1:].strip()
 
         if not captured_content:
             return
