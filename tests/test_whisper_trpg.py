@@ -349,11 +349,13 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
         assert "午夜钟楼的第七声" in start_res.text
         assert await orchestrator.can_capture_whisper(umo)
 
-        # 4. 两位群友先后发送脑内低语，等待 1 秒倒计时自动触发双引擎结算
+        # 4. 两位群友先后发送脑内低语，验证后续回执与状态查询均展示剩余结算秒数，等待 1 秒倒计时自动触发双引擎结算
         w1 = await orchestrator.submit_whisper(umo, "u1", "张三", "直接去撬忏悔室！")
         assert w1 is not None and "脑海里响起了" in w1.text
         w2 = await orchestrator.submit_whisper(umo, "u2", "李四", "先打手电看脚印别莽！")
-        assert w2 is not None and "当前共 2 条声音" in w2.text
+        assert w2 is not None and "当前共 2 条声音" in w2.text and "秒后结算" in w2.text
+        st_collecting = await orchestrator.get_status_payload(umo)
+        assert "低语收集中" in st_collecting.text and "秒后结算" in st_collecting.text
 
         await asyncio.sleep(1.3)
 

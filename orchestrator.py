@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import time
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -153,7 +155,9 @@ class TrpgOrchestrator:
         self._locks: dict[str, asyncio.Lock] = {}
         self._pending_whispers: dict[str, dict[str, WhisperMessage]] = {}
         self._collect_tasks: dict[str, asyncio.Task[None]] = {}
+        self._collect_deadlines: dict[str, float] = {}
         self._idle_tasks: dict[str, asyncio.Task[None]] = {}
+        self._idle_deadlines: dict[str, float] = {}
         self._bg_image_tasks: set[asyncio.Task[None]] = set()
         self._consecutive_auto_turns: dict[str, int] = {}
         self._wizards: dict[str, CreationWizardState] = {}
@@ -167,15 +171,31 @@ class TrpgOrchestrator:
 
     def _cancel_collect_task(self, group_umo: str) -> None:
         task = self._collect_tasks.pop(group_umo, None)
+        self._collect_deadlines.pop(group_umo, None)
         current = asyncio.current_task()
         if task is not None and task is not current and not task.done():
             task.cancel()
 
     def _cancel_idle_task(self, group_umo: str) -> None:
         task = self._idle_tasks.pop(group_umo, None)
+        self._idle_deadlines.pop(group_umo, None)
         current = asyncio.current_task()
         if task is not None and task is not current and not task.done():
             task.cancel()
+
+    def _remaining_collect_seconds(self, group_umo: str) -> int | None:
+        task = self._collect_tasks.get(group_umo)
+        deadline = self._collect_deadlines.get(group_umo)
+        if task is None or task.done() or deadline is None:
+            return None
+        return max(0, math.ceil(deadline - time.monotonic()))
+
+    def _remaining_idle_seconds(self, group_umo: str) -> int | None:
+        task = self._idle_tasks.get(group_umo)
+        deadline = self._idle_deadlines.get(group_umo)
+        if task is None or task.done() or deadline is None:
+            return None
+        return max(0, math.ceil(deadline - time.monotonic()))
 
     def _cancel_all_timers(self, group_umo: str) -> None:
         self._cancel_collect_task(group_umo)
@@ -196,12 +216,14 @@ class TrpgOrchestrator:
         async def _idle_worker() -> None:
             try:
                 await asyncio.sleep(self._config.idle_auto_advance_seconds)
+                self._idle_deadlines.pop(group_umo, None)
                 await self.resolve_turn(group_umo, autonomous=True)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
                 logger.exception("无人干预自动推进任务异常: %s", exc)
 
+        self._idle_deadlines[group_umo] = time.monotonic() + self._config.idle_auto_advance_seconds
         self._idle_tasks[group_umo] = asyncio.create_task(_idle_worker())
         return True
 
@@ -2300,19 +2322,21 @@ class TrpgOrchestrator:
 
         char = await self._storage.get_character_by_id(campaign.character_id)
         pending = self._pending_whispers.get(group_umo, {})
-        idle_active = group_umo in self._idle_tasks and not self._idle_tasks[group_umo].done()
+        idle_rem = self._remaining_idle_seconds(group_umo)
+        collect_rem = self._remaining_collect_seconds(group_umo)
         if campaign.phase == CampaignPhase.WAITING_WHISPERS:
-            if idle_active:
-                wait_desc = f"等待干预（{self._config.idle_auto_advance_seconds}秒无人干预将由主角自动推进）"
+            if idle_rem is not None:
+                wait_desc = f"等待干预（约 {idle_rem} 秒后无人干预将由主角自动推进）"
             elif self._is_auto_advance_paused_by_limit(group_umo):
                 wait_desc = "已达连续自动推进上限，等待群友低语唤醒"
             else:
                 wait_desc = "等待首条脑内低语"
         else:
             wait_desc = ""
+        collect_tip = f"，约 {collect_rem} 秒后结算" if collect_rem is not None else ""
         phase_zh = {
             CampaignPhase.WAITING_WHISPERS: wait_desc,
-            CampaignPhase.COLLECTING: f"低语收集中（已收到 {len(pending)} 位群友）",
+            CampaignPhase.COLLECTING: f"低语收集中（已收到 {len(pending)} 位群友{collect_tip}）",
             CampaignPhase.RESOLVING: "DM 结算中",
             CampaignPhase.PAUSED: "已暂停",
         }.get(campaign.phase, campaign.phase.value)
@@ -2686,8 +2710,10 @@ class TrpgOrchestrator:
                 else:
                     action_word = "更新了" if is_update else "加入了"
                     kind_word = "队友配合行动" if is_companion else "脑内低语"
+                    rem = self._remaining_collect_seconds(group_umo)
+                    rem_tip = f"，约 {rem} 秒后结算" if rem is not None else ""
                     reply = ReplyPayload(
-                        text=f"💭 {speaker_tag} {action_word}{kind_word}（当前共 {count} 条声音）。"
+                        text=f"💭 {speaker_tag} {action_word}{kind_word}（当前共 {count} 条声音{rem_tip}）。"
                     )
 
         if trigger_now:
@@ -2700,12 +2726,16 @@ class TrpgOrchestrator:
         async def _timer_worker() -> None:
             try:
                 await asyncio.sleep(self._config.whisper_collect_seconds)
+                self._collect_deadlines.pop(group_umo, None)
                 await self.resolve_turn(group_umo)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
                 logger.exception("低语倒计时结算任务异常: %s", exc)
 
+        self._collect_deadlines[group_umo] = (
+            time.monotonic() + self._config.whisper_collect_seconds
+        )
         self._collect_tasks[group_umo] = asyncio.create_task(_timer_worker())
 
     async def trigger_resolve_now(self, group_umo: str) -> ReplyPayload | None:
