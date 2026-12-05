@@ -359,7 +359,16 @@ def sanitize_custom_character(
 
     raw_flaws = raw_data.get("flaws")
     if isinstance(raw_flaws, list) and raw_flaws:
-        base.flaws = [str(x).strip()[:24] for x in raw_flaws if str(x).strip()][:2]
+        cleaned_flaws: list[str] = []
+        for x in raw_flaws:
+            item = str(x).strip()
+            for prefix in ("弱点·", "弱点：", "弱点:", "弱点 "):
+                if item.startswith(prefix):
+                    item = item[len(prefix) :].strip()
+            if item:
+                cleaned_flaws.append(item[:24])
+        if cleaned_flaws:
+            base.flaws = cleaned_flaws[:2]
 
     raw_attrs = raw_data.get("attributes")
     raw_skills = raw_data.get("skills")

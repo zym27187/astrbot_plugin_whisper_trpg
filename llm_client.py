@@ -339,6 +339,48 @@ def _format_companions_snapshot(companions: list[CharacterSheet] | None) -> str:
     return "\n".join(lines)
 
 
+def _build_rule_localization_guide(rule_system: RuleSystem) -> str:
+    """返回针对目标规则体系的世界观本地化转译规范（避免生搬硬套原人格的现代/AI/群聊设定）。"""
+    common_rules = (
+        "【灵魂保留 vs 世界观本地化铁律（必须严格执行）】\n"
+        "1. 保留灵魂与辨识度：保留原人格的姓名/称呼、核心性格底色、处事逻辑，以及标志性生理与视觉神韵"
+        "（如发色、大致发型轮廓、瞳色、耳型、年龄感、代表配色与气质）。\n"
+        "2. 严禁直接照抄原人格原文：必须将原人格重新创作并【完全本地化】为当前规则世界观下的本土角色！\n"
+        "3. 彻底剥离元设定与出戏词汇：\n"
+        "   - 严禁把写给 AI 的回复风格指令抄进角色卡（如“常用短句接话”“冷面荒诞吐槽接话”“禁止说教”等），须改写为自然的人物性格描写；\n"
+        "   - 严禁把生硬的 AI 绘画提示词/清单体抄进外貌（如“空气齐刘海”“后发收束、背无长发”“圆人耳无饰、不戴帽或发卡”），须改写为流畅生动的文学人物描写；\n"
+        "   - 严禁出现破次元的聊天群/现代网络黑话（如“群友”“摸鱼”“吃瓜”“搭子”“掉链子”“弹幕”“Bot”“AI”等），请全部意译为贴合当前世界观的词汇。\n"
+    )
+    if rule_system == RuleSystem.DND5E_LITE:
+        return (
+            f"{common_rules}"
+            "4. 【D&D 5e 剑与魔法西幻本地化规范】\n"
+            "   - 服饰强制转译：保留原人格主配色与风格神韵（如白+黑+古金细边、兜帽轮廓、黑色发带等），"
+            "但必须将所有现代衣物彻底转译为中世纪奇幻冒险装束！严禁出现“毛衣、高领毛衣、百褶短裙、及膝袜、卫衣、T恤、牛仔裤、运动鞋、耳机、手机”等现代词；"
+            "（示例：白麻花毛衣+黑兜帽外套+百褶短裙+及膝袜+短靴 → 象牙白针织/亚麻内衬、缀古金细边与铜扣的墨黑兜帽旅袍/短披风、深色轻便旅裙配皮质护胫与暗金扣皮靴，黑丝带束低双马尾）。\n"
+            "   - 性格与弱点意译：把现代生活习性转译为奇幻冒险者习性（如“爱摸鱼”→“贪图清闲、无利不起早”；“平等搭子、绝不掉链子”→“视同行旅伴为平交之友，既接委托便绝不食言”）。\n"
+            "   - 低语伏笔本地化：脑内低语须写成“异界旅者的低语 / 耳畔萦绕的无形回声 / 陌生声音的七嘴八舌”，绝不可写“群友低语”。\n"
+            "   - 随身物品：必须 100% 符合剑与魔法奇幻时代与本角色职业（如羊皮手札、炭条、黄铜镜片、黑丝带、法器、武器、绳索、药水等），严禁出现现代物品。"
+        )
+    if rule_system == RuleSystem.COC7_LITE:
+        return (
+            f"{common_rules}"
+            "4. 【COC 7e 克苏鲁悬疑调查本地化规范】\n"
+            "   - 服饰强制转译：保留原人格配色与轮廓神韵，转译为 1920s 经典调查年代或冷峻写实悬疑风格着装"
+            "（如针织立领衫、深色羊毛大衣/风衣、过膝暗纹裙或长裤、旧皮靴、黑缎发带），去除二次元萌系穿搭与 AI 绘画词条腔。\n"
+            "   - 性格与弱点意译：用写实调查员档案口吻表达性格与缺点，避免网络热梗与聊天群用语。\n"
+            "   - 低语伏笔本地化：写成“脑海深处偶尔响起的陌生人低语 / 来历不明的议论杂音”，绝不可写“群友”。\n"
+            "   - 随身物品：贴合调查员时代与职业（如皮面笔记、钢笔、旧怀表、放大镜、手电/煤油灯、随身信物等）。"
+        )
+    return (
+        f"{common_rules}"
+        "4. 【通用叙事轻规则本地化规范】\n"
+        "   - 外貌与服饰：保留原人格核心外貌与配色气质，剔除生硬的 AI 绘画 tag 句式，改写为自然流畅的人物描写并与当前职业/冒险身份协调。\n"
+        "   - 低语伏笔本地化：写成“脑海里挥之不去的神秘低语 / 陌生人的七嘴八舌”，绝不可直接写“群友低语”。\n"
+        "   - 随身物品与特质：贴合当前故事身份，避免出现机器人/聊天软件元设定词汇。"
+    )
+
+
 class TrpgLlmService:
     """封装所有跑团相关的双 LLM 业务协议。"""
 
@@ -381,18 +423,21 @@ class TrpgLlmService:
         return extract_json_object(raw_retry), raw_retry
 
     def _build_pov_persona_prefix(self, character: CharacterSheet) -> str:
-        """构建注入给 Bot 第一视角 LLM 的人格与外貌基座提示词。"""
+        """构建注入给 Bot 第一视角 LLM 的人格与本地化外貌基座提示词。"""
         parts: list[str] = []
         if character.persona_prompt.strip():
             persona_title = character.persona_name or character.name
             parts.append(
-                f"【你当前的本体人格设定（{persona_title}，请严格保持其中的性格、口癖、称呼与外貌认知）】\n"
+                f"【你当前的本体人格设定（{persona_title}）】\n"
+                "注意：以下本体人格仅用于保持你的【说话口吻、性格底色、称呼习惯与思维风格】；"
+                "你的外貌着装、职业身份、世界观常识与随身物品一律以【下方本地化角色卡与本局模组设定】为准，"
+                "严禁在跑团入戏时照搬与当前世界观冲突的现代穿搭、聊天群元设定或 AI 助手指令。\n"
                 f"{character.persona_prompt.strip()[:2000]}"
             )
         if self._bot_persona_hint:
             parts.append(f"【跑团第一视角补充基调】\n{self._bot_persona_hint}")
         if character.appearance.strip():
-            parts.append(f"【你当前的外貌设定】{character.appearance.strip()}")
+            parts.append(f"【你当前世界观本地化后的外貌与着装】{character.appearance.strip()}")
         if character.scenario_adaptation.strip():
             parts.append(f"【本局模组适配微调】{character.scenario_adaptation.strip()}")
         return "\n\n".join(parts)
@@ -404,27 +449,62 @@ class TrpgLlmService:
         rule_system: RuleSystem,
         persona: BotPersonaProfile,
         occupation_hint: str = "",
+        base_occupation: str = "",
+        base_skills: dict[str, int] | None = None,
+        base_attributes: dict[str, int] | None = None,
+        base_inventory: list[str] | None = None,
     ) -> dict[str, Any]:
-        """从 AstrBot 当前使用人格中提炼主角姓名、外貌、性格、背景与适配装备（不篡改核心人设）。"""
-        system_prompt = (
-            "你是资深 TRPG 车卡助手。请严格忠实于下方给定的 Bot 人格设定，提炼出适合跑团角色卡的结构化档案。\n"
-            f"当前规则：{rule_system_label(rule_system)}。\n"
-            "【重要】必须完整保留原人格的姓名/称呼、外貌特征（发色、瞳色、衣着、体态等）与核心性格口癖，不要凭空替换成路人名字。\n"
-            "严格只输出一个 JSON 对象：\n"
-            "- name: 主角姓名（优先使用原人格中的角色名）\n"
-            "- race: 种族（尊重原人格设定，未提及则填 人类）\n"
-            "- occupation: 契合原人格与当前规则的身份/职业\n"
-            "- appearance: 40~120字的外貌设定摘要（忠实提取原人格中的外貌描写；若原人格未写外貌则结合人设合理补全）\n"
-            "- personality: 一句话核心性格与口吻特征\n"
-            "- background: 60~130字背景故事，自然保留原人格设定并融入“脑海里能听见群友低语”的伏笔\n"
-            "- traits: 2~3个贴合人格的特质短语列表\n"
-            "- flaws: 1~2个贴合人格的弱点短语列表\n"
-            "- inventory: 3~5件贴合该人格的随身物品列表"
+        """将 AstrBot 当前人格按目标规则世界观本地化转译为跑团角色档案（保留灵魂、杜绝原文照抄）。"""
+        localization_guide = _build_rule_localization_guide(rule_system)
+        chassis_rule = (
+            "5. 【规则职业与技能底盘一致性】本次随机车卡已由骰子引擎掷出基础职业、属性与核心技能。"
+            "你输出的 occupation、background 与 inventory 必须与已掷出的规则职业和技能体系保持一致"
+            "（可在基础职业上结合原人格给出贴合风格的细化称谓，例如将「牧师」演绎为「游方牧师」或「秘闻司铎」，"
+            "但严禁把已具备牧师技能的角色写成游荡者/盗贼等完全冲突的职业）。\n"
+            if base_occupation.strip()
+            else ""
         )
-        occ_line = f"\n额外职业偏好：{occupation_hint}" if occupation_hint.strip() else ""
+        system_prompt = (
+            "你是资深 TRPG 车卡与世界观本土化顾问。请把下方给定的 Bot 原人格，转化为完全融入当前规则世界观的跑团主角档案。\n"
+            f"当前规则：{rule_system_label(rule_system)}。\n\n"
+            f"{localization_guide}\n"
+            f"{chassis_rule}\n"
+            "严格只输出一个 JSON 对象：\n"
+            "- name: 主角姓名（优先保留原人格中的角色名/昵称）\n"
+            "- race: 种族（契合当前规则与原人格设定；未提及时填 人类）\n"
+            "- occupation: 契合当前规则、已掷出技能底盘与原人格气质的本土化职业/身份（12字以内）\n"
+            "- appearance: 50~130字【世界观本地化后】的流畅人物外貌与着装描写（保留发色、瞳色、发型轮廓、配色与气质，服饰必须已转译为当前世界观制式，禁止照抄现代服饰与画图 tag）\n"
+            "- personality: 一句话本土化的核心性格与气质描写（自然有戏味，严禁抄写 AI 回复规则或网络热梗）\n"
+            "- background: 60~135字【完全融入当前世界观】的背景故事，保留原人格处事底色并自然融入“脑海里能听见陌生/异界低语”的伏笔（严禁出现“群友”“摸鱼”“搭子”等出戏词）\n"
+            "- traits: 2~3个贴合该世界观与角色灵魂的特质短语列表（简练有跑团风味，无网络热梗）\n"
+            "- flaws: 1~2个贴合该世界观与角色灵魂的弱点短语列表（不要带“弱点·”前缀，直接写弱点内容）\n"
+            "- inventory: 3~5件 100% 符合当前世界观与本角色职业的随身物品列表（可融合 1 件经本地化转译的原人格标志小物）"
+        )
+        chassis_lines: list[str] = []
+        if base_occupation.strip():
+            chassis_lines.append(f"已掷出规则基础职业：{base_occupation.strip()}")
+        if base_attributes:
+            attr_text = "、".join(f"{k}={v}" for k, v in base_attributes.items())
+            chassis_lines.append(f"已掷出基础属性：{attr_text}")
+        if base_skills:
+            top_sk = sorted(base_skills.items(), key=lambda x: x[1], reverse=True)[:8]
+            sk_text = "、".join(f"{k}({v})" for k, v in top_sk)
+            chassis_lines.append(f"已分配核心技能：{sk_text}")
+        if base_inventory:
+            chassis_lines.append(f"职业默认参考装备：{'、'.join(base_inventory)}")
+        chassis_block = (
+            "\n\n【本次随机车卡已掷出的规则底盘（请严格围绕此职业与技能体系进行本地化塑造）】\n"
+            + "\n".join(chassis_lines)
+            if chassis_lines
+            else ""
+        )
+        occ_line = f"\n玩家指定职业偏好：{occupation_hint.strip()}" if occupation_hint.strip() else ""
         user_prompt = (
             f"人格名称：{persona.name}\n"
-            f"人格设定原文：\n{persona.system_prompt[:2500]}{occ_line}"
+            f"原人格设定参考（仅提炼灵魂、性格与标志特征，必须做世界观本地化改写，严禁照抄原文）：\n"
+            f"{persona.system_prompt[:2500]}"
+            f"{chassis_block}"
+            f"{occ_line}"
         )
         parsed, _ = await self._complete_json(
             role="dm",
@@ -443,15 +523,19 @@ class TrpgLlmService:
         opening_scene: str,
         scenario_summary: str = "",
     ) -> dict[str, Any]:
-        """开团时按模组世界观对主角身份/着装外貌/入场背景做温和微调，同时严格保留核心人格与外貌特征。"""
+        """开团时按模组世界观对主角身份/着装外貌/入场背景做入戏本地化微调，同时严格保留核心人格与标志特征。"""
+        localization_guide = _build_rule_localization_guide(character.rule_system)
         system_prompt = (
-            "你是资深 TRPG 守秘人与人设顾问。现在要把一个已关联 Bot 本体人格的主角放入一部新模组中。\n"
-            "请在不改变主角姓名、核心性格与标志性外貌特征（如发色、瞳色、容貌气质）的前提下，"
-            "针对模组时代背景与题材做温和的【入戏微调】（例如调整着装服饰、模组内身份切入点、卷入本案的原因）。\n"
+            "你是资深 TRPG 守秘人与人设本地化顾问。现在要把一个已关联 Bot 本体人格的主角放入一部新模组中。\n"
+            f"当前规则：{rule_system_label(character.rule_system)}。\n"
+            "请在不改变主角姓名、核心性格与标志性生理外貌特征（发色、瞳色、容貌气质、代表配色）的前提下，"
+            "针对模组时代背景、气候环境与题材做彻底贴合的【世界观入戏微调】（调整着装服饰材质、模组内身份切入点、卷入本案的原因）。\n"
+            "若当前角色卡中仍残留与模组时代/规则冲突的现代衣物、画图 tag 句式或网络/群聊黑话，请在本次微调中一并清理并本地化转译！\n\n"
+            f"{localization_guide}\n\n"
             "严格只输出一个 JSON 对象：\n"
-            "- occupation: 适配模组后的简短身份/职业（可保留原身份或温和调整）\n"
-            "- appearance: 50~140字微调后的外貌设定（保留原外貌核心特征 + 融入适配当前模组的服饰/细节）\n"
-            "- background: 70~150字微调后的入场背景（说明主角为何来到此地）\n"
+            "- occupation: 适配模组后的简短身份/职业（保留原职业内核或温和调整，12字以内）\n"
+            "- appearance: 50~140字微调后的外貌与着装描写（保留原外貌核心特征与配色神韵 + 融入适配当前模组时代与气候的服饰/细节，绝不回流现代词或画图词条）\n"
+            "- background: 70~150字微调后的入场背景（说明主角为何来到此地，贴合模组世界观，禁写“群友/摸鱼/搭子”等出戏词）\n"
             "- adaptation_note: 30~70字简明微调说明（向群友展示主角为本模组做的装扮与身份微调）\n"
             "- bonus_item: 可选，1件贴合该模组的随身小道具名称（不需要则填空字符串）"
         )
@@ -462,7 +546,8 @@ class TrpgLlmService:
             f"当前外貌：{character.appearance or '未特别注明'}\n"
             f"性格：{character.personality}\n"
             f"背景：{character.background}\n"
-            f"原人格参考：{character.persona_prompt[:1200] if character.persona_prompt else '无'}\n\n"
+            f"原人格灵魂参考（严禁把其中的现代穿搭、画图词条或聊天群设定照抄回模组）：\n"
+            f"{character.persona_prompt[:1200] if character.persona_prompt else '无'}\n\n"
             f"【即将游玩的模组】\n"
             f"标题：《{scenario_title}》\n"
             f"简介：{scenario_summary or '无'}\n"
@@ -484,33 +569,36 @@ class TrpgLlmService:
         description: str,
         persona: BotPersonaProfile | None = None,
     ) -> dict[str, Any]:
-        """根据玩家自然语言描述（可叠加当前 AstrBot 人格基底）生成定制角色卡 JSON。"""
+        """根据玩家自然语言描述（可叠加当前 AstrBot 人格基底并做世界观本地化）生成定制角色卡 JSON。"""
+        localization_guide = _build_rule_localization_guide(rule_system)
         persona_rule = (
-            "本次车卡关联了 Bot 当前使用的人格，请以该人格的姓名、核心外貌和性格为默认基底，"
-            "将用户的定制描述作为身份、装扮或能力上的微调与侧重。\n"
+            "本次车卡关联了 Bot 当前使用的人格：请以该人格的姓名、核心性格底色与标志性生理外貌/配色神韵为默认灵魂基底，"
+            "将其【完全本地化转译】到当前规则世界观中，并将玩家的定制描述作为身份、装扮或能力上的重点侧重。\n"
             if persona is not None
             else ""
         )
         system_prompt = (
-            "你是资深 TRPG 车卡助手。请根据设定严格输出一个 JSON 对象，不要包含额外说明。\n"
+            "你是资深 TRPG 车卡与世界观本土化助手。请根据设定严格输出一个 JSON 对象，不要包含额外说明。\n"
             f"{persona_rule}"
-            f"当前规则：{rule_system_label(rule_system)}。\n"
+            f"当前规则：{rule_system_label(rule_system)}。\n\n"
+            f"{localization_guide}\n\n"
             "输出字段：\n"
             "- name: 角色中文姓名\n"
             "- race: 种族\n"
-            "- occupation: 职业或身份\n"
-            "- appearance: 40~120字的外貌设定（发色、瞳色、服饰、气质等）\n"
-            "- personality: 一句话性格（有趣、带一点弱点）\n"
-            "- background: 60~130字背景故事，自然融入“脑海中会响起陌生人低语”的伏笔\n"
+            "- occupation: 契合当前规则世界观的职业或身份\n"
+            "- appearance: 50~130字【贴合当前世界观】的流畅外貌与着装描写（禁止照抄现代服饰或画图 tag）\n"
+            "- personality: 一句话本土化性格（有趣、带一点弱点，无 AI 指令腔与网络热梗）\n"
+            "- background: 60~135字贴合世界观的背景故事，自然融入“脑海中偶尔响起陌生/异界低语”的伏笔（严禁写“群友”）\n"
             "- attributes: 属性字典（COC用 STR/CON/DEX/APP/POW/SIZ/INT/EDU 范围为35~75的5倍数；"
             "DND用 STR/DEX/CON/INT/WIS/CHA 范围为8~16；FREEFORM用 体魄/机敏/洞察/口才 范围为-1~2）\n"
             "- skills: 技能字典（COC给6~10个常用技能值25~70；DND给4~6个熟练技能加值1~5；FREEFORM留空）\n"
-            "- traits: 2~3个特质短语列表\n"
-            "- flaws: 1~2个弱点短语列表\n"
-            "- inventory: 3~5件贴合身份的随身物品列表"
+            "- traits: 2~3个贴合世界观的特质短语列表\n"
+            "- flaws: 1~2个贴合世界观的弱点短语列表（不带“弱点·”前缀）\n"
+            "- inventory: 3~5件符合当前世界观与身份的随身物品列表"
         )
         persona_block = (
-            f"【Bot 当前使用人格（{persona.name}）】\n{persona.system_prompt[:2000]}\n\n"
+            f"【Bot 当前使用人格灵魂参考（{persona.name}，须做世界观本地化转译，严禁原文照抄）】\n"
+            f"{persona.system_prompt[:2000]}\n\n"
             if persona is not None
             else ""
         )

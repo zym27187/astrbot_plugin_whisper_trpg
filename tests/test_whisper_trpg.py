@@ -1416,3 +1416,101 @@ async def test_llm_timeout_surfaces_user_visible_errors(tmp_path: Path) -> None:
         assert "⚠️ 战报 LLM 生成失败（LLM 调用超时）" in ended.text
     finally:
         await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_persona_localization_prompt_and_chassis_alignment(tmp_path: Path) -> None:
+    """验证人格车卡/定制/开团微调均强制注入规则世界观本地化规范，并传递随机职业技能底盘与清理弱点前缀。"""
+    modern_persona = BotPersonaProfile(
+        persona_id="xiaodun",
+        name="小炖",
+        system_prompt=(
+            "白麻花高领毛衣外披黑色兜帽长外套，搭黑百褶短裙、炭灰及膝袜和黑金短靴。"
+            "常用短句和冷面荒诞吐槽接话，闲时爱摸鱼，把群友当平等搭子，受托绝不掉链子。"
+        ),
+    )
+    storage = TrpgStorage(tmp_path / "loc.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 1. 随机车卡（DND）本地化提炼返回
+            json.dumps(
+                {
+                    "name": "小炖",
+                    "race": "人类",
+                    "occupation": "游方牧师",
+                    "appearance": "珍珠白长直发以黑丝带束成低双马尾，暖琥珀眼眸清冷利落；内着象牙白亚麻衬衣，外披缀古金滚边与铜扣的墨黑兜帽旅袍，配深色旅装裙裤与暗金扣皮靴。",
+                    "personality": "性情直爽松弛、好凑热闹，常以冷面戏谑之语点破荒唐，正事却清醒护短。",
+                    "background": "常年游历各处城邦酒馆的年轻司铎，看似贪图清闲，受人之托却绝不食言；近来追查异闻时，耳畔偶尔响起异界旅者的低语。",
+                    "traits": ["冷面戏谑", "洞幽察微", "一诺千金"],
+                    "flaws": ["弱点·贪图清闲不喜劳碌", "好奇心过重爱凑热闹"],
+                    "inventory": ["旧圣徽", "羊皮手札", "炭条", "黑色丝带", "治疗药水"],
+                },
+                ensure_ascii=False,
+            ),
+            # 2. 定制车卡（COC）返回
+            json.dumps(
+                {
+                    "name": "小炖",
+                    "race": "人类",
+                    "occupation": "民俗档案员",
+                    "appearance": "珍珠白长发以黑缎带束在耳侧，暖琥珀眼眸沉静锐利，身穿象牙白针织立领衫与深灰毛呢大衣，脚踏旧皮靴。",
+                    "personality": "嘴上怕麻烦却格外讲信用，总能用冷幽默化解紧张气氛。",
+                    "background": "在旧城档案馆整理离奇卷宗的年轻职员，近来深夜加班时脑海深处总回荡陌生人的低语。",
+                    "attributes": {"STR": 45, "CON": 50, "DEX": 60, "APP": 65, "POW": 65, "SIZ": 50, "INT": 70, "EDU": 70},
+                    "skills": {"侦查": 65, "图书馆使用": 70, "心理学": 55},
+                    "traits": ["抽丝剥茧", "冷静护短"],
+                    "flaws": ["弱点·闲暇时极度怕麻烦"],
+                    "inventory": ["皮面笔记", "黄铜放大镜", "黑色缎带", "便携煤油灯"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            use_astrbot_persona=True,
+            adapt_persona_to_scenario=True,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+        persona_provider=FakePersonaProvider(modern_persona),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:88801"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+
+        # 1. D&D 随机车卡：验证 prompt 包含西幻本地化铁律与已掷出职业/技能底盘
+        await orchestrator.create_random_character(umo, "dnd", occupation_hint="牧师")
+        dnd_call = backend.calls[0]
+        assert "D&D 5e 剑与魔法西幻本地化规范" in dnd_call["system_prompt"]
+        assert "严禁直接照抄原人格原文" in dnd_call["system_prompt"]
+        assert "已掷出规则基础职业：牧师" in dnd_call["user_prompt"]
+        assert "已分配核心技能：" in dnd_call["user_prompt"]
+
+        draft_dnd = await storage.get_latest_character(umo, CharacterStatus.DRAFT)
+        assert draft_dnd is not None
+        assert draft_dnd.flaws == ["贪图清闲不喜劳碌", "好奇心过重爱凑热闹"]
+
+        # 2. COC 定制车卡：验证 prompt 包含 COC 本地化铁律且弱点前缀被自动清理
+        await orchestrator.create_custom_character(umo, "喜欢翻旧报纸的档案馆女孩", rule_text="coc")
+        coc_call = backend.calls[1]
+        assert "COC 7e 克苏鲁悬疑调查本地化规范" in coc_call["system_prompt"]
+        assert "严禁原文照抄" in coc_call["user_prompt"]
+
+        draft_coc = await storage.get_latest_character(umo, CharacterStatus.DRAFT)
+        assert draft_coc is not None
+        assert draft_coc.flaws == ["闲暇时极度怕麻烦"]
+
+        # 3. 验证 POV 前缀明确声明外貌与世界观以本地化角色卡为准，不照搬原人格现代设定
+        pov_prefix = orchestrator._llm._build_pov_persona_prefix(draft_dnd)
+        assert "外貌着装、职业身份、世界观常识与随身物品一律以【下方本地化角色卡与本局模组设定】为准" in pov_prefix
+        assert "墨黑兜帽旅袍" in pov_prefix
+    finally:
+        await orchestrator.shutdown()

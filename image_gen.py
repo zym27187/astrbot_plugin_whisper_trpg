@@ -247,7 +247,7 @@ def build_portrait_prompt(
     extra_line = f"\n额外造型要求：{extra_hint.strip()}" if extra_hint.strip() else ""
     return (
         f"{ref_rule}"
-        f"画风要求：{mood}，偏日系二次元角色立绘，半身像构图（胸像至腰部），眼神灵动有神，五官精致，服装细节丰富，柔和简洁的氛围背景，画面中绝对不要出现任何文字、水印或边框。\n"
+        f"画风要求：{mood}，偏日系二次元角色立绘，半身像构图（胸像至腰部），眼神灵动有神，五官精致，服装材质、配饰与道具须严格契合当前规则世界观风格（避免混入违和的现代服饰），柔和简洁的氛围背景，画面中绝对不要出现任何文字、水印或边框。\n"
         f"角色姓名：{character.name}\n"
         f"种族与职业：{character.race} · {character.occupation}（约 {character.age} 岁）\n"
         f"外貌与着装：{appearance}\n"

@@ -238,6 +238,10 @@ class TrpgOrchestrator:
                 rule_system=sheet.rule_system,
                 persona=persona,
                 occupation_hint=occupation_hint,
+                base_occupation=sheet.occupation,
+                base_skills=sheet.skills,
+                base_attributes=sheet.attributes,
+                base_inventory=sheet.inventory,
             )
             if not extracted:
                 failure_reason = "模型未返回有效 JSON 格式的角色设定"
@@ -256,9 +260,7 @@ class TrpgOrchestrator:
 
         if extracted.get("race"):
             sheet.race = str(extracted["race"]).strip()[:16]
-        if extracted.get("occupation") and not occupation_hint.strip():
-            sheet.occupation = str(extracted["occupation"]).strip()[:20]
-        elif extracted.get("occupation") and occupation_hint.strip():
+        if extracted.get("occupation"):
             sheet.occupation = str(extracted["occupation"]).strip()[:20]
         if extracted.get("appearance"):
             sheet.appearance = str(extracted["appearance"]).strip()[:180]
@@ -275,7 +277,16 @@ class TrpgOrchestrator:
 
         raw_flaws = extracted.get("flaws")
         if isinstance(raw_flaws, list) and raw_flaws:
-            sheet.flaws = [str(x).strip()[:24] for x in raw_flaws if str(x).strip()][:2]
+            cleaned_flaws: list[str] = []
+            for x in raw_flaws:
+                item = str(x).strip()
+                for prefix in ("弱点·", "弱点：", "弱点:", "弱点 "):
+                    if item.startswith(prefix):
+                        item = item[len(prefix) :].strip()
+                if item:
+                    cleaned_flaws.append(item[:24])
+            if cleaned_flaws:
+                sheet.flaws = cleaned_flaws[:2]
 
         raw_items = extracted.get("inventory")
         if isinstance(raw_items, list) and raw_items:
