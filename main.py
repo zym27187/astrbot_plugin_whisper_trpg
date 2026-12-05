@@ -499,7 +499,7 @@ class WhisperTrpgPlugin(Star):
                         sender="📖 脑内低语 · 指令速查图",
                         text=(
                             "🎭 【脑内低语 · 跑团指令速查】\n"
-                            "★ 高频常用：`/w 1~3` 或 `/w <内容>`｜`/trpg 立即行动`｜`/trpg 状态`｜`/trpg 角色卡`｜`/trpg 队伍`｜`/trpg 暂停` / `继续`\n"
+                            "★ 高频常用：`/w 1~3` 或 `/w <内容>`｜`/trpg 立即行动`｜`/trpg 梗概`｜`/trpg 状态`｜`/trpg 角色卡`｜`/trpg 队伍`｜`/trpg 暂停` / `继续`\n"
                             "🚀 开团 4 步：`/trpg 选团 <模组>` → `/trpg 车卡 随机` → `/trpg 车卡 确认` → `/trpg 开团`"
                         ),
                     ),
