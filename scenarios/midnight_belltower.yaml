@@ -1,6 +1,9 @@
 slug: midnight_belltower
 title: 午夜钟楼的第七声
 rule_system: coc7_lite
+recommended_players:
+  min: 1
+  max: 4
 tags:
   - 克苏鲁
   - 悬疑推理

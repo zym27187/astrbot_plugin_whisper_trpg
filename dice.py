@@ -136,20 +136,46 @@ def _resolve_character_value(character: CharacterSheet, key: str) -> tuple[str, 
 
 
 def perform_check(character: CharacterSheet, request: CheckRequest) -> DiceResult:
-    """按当前角色卡规则体系执行权威真随机检定。
+    """按当前角色卡规则体系执行权威真随机检定（若含队友协助则自动附加优势/奖励骰）。
 
     Args:
-        character: 主角角色卡。
+        character: 执行检定的角色卡（主角或随行队友）。
         request: DM 提出的检定请求。
 
     Returns:
         包含骰点、目标值、判定等级与可读明细的 DiceResult。
     """
+    effective_req = request
+    if request.assist_by.strip():
+        # 队友协助检定：D&D/COC 自动提供 +1 优势/奖励骰；Freeform 提供 +1 协助加值
+        if character.rule_system == RuleSystem.FREEFORM:
+            effective_req = CheckRequest(
+                skill_or_stat=request.skill_or_stat,
+                difficulty=request.difficulty,
+                dc=request.dc,
+                modifier=request.modifier + 1,
+                bonus_penalty=request.bonus_penalty,
+                reason=request.reason,
+                actor_name=request.actor_name,
+                assist_by=request.assist_by,
+            )
+        else:
+            effective_req = CheckRequest(
+                skill_or_stat=request.skill_or_stat,
+                difficulty=request.difficulty,
+                dc=request.dc,
+                modifier=request.modifier,
+                bonus_penalty=min(2, request.bonus_penalty + 1),
+                reason=request.reason,
+                actor_name=request.actor_name,
+                assist_by=request.assist_by,
+            )
+
     if character.rule_system == RuleSystem.COC7_LITE:
-        return _perform_coc7_check(character, request)
+        return _perform_coc7_check(character, effective_req)
     if character.rule_system == RuleSystem.DND5E_LITE:
-        return _perform_dnd5e_check(character, request)
-    return _perform_freeform_check(character, request)
+        return _perform_dnd5e_check(character, effective_req)
+    return _perform_freeform_check(character, effective_req)
 
 
 def _perform_coc7_check(character: CharacterSheet, request: CheckRequest) -> DiceResult:
@@ -326,17 +352,30 @@ def _perform_freeform_check(character: CharacterSheet, request: CheckRequest) ->
     )
 
 
-def format_dice_broadcast(result: DiceResult, reason: str = "") -> str:
+def format_dice_broadcast(
+    result: DiceResult,
+    reason: str = "",
+    *,
+    actor_name: str = "",
+    assist_by: str = "",
+) -> str:
     """格式化发往群聊的骰点播报消息。
 
     Args:
         result: 掷骰结果。
         reason: 检定原因说明。
+        actor_name: 执行本次检定的角色名。
+        assist_by: 提供协助优势/奖励骰的队友名。
 
     Returns:
         格式化的文本消息。
     """
     lines = ["🎲 检定骰点结算"]
+    if actor_name:
+        actor_line = f"执行：{actor_name}"
+        if assist_by:
+            actor_line += f"（🤝 {assist_by} 协助，获得优势/奖励骰）"
+        lines.append(actor_line)
     if reason:
         lines.append(f"意图：{reason}")
     lines.append(result.detail)

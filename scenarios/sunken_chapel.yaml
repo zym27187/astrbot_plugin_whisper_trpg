@@ -1,6 +1,9 @@
 slug: sunken_chapel
 title: 沉没礼拜堂的回声
 rule_system: dnd5e_lite
+recommended_players:
+  min: 2
+  max: 5
 tags:
   - 西幻地牢
   - 探索解谜

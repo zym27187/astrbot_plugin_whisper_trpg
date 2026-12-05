@@ -11,10 +11,13 @@ import aiosqlite
 from .models import (
     CampaignPhase,
     CampaignState,
+    CharacterRole,
     CharacterSheet,
     CharacterStatus,
     CheckRequest,
     DiceResult,
+    PartyMember,
+    PartyMemberStatus,
     RuleSystem,
     StatePatch,
     TurnRecord,
@@ -33,6 +36,8 @@ CREATE TABLE IF NOT EXISTS group_bindings (
 CREATE TABLE IF NOT EXISTS characters (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     group_umo TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL DEFAULT '',
+    role_type TEXT NOT NULL DEFAULT 'protagonist',
     rule_system TEXT NOT NULL,
     status TEXT NOT NULL,
     name TEXT NOT NULL,
@@ -55,6 +60,9 @@ CREATE TABLE IF NOT EXISTS campaigns (
     world_state_json TEXT NOT NULL,
     story_summary TEXT NOT NULL DEFAULT '',
     turn_count INTEGER NOT NULL DEFAULT 0,
+    min_players INTEGER NOT NULL DEFAULT 1,
+    max_players INTEGER NOT NULL DEFAULT 5,
+    party_locked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(character_id) REFERENCES characters(id)
@@ -62,6 +70,24 @@ CREATE TABLE IF NOT EXISTS campaigns (
 
 CREATE INDEX IF NOT EXISTS idx_campaigns_group_phase
     ON campaigns(group_umo, phase);
+
+CREATE TABLE IF NOT EXISTS party_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_umo TEXT NOT NULL,
+    campaign_id INTEGER,
+    character_id INTEGER NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    owner_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    joined_turn INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
+    FOREIGN KEY(character_id) REFERENCES characters(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_party_group_campaign_status
+    ON party_members(group_umo, campaign_id, status);
 
 CREATE TABLE IF NOT EXISTS turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -99,7 +125,46 @@ class TrpgStorage:
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._conn.executescript(_SCHEMA_SQL)
+        await self._migrate_schema()
         await self._conn.commit()
+
+    async def _migrate_schema(self) -> None:
+        """幂等迁移旧版数据库表结构，确保线上存档零丢失平滑升级。"""
+
+        async def _columns(table: str) -> set[str]:
+            cur = await self.conn.execute(f"PRAGMA table_info({table})")
+            return {str(r["name"]) for r in await cur.fetchall()}
+
+        char_cols = await _columns("characters")
+        if "owner_user_id" not in char_cols:
+            await self.conn.execute(
+                "ALTER TABLE characters ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''"
+            )
+        if "role_type" not in char_cols:
+            await self.conn.execute(
+                "ALTER TABLE characters ADD COLUMN role_type TEXT NOT NULL DEFAULT 'protagonist'"
+            )
+
+        camp_cols = await _columns("campaigns")
+        if "min_players" not in camp_cols:
+            await self.conn.execute(
+                "ALTER TABLE campaigns ADD COLUMN min_players INTEGER NOT NULL DEFAULT 1"
+            )
+        if "max_players" not in camp_cols:
+            await self.conn.execute(
+                "ALTER TABLE campaigns ADD COLUMN max_players INTEGER NOT NULL DEFAULT 5"
+            )
+        if "party_locked" not in camp_cols:
+            await self.conn.execute(
+                "ALTER TABLE campaigns ADD COLUMN party_locked INTEGER NOT NULL DEFAULT 0"
+            )
+
+        await self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_characters_group_owner
+                ON characters(group_umo, role_type, owner_user_id, status)
+            """
+        )
 
     async def close(self) -> None:
         """安全关闭数据库连接。"""
@@ -167,11 +232,16 @@ class TrpgStorage:
             character.created_at = now
             cursor = await self.conn.execute(
                 """
-                INSERT INTO characters (group_umo, rule_system, status, name, sheet_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO characters (
+                    group_umo, owner_user_id, role_type, rule_system, status,
+                    name, sheet_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     character.group_umo,
+                    character.owner_user_id,
+                    character.role_type.value,
                     character.rule_system.value,
                     character.status.value,
                     character.name,
@@ -190,10 +260,13 @@ class TrpgStorage:
             await self.conn.execute(
                 """
                 UPDATE characters
-                SET rule_system = ?, status = ?, name = ?, sheet_json = ?, updated_at = ?
+                SET owner_user_id = ?, role_type = ?, rule_system = ?, status = ?,
+                    name = ?, sheet_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
+                    character.owner_user_id,
+                    character.role_type.value,
                     character.rule_system.value,
                     character.status.value,
                     character.name,
@@ -219,17 +292,32 @@ class TrpgStorage:
         return CharacterSheet.from_dict(data)
 
     async def get_latest_character(
-        self, group_umo: str, status: CharacterStatus
+        self,
+        group_umo: str,
+        status: CharacterStatus,
+        *,
+        role_type: CharacterRole = CharacterRole.PROTAGONIST,
+        owner_user_id: str | None = None,
     ) -> CharacterSheet | None:
-        """获取群聊下最新的一张指定状态角色卡。"""
-        cursor = await self.conn.execute(
-            """
-            SELECT id, sheet_json FROM characters
-            WHERE group_umo = ? AND status = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (group_umo, status.value),
-        )
+        """获取群聊下最新的一张指定角色定位与状态的角色卡。"""
+        if owner_user_id is not None:
+            cursor = await self.conn.execute(
+                """
+                SELECT id, sheet_json FROM characters
+                WHERE group_umo = ? AND role_type = ? AND owner_user_id = ? AND status = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (group_umo, role_type.value, owner_user_id, status.value),
+            )
+        else:
+            cursor = await self.conn.execute(
+                """
+                SELECT id, sheet_json FROM characters
+                WHERE group_umo = ? AND role_type = ? AND status = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (group_umo, role_type.value, status.value),
+            )
         row = await cursor.fetchone()
         if row is None:
             return None
@@ -238,13 +326,30 @@ class TrpgStorage:
         return CharacterSheet.from_dict(data)
 
     async def archive_characters_by_status(
-        self, group_umo: str, status: CharacterStatus
+        self,
+        group_umo: str,
+        status: CharacterStatus,
+        *,
+        role_type: CharacterRole = CharacterRole.PROTAGONIST,
+        owner_user_id: str | None = None,
     ) -> None:
-        """将群聊下指定状态的所有角色卡批量归档。"""
-        cursor = await self.conn.execute(
-            "SELECT id, sheet_json FROM characters WHERE group_umo = ? AND status = ?",
-            (group_umo, status.value),
-        )
+        """将群聊下指定定位与状态的角色卡批量归档。"""
+        if owner_user_id is not None:
+            cursor = await self.conn.execute(
+                """
+                SELECT id, sheet_json FROM characters
+                WHERE group_umo = ? AND role_type = ? AND owner_user_id = ? AND status = ?
+                """,
+                (group_umo, role_type.value, owner_user_id, status.value),
+            )
+        else:
+            cursor = await self.conn.execute(
+                """
+                SELECT id, sheet_json FROM characters
+                WHERE group_umo = ? AND role_type = ? AND status = ?
+                """,
+                (group_umo, role_type.value, status.value),
+            )
         rows = await cursor.fetchall()
         now = utc_now_iso()
         for row in rows:
@@ -277,8 +382,9 @@ class TrpgStorage:
                 INSERT INTO campaigns (
                     group_umo, character_id, title, rule_system, phase,
                     scenario_secret_json, world_state_json, story_summary,
-                    turn_count, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    turn_count, min_players, max_players, party_locked,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     campaign.group_umo,
@@ -290,6 +396,9 @@ class TrpgStorage:
                     json.dumps(campaign.world_state.to_dict(), ensure_ascii=False),
                     campaign.story_summary,
                     campaign.turn_count,
+                    campaign.min_players,
+                    campaign.max_players,
+                    1 if campaign.party_locked else 0,
                     campaign.created_at,
                     campaign.updated_at,
                 ),
@@ -301,7 +410,8 @@ class TrpgStorage:
                 UPDATE campaigns
                 SET character_id = ?, title = ?, rule_system = ?, phase = ?,
                     scenario_secret_json = ?, world_state_json = ?, story_summary = ?,
-                    turn_count = ?, updated_at = ?
+                    turn_count = ?, min_players = ?, max_players = ?, party_locked = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -313,6 +423,9 @@ class TrpgStorage:
                     json.dumps(campaign.world_state.to_dict(), ensure_ascii=False),
                     campaign.story_summary,
                     campaign.turn_count,
+                    campaign.min_players,
+                    campaign.max_players,
+                    1 if campaign.party_locked else 0,
                     campaign.updated_at,
                     campaign.id,
                 ),
@@ -354,9 +467,130 @@ class TrpgStorage:
             world_state=WorldState.from_dict(json.loads(row["world_state_json"] or "{}")),
             story_summary=str(row["story_summary"] or ""),
             turn_count=int(row["turn_count"]),
+            min_players=int(row["min_players"]) if "min_players" in row.keys() else 1,
+            max_players=int(row["max_players"]) if "max_players" in row.keys() else 5,
+            party_locked=bool(row["party_locked"]) if "party_locked" in row.keys() else False,
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
+
+    # ------------------------------------------------------------------
+    # 群友队友（Party）管理
+    # ------------------------------------------------------------------
+
+    async def save_party_member(self, member: PartyMember) -> PartyMember:
+        """新增或更新小队成员记录。"""
+        now = utc_now_iso()
+        member.updated_at = now
+        if member.id is None:
+            member.created_at = now
+            cursor = await self.conn.execute(
+                """
+                INSERT INTO party_members (
+                    group_umo, campaign_id, character_id, owner_user_id, owner_name,
+                    status, joined_turn, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    member.group_umo,
+                    member.campaign_id,
+                    member.character_id,
+                    member.owner_user_id,
+                    member.owner_name,
+                    member.status.value,
+                    member.joined_turn,
+                    member.created_at,
+                    member.updated_at,
+                ),
+            )
+            member.id = cursor.lastrowid
+        else:
+            await self.conn.execute(
+                """
+                UPDATE party_members
+                SET campaign_id = ?, character_id = ?, owner_name = ?,
+                    status = ?, joined_turn = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    member.campaign_id,
+                    member.character_id,
+                    member.owner_name,
+                    member.status.value,
+                    member.joined_turn,
+                    member.updated_at,
+                    member.id,
+                ),
+            )
+        await self.conn.commit()
+        return member
+
+    async def list_party_members(
+        self,
+        group_umo: str,
+        *,
+        campaign_id: int | None = None,
+        statuses: tuple[PartyMemberStatus, ...] | None = None,
+        with_characters: bool = True,
+    ) -> list[PartyMember]:
+        """列出指定群聊（开团前集结或某活跃团）下的队友成员。"""
+        clauses = ["group_umo = ?"]
+        params: list[Any] = [group_umo]
+        if campaign_id is None:
+            clauses.append("campaign_id IS NULL")
+        else:
+            clauses.append("campaign_id = ?")
+            params.append(campaign_id)
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            clauses.append(f"status IN ({placeholders})")
+            params.extend(s.value for s in statuses)
+
+        sql = f"SELECT * FROM party_members WHERE {' AND '.join(clauses)} ORDER BY id ASC"
+        cursor = await self.conn.execute(sql, params)
+        rows = await cursor.fetchall()
+        result: list[PartyMember] = []
+        for row in rows:
+            member = PartyMember(
+                id=int(row["id"]),
+                group_umo=str(row["group_umo"]),
+                campaign_id=int(row["campaign_id"]) if row["campaign_id"] is not None else None,
+                character_id=int(row["character_id"]),
+                owner_user_id=str(row["owner_user_id"]),
+                owner_name=str(row["owner_name"]),
+                status=PartyMemberStatus(row["status"]),
+                joined_turn=int(row["joined_turn"]),
+                created_at=str(row["created_at"]),
+                updated_at=str(row["updated_at"]),
+            )
+            if with_characters:
+                member.character = await self.get_character_by_id(member.character_id)
+            result.append(member)
+        return result
+
+    async def delete_party_member(self, member_id: int) -> None:
+        """物理移除一条集结队列中的队友记录。"""
+        await self.conn.execute("DELETE FROM party_members WHERE id = ?", (member_id,))
+        await self.conn.commit()
+
+    async def bind_waiting_party_to_campaign(
+        self, group_umo: str, campaign_id: int, max_companions: int
+    ) -> list[PartyMember]:
+        """开团时把开团前已集结的队友（按先来后到至上限）编入本局并设为 ACTIVE。"""
+        waiting = await self.list_party_members(
+            group_umo,
+            campaign_id=None,
+            statuses=(PartyMemberStatus.READY,),
+            with_characters=True,
+        )
+        admitted: list[PartyMember] = []
+        for member in waiting[: max(0, max_companions)]:
+            member.campaign_id = campaign_id
+            member.status = PartyMemberStatus.ACTIVE
+            member.joined_turn = 0
+            await self.save_party_member(member)
+            admitted.append(member)
+        return admitted
 
     # ------------------------------------------------------------------
     # 回合记录与回溯
@@ -452,11 +686,16 @@ class TrpgStorage:
         )
 
 
-def build_snapshot(character: CharacterSheet, campaign: CampaignState) -> dict[str, Any]:
-    """生成用于回溯读档的完整状态快照。"""
+def build_snapshot(
+    character: CharacterSheet,
+    campaign: CampaignState,
+    party_members: list[PartyMember] | None = None,
+) -> dict[str, Any]:
+    """生成用于回溯读档的完整状态快照（含主角、世界快照与全体随行队友）。"""
     return {
         "character": character.to_dict(),
         "world_state": campaign.world_state.to_dict(),
         "story_summary": campaign.story_summary,
         "turn_count": campaign.turn_count,
+        "party_members": [m.to_dict() for m in (party_members or [])],
     }

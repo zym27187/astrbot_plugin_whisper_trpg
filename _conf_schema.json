@@ -34,6 +34,14 @@
     ],
     "hint": "dnd5e_lite=西幻精简版（d20，默认）；coc7_lite=克苏鲁精简版（d100 + SAN）；freeform=2d6 通用叙事。"
   },
+  "max_party_size": {
+    "description": "单团全局人数硬上限（含 Bot 主角）",
+    "type": "int",
+    "default": 5,
+    "minimum": 1,
+    "maximum": 8,
+    "hint": "含 Bot 第一视角主角在内的总人数天花板（默认 5 人 = 1 主角 + 最多 4 位群友队友）。实际人数上限取「模组推荐上限」与该值的较小值。"
+  },
   "default_target_umo": {
     "description": "默认跑团群聊会话标识（unified_msg_origin）",
     "type": "string",

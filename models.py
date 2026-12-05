@@ -43,6 +43,23 @@ class CharacterStatus(StrEnum):
     DEAD = "dead"
 
 
+class CharacterRole(StrEnum):
+    """角色在跑团中的定位。"""
+
+    PROTAGONIST = "protagonist"
+    COMPANION = "companion"
+
+
+class PartyMemberStatus(StrEnum):
+    """群友队友在队伍中的状态。"""
+
+    READY = "ready"
+    PENDING_JOIN = "pending_join"
+    ACTIVE = "active"
+    PENDING_LEAVE = "pending_leave"
+    LEFT = "left"
+
+
 class CheckOutcome(StrEnum):
     """检定结果等级。"""
 
@@ -84,6 +101,9 @@ class CharacterSheet:
 
     id: int | None = None
     group_umo: str = ""
+    owner_user_id: str = ""
+    owner_name: str = ""
+    role_type: CharacterRole = CharacterRole.PROTAGONIST
     rule_system: RuleSystem = RuleSystem.DND5E_LITE
     status: CharacterStatus = CharacterStatus.DRAFT
     name: str = "无名调查员"
@@ -119,6 +139,9 @@ class CharacterSheet:
         return {
             "id": self.id,
             "group_umo": self.group_umo,
+            "owner_user_id": self.owner_user_id,
+            "owner_name": self.owner_name,
+            "role_type": self.role_type.value,
             "rule_system": self.rule_system.value,
             "status": self.status.value,
             "name": self.name,
@@ -156,6 +179,11 @@ class CharacterSheet:
         return cls(
             id=data.get("id"),
             group_umo=str(data.get("group_umo", "")),
+            owner_user_id=str(data.get("owner_user_id", "")),
+            owner_name=str(data.get("owner_name", "")),
+            role_type=CharacterRole(
+                data.get("role_type", CharacterRole.PROTAGONIST.value)
+            ),
             rule_system=RuleSystem(data.get("rule_system", RuleSystem.COC7_LITE.value)),
             status=CharacterStatus(data.get("status", CharacterStatus.DRAFT.value)),
             name=str(data.get("name", "无名调查员")),
@@ -207,11 +235,13 @@ class CharacterSheet:
 
 @dataclass
 class WhisperMessage:
-    """群友发送的一条脑内低语。"""
+    """群友发送的一条脑内低语（或入队群友的队友协同发言）。"""
 
     user_id: str
     user_name: str
     content: str
+    is_companion: bool = False
+    character_name: str = ""
     created_at: str = field(default_factory=utc_now_iso)
 
     def to_dict(self) -> dict[str, Any]:
@@ -220,6 +250,8 @@ class WhisperMessage:
             "user_id": self.user_id,
             "user_name": self.user_name,
             "content": self.content,
+            "is_companion": self.is_companion,
+            "character_name": self.character_name,
             "created_at": self.created_at,
         }
 
@@ -230,20 +262,24 @@ class WhisperMessage:
             user_id=str(data.get("user_id", "")),
             user_name=str(data.get("user_name", "匿名群友")),
             content=str(data.get("content", "")),
+            is_companion=bool(data.get("is_companion", False)),
+            character_name=str(data.get("character_name", "")),
             created_at=str(data.get("created_at", utc_now_iso())),
         )
 
 
 @dataclass
 class CheckRequest:
-    """DM 提出的检定请求。"""
+    """DM 提出的检定请求，支持指定主角或随行队友执行以及队友协助优势。"""
 
     skill_or_stat: str
-    difficulty: str = "regular"  # COC: regular/hard/extreme; DND: DC数字字符串或数值; Freeform: normal/hard/easy
+    difficulty: str = "regular"
     dc: int | None = None
     modifier: int = 0
     bonus_penalty: int = 0  # >0 奖励骰/优势, <0 惩罚骰/劣势
     reason: str = ""
+    actor_name: str = ""
+    assist_by: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -254,6 +290,8 @@ class CheckRequest:
             "modifier": self.modifier,
             "bonus_penalty": self.bonus_penalty,
             "reason": self.reason,
+            "actor_name": self.actor_name,
+            "assist_by": self.assist_by,
         }
 
     @classmethod
@@ -267,6 +305,8 @@ class CheckRequest:
             modifier=int(data.get("modifier", 0)),
             bonus_penalty=int(data.get("bonus_penalty", 0)),
             reason=str(data.get("reason", "")),
+            actor_name=str(data.get("actor_name", "")).strip(),
+            assist_by=str(data.get("assist_by", "")).strip(),
         )
 
 
@@ -327,6 +367,7 @@ class StatePatch:
     scene_location: str | None = None
     time_label: str | None = None
     npc_updates: dict[str, str] = field(default_factory=dict)
+    companion_patches: dict[str, dict[str, Any]] = field(default_factory=dict)
     suggested_actions: list[str] = field(default_factory=list)
     campaign_ended: bool = False
     ending_type: str = ""
@@ -346,6 +387,7 @@ class StatePatch:
             "scene_location": self.scene_location,
             "time_label": self.time_label,
             "npc_updates": dict(self.npc_updates),
+            "companion_patches": dict(self.companion_patches),
             "suggested_actions": list(self.suggested_actions),
             "campaign_ended": self.campaign_ended,
             "ending_type": self.ending_type,
@@ -374,6 +416,16 @@ class StatePatch:
             if isinstance(npc_raw, dict)
             else {}
         )
+        comp_raw = data.get("companion_patches")
+        companion_patches = (
+            {
+                str(k).strip(): dict(v)
+                for k, v in comp_raw.items()
+                if str(k).strip() and isinstance(v, dict)
+            }
+            if isinstance(comp_raw, dict)
+            else {}
+        )
         return cls(
             hp_delta=_safe_int(data.get("hp_delta", 0)),
             san_delta=_safe_int(data.get("san_delta", 0)),
@@ -393,6 +445,7 @@ class StatePatch:
                 str(data["time_label"]).strip() if data.get("time_label") else None
             ),
             npc_updates=npc_updates,
+            companion_patches=companion_patches,
             suggested_actions=_safe_str_list(data.get("suggested_actions"))[:3],
             campaign_ended=bool(data.get("campaign_ended", False)),
             ending_type=str(data.get("ending_type", "")).strip(),
@@ -456,8 +509,42 @@ class CampaignState:
     world_state: WorldState = field(default_factory=WorldState)
     story_summary: str = ""
     turn_count: int = 0
+    min_players: int = 1
+    max_players: int = 5
+    party_locked: bool = False
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass
+class PartyMember:
+    """跑团小队中的一名群友队友记录。"""
+
+    id: int | None = None
+    group_umo: str = ""
+    campaign_id: int | None = None
+    character_id: int = 0
+    owner_user_id: str = ""
+    owner_name: str = ""
+    status: PartyMemberStatus = PartyMemberStatus.READY
+    joined_turn: int = 0
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+    character: CharacterSheet | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为可写入回溯快照的字典。"""
+        return {
+            "id": self.id,
+            "group_umo": self.group_umo,
+            "campaign_id": self.campaign_id,
+            "character_id": self.character_id,
+            "owner_user_id": self.owner_user_id,
+            "owner_name": self.owner_name,
+            "status": self.status.value,
+            "joined_turn": self.joined_turn,
+            "character": self.character.to_dict() if self.character else None,
+        }
 
 
 @dataclass
@@ -492,6 +579,8 @@ class ScenarioDefinition:
     suggested_actions: list[str]
     secret_outline: dict[str, Any]
     tags: list[str] = field(default_factory=list)
+    min_players: int = 1
+    max_players: int = 5
 
 
 @dataclass

@@ -120,8 +120,8 @@ class _AstrBotPersonaProvider:
 @register(
     "astrbot_plugin_whisper_trpg",
     "zym27187",
-    "以 Bot 为第一视角主角、DM LLM 主持、群友作为脑内低语指挥的沉浸式 TRPG 跑团插件",
-    "0.1.0",
+    "以 Bot 为第一视角主角、DM LLM 主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
+    "0.2.0",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
@@ -164,6 +164,7 @@ class WhisperTrpgPlugin(Star):
         )
         raw_idle = config.get("idle_auto_advance_seconds", 120)
         raw_auto_limit = config.get("max_consecutive_auto_turns", 3)
+        raw_party_size = config.get("max_party_size", 5)
         orch_cfg = OrchestratorConfig(
             pov_mode=str(config.get("pov_mode", "dual_llm") or "dual_llm"),
             default_rule_system=parse_rule_system(
@@ -171,6 +172,9 @@ class WhisperTrpgPlugin(Star):
                 default=RuleSystem.DND5E_LITE,
             ),
             default_target_umo=str(config.get("default_target_umo", "") or ""),
+            max_party_size=max(
+                1, min(8, int(5 if raw_party_size is None else raw_party_size))
+            ),
             use_astrbot_persona=bool(config.get("use_astrbot_persona", True)),
             adapt_persona_to_scenario=bool(config.get("adapt_persona_to_scenario", True)),
             whisper_collect_seconds=max(
@@ -262,6 +266,40 @@ class WhisperTrpgPlugin(Star):
                 return True
         return False
 
+    def _resolve_target_member(
+        self, event: AstrMessageEvent, rest: str
+    ) -> tuple[str, str, str, str]:
+        """解析命令目标群友：若消息中 @ 了其他群友则支持代车/代查/代拉入队，否则默认为发言者本人。
+
+        Returns:
+            (target_user_id, target_user_name, operator_name, cleaned_rest)
+        """
+        sender_id = str(event.get_sender_id())
+        sender_name = str(event.get_sender_name() or sender_id)
+        self_id = str(event.get_self_id() or "")
+
+        target_id = sender_id
+        target_name = sender_name
+        cleaned = rest.strip()
+
+        for seg in event.get_messages():
+            if not isinstance(seg, At):
+                continue
+            qq = str(seg.qq or "").strip()
+            if not qq or qq == self_id or qq.lower() == "all":
+                continue
+            target_id = qq
+            raw_at_name = str(getattr(seg, "name", "") or "").strip().lstrip("@")
+            target_name = raw_at_name or qq
+            # 清理纯文本参数里可能附带的 @昵称 或 @QQ，避免干扰后续规则/职业/描述解析
+            for token in (f"@{raw_at_name}", f"@{qq}"):
+                if token and token != "@":
+                    cleaned = cleaned.replace(token, " ")
+            cleaned = " ".join(cleaned.split())
+            break
+
+        return target_id, target_name, sender_name, cleaned
+
     def _help_text(self) -> str:
         return (
             "🎭 【脑内低语 · 第一视角跑团】指令手册\n"
@@ -276,13 +314,18 @@ class WhisperTrpgPlugin(Star):
             "  /trpg 回溯        撤回上一回合（防翻车读档）\n"
             "  /trpg 战报        生成本局精彩战报回顾\n"
             "  /trpg 结束        结束当前跑团并归档战报\n\n"
-            "📜 主角车卡（自动关联 AstrBot 当前人格与外貌，含 Pillow 角色卡图片）：\n"
-            "  /trpg 车卡 随机 [coc/dnd/free] [职业]  基于当前人格一键随机车卡\n"
+            "📜 主角车卡（默认 D&D 5e，自动关联 AstrBot 当前人格与外貌）：\n"
+            "  /trpg 车卡 随机 [dnd/coc/free] [职业]  基于当前人格一键随机车卡\n"
             "  /trpg 车卡 定制 <自然语言描述>          基于当前人格定制微调车卡\n"
             "  /trpg 车卡 向导                        3 步交互向导车卡（支持直接继承人格）\n"
             "  /trpg 微调 <外貌/身份微调描述>          按模组需求微调当前主角设定\n"
             "  /trpg 车卡 确认                        锁定草稿为主角卡\n"
             "  /trpg 角色卡                           查看当前主角角色卡\n\n"
+            "🛡️ 群友队友 NPC（最多 5 人小队，支持 @其他群友 代车/拉入队）：\n"
+            "  /trpg 队友卡 [@群友] [随机/定制 <描述>]  给自己或帮其他群友车队友卡/查卡\n"
+            "  /trpg 入队 [@群友] / /trpg 离队 [@群友]  加入或退出小队（途中入队由 DM 剧情合流）\n"
+            "  /trpg 队伍                             查看当前全队阵容与血量状态\n"
+            "  /trpg 锁队 / 解锁                      管理员控制是否允许中途入队\n\n"
             "🌀 群友脑内低语指挥与实况干预：\n"
             "  /w 1~3 或 /w <自定义行动>（别名：/低语、/行动，或直接 @我 <内容>）\n"
             "  /trpg 立即行动    提前结算低语；若无人低语则让主角立刻自主行动\n"
@@ -341,6 +384,64 @@ class WhisperTrpgPlugin(Star):
 
         if sub in ("微调", "tweak", "adapt"):
             payload = await self.orchestrator.tweak_character(umo, rest)
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("我的卡", "队友卡", "mycard", "mychar"):
+            target_id, target_name, operator_name, cleaned_rest = (
+                self._resolve_target_member(event, rest)
+            )
+            payload = await self._handle_user_char_subcommand(
+                umo,
+                user_id=target_id,
+                user_name=target_name,
+                operator_name=operator_name,
+                rest=cleaned_rest,
+            )
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("入队", "加入", "join"):
+            target_id, target_name, operator_name, _ = self._resolve_target_member(
+                event, rest
+            )
+            payload = await self.orchestrator.join_party(
+                umo,
+                user_id=target_id,
+                user_name=target_name,
+                operator_name=operator_name,
+            )
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("离队", "退队", "leave"):
+            target_id, target_name, _, _ = self._resolve_target_member(event, rest)
+            payload = await self.orchestrator.leave_party(
+                umo,
+                user_id=target_id,
+                user_name=target_name,
+            )
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("队伍", "小队", "party", "team"):
+            payload = await self.orchestrator.get_party_payload(umo)
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("锁队", "lock"):
+            if not self._is_manager(event):
+                yield event.plain_result("⚠️ 仅管理员可执行 `/trpg 锁队`。")
+                return
+            payload = await self.orchestrator.set_party_lock(umo, True)
+            yield self._build_event_result(event, payload)
+            return
+
+        if sub in ("解锁", "unlock"):
+            if not self._is_manager(event):
+                yield event.plain_result("⚠️ 仅管理员可执行 `/trpg 解锁`。")
+                return
+            payload = await self.orchestrator.set_party_lock(umo, False)
             yield self._build_event_result(event, payload)
             return
 
@@ -470,6 +571,82 @@ class WhisperTrpgPlugin(Star):
             return await self.orchestrator.confirm_character(group_umo)
 
         return ReplyPayload(text=f"❓ 未知车卡子命令 `{action}`，可选：随机 / 定制 / 向导 / 确认。")
+
+    async def _handle_user_char_subcommand(
+        self,
+        group_umo: str,
+        *,
+        user_id: str,
+        user_name: str,
+        operator_name: str,
+        rest: str,
+    ) -> ReplyPayload:
+        """分发 `/trpg 我的卡 ...` / `/trpg 队友卡 [@群友] ...` 子命令。"""
+        if not rest:
+            return await self.orchestrator.get_user_character_payload(
+                group_umo, user_id=user_id, user_name=user_name
+            )
+        tokens = rest.split(maxsplit=1)
+        action = tokens[0].lower()
+        body = tokens[1].strip() if len(tokens) > 1 else ""
+        rule_aliases = {
+            "coc",
+            "coc7",
+            "coc7_lite",
+            "克苏鲁",
+            "dnd",
+            "dnd5e",
+            "dnd5e_lite",
+            "西幻",
+            "free",
+            "freeform",
+            "自由",
+            "通用",
+        }
+
+        if action in ("随机", "random", "roll"):
+            sub_tokens = body.split(maxsplit=1)
+            rule_arg = ""
+            occ_arg = ""
+            if sub_tokens:
+                if sub_tokens[0].lower() in rule_aliases:
+                    rule_arg = sub_tokens[0]
+                    occ_arg = sub_tokens[1] if len(sub_tokens) > 1 else ""
+                else:
+                    occ_arg = body
+            return await self.orchestrator.create_user_random_character(
+                group_umo,
+                user_id=user_id,
+                user_name=user_name,
+                rule_text=rule_arg,
+                occupation_hint=occ_arg,
+                operator_name=operator_name,
+            )
+
+        if action in ("定制", "自定义", "custom"):
+            sub_tokens = body.split(maxsplit=1)
+            rule_arg = ""
+            desc = body
+            if len(sub_tokens) == 2 and sub_tokens[0].lower() in rule_aliases:
+                rule_arg, desc = sub_tokens[0], sub_tokens[1]
+            return await self.orchestrator.create_user_custom_character(
+                group_umo,
+                user_id=user_id,
+                user_name=user_name,
+                description=desc,
+                rule_text=rule_arg,
+                operator_name=operator_name,
+            )
+
+        # 允许群友直接 `/trpg 队友卡 [@群友] 扛着大盾的矮人牧师` 快捷定制
+        return await self.orchestrator.create_user_custom_character(
+            group_umo,
+            user_id=user_id,
+            user_name=user_name,
+            description=rest,
+            rule_text="",
+            operator_name=operator_name,
+        )
 
     @filter.command("w", alias={"低语", "行动", "whisper"})
     async def cmd_whisper(self, event: AstrMessageEvent) -> Any:

@@ -6,6 +6,7 @@ from typing import Any
 
 from .dice import dnd_ability_modifier, pick_random, roll_ndm
 from .models import (
+    CharacterRole,
     CharacterSheet,
     CharacterStatus,
     RuleSystem,
@@ -446,70 +447,110 @@ def sanitize_custom_character(
     return base
 
 
+def _apply_character_deltas(
+    target: CharacterSheet,
+    patch: StatePatch,
+    prefix: str = "",
+) -> list[str]:
+    """对单张角色卡安全应用数值、背包与异常状态补丁。"""
+    changes: list[str] = []
+    tag = f"[{prefix}] " if prefix else ""
+
+    max_hp_step = 4 if target.rule_system == RuleSystem.FREEFORM else 10
+    hp_delta = max(-max_hp_step, min(max_hp_step, patch.hp_delta))
+    if hp_delta != 0:
+        old_hp = target.hp
+        target.hp = max(0, min(target.hp_max, target.hp + hp_delta))
+        actual = target.hp - old_hp
+        if actual != 0:
+            changes.append(f"{tag}❤️ HP {old_hp} → {target.hp} ({actual:+d})")
+
+    max_san_step = 3 if target.rule_system == RuleSystem.FREEFORM else 15
+    san_delta = max(-max_san_step, min(max_san_step, patch.san_delta))
+    if san_delta != 0:
+        old_san = target.san
+        target.san = max(0, min(target.san_max, target.san + san_delta))
+        actual = target.san - old_san
+        if actual != 0:
+            label = "SAN" if target.rule_system == RuleSystem.COC7_LITE else "精神"
+            changes.append(f"{tag}🧠 {label} {old_san} → {target.san} ({actual:+d})")
+
+    mp_delta = max(-8, min(8, patch.mp_delta))
+    if mp_delta != 0:
+        old_mp = target.mp
+        target.mp = max(0, min(target.mp_max, target.mp + mp_delta))
+        actual = target.mp - old_mp
+        if actual != 0:
+            changes.append(f"{tag}✨ MP {old_mp} → {target.mp} ({actual:+d})")
+
+    for item in patch.add_items:
+        if item not in target.inventory and len(target.inventory) < 16:
+            target.inventory.append(item)
+            changes.append(f"{tag}🎒 获得：{item}")
+
+    for item in patch.remove_items:
+        if item in target.inventory:
+            target.inventory.remove(item)
+            changes.append(f"{tag}🗑️ 失去：{item}")
+
+    for cond in patch.add_conditions:
+        if cond not in target.conditions and len(target.conditions) < 8:
+            target.conditions.append(cond)
+            changes.append(f"{tag}⚠️ 状态：{cond}")
+
+    for cond in patch.remove_conditions:
+        if cond in target.conditions:
+            target.conditions.remove(cond)
+            changes.append(f"{tag}💚 解除：{cond}")
+
+    if target.hp <= 0 and "濒死" not in target.conditions:
+        target.conditions.append("濒死")
+        changes.append(f"{tag}💀 陷入濒死重伤！")
+    if target.rule_system == RuleSystem.COC7_LITE and target.san <= 0:
+        if "永久疯狂" not in target.conditions:
+            target.conditions.append("永久疯狂")
+            changes.append(f"{tag}🌀 理智崩塌（永久疯狂）！")
+
+    target.updated_at = utc_now_iso()
+    return changes
+
+
 def apply_state_patch(
     character: CharacterSheet,
     world: WorldState,
     patch: StatePatch,
+    companions: list[CharacterSheet] | None = None,
 ) -> list[str]:
-    """安全校验并应用 DM 返回的状态变更补丁。
+    """安全校验并应用 DM 返回的状态变更补丁（含主角、世界快照与随行群友队友）。
 
     Args:
         character: 当前主角角色卡（原地更新）。
         world: 当前世界快照（原地更新）。
         patch: DM 输出的状态变更补丁。
+        companions: 当前在队的群友队友角色卡列表（原地更新）。
 
     Returns:
         面向群聊展示的简明变更摘要列表。
     """
-    changes: list[str] = []
+    changes = _apply_character_deltas(character, patch)
 
-    # 限制单回合数值变化幅度，防止 LLM 输出离谱数字炸团
-    max_hp_step = 4 if character.rule_system == RuleSystem.FREEFORM else 10
-    hp_delta = max(-max_hp_step, min(max_hp_step, patch.hp_delta))
-    if hp_delta != 0:
-        old_hp = character.hp
-        character.hp = max(0, min(character.hp_max, character.hp + hp_delta))
-        actual = character.hp - old_hp
-        if actual != 0:
-            changes.append(f"❤️ 体力 {old_hp} → {character.hp} ({actual:+d})")
-
-    max_san_step = 3 if character.rule_system == RuleSystem.FREEFORM else 15
-    san_delta = max(-max_san_step, min(max_san_step, patch.san_delta))
-    if san_delta != 0:
-        old_san = character.san
-        character.san = max(0, min(character.san_max, character.san + san_delta))
-        actual = character.san - old_san
-        if actual != 0:
-            label = "理智(SAN)" if character.rule_system == RuleSystem.COC7_LITE else "精神"
-            changes.append(f"🧠 {label} {old_san} → {character.san} ({actual:+d})")
-
-    mp_delta = max(-8, min(8, patch.mp_delta))
-    if mp_delta != 0:
-        old_mp = character.mp
-        character.mp = max(0, min(character.mp_max, character.mp + mp_delta))
-        actual = character.mp - old_mp
-        if actual != 0:
-            changes.append(f"✨ 魔力/精力 {old_mp} → {character.mp} ({actual:+d})")
-
-    for item in patch.add_items:
-        if item not in character.inventory and len(character.inventory) < 16:
-            character.inventory.append(item)
-            changes.append(f"🎒 获得物品：{item}")
-
-    for item in patch.remove_items:
-        if item in character.inventory:
-            character.inventory.remove(item)
-            changes.append(f"🗑️ 失去物品：{item}")
-
-    for cond in patch.add_conditions:
-        if cond not in character.conditions and len(character.conditions) < 8:
-            character.conditions.append(cond)
-            changes.append(f"⚠️ 获得状态：{cond}")
-
-    for cond in patch.remove_conditions:
-        if cond in character.conditions:
-            character.conditions.remove(cond)
-            changes.append(f"💚 解除状态：{cond}")
+    # 随行队友独立状态变更
+    if companions and patch.companion_patches:
+        for comp_name, raw_sub in patch.companion_patches.items():
+            matched = next(
+                (
+                    c
+                    for c in companions
+                    if c.name == comp_name
+                    or comp_name in c.name
+                    or (c.owner_name and c.owner_name == comp_name)
+                ),
+                None,
+            )
+            if matched is None:
+                continue
+            sub_patch = StatePatch.from_dict(raw_sub)
+            changes.extend(_apply_character_deltas(matched, sub_patch, prefix=matched.name))
 
     for clue in patch.add_clues:
         if clue not in world.clues and len(world.clues) < 25:
@@ -528,16 +569,6 @@ def apply_state_patch(
     if patch.suggested_actions:
         world.suggested_actions = patch.suggested_actions[:3]
 
-    # 濒死/失智保护标记
-    if character.hp <= 0 and "濒死" not in character.conditions:
-        character.conditions.append("濒死")
-        changes.append("💀 主角陷入濒死状态！")
-    if character.rule_system == RuleSystem.COC7_LITE and character.san <= 0:
-        if "永久疯狂" not in character.conditions:
-            character.conditions.append("永久疯狂")
-            changes.append("🌀 主角理智彻底崩塌（永久疯狂）！")
-
-    character.updated_at = utc_now_iso()
     return changes
 
 
@@ -557,8 +588,13 @@ def format_character_text(character: CharacterSheet) -> str:
         CharacterStatus.DEAD: "已阵亡",
     }[character.status]
 
+    role_title = (
+        f"群友队友档案（操控者：{character.owner_name or character.owner_user_id}）"
+        if character.role_type == CharacterRole.COMPANION
+        else "主角档案"
+    )
     lines = [
-        f"📜 主角档案｜{character.name}（{status_tag}）",
+        f"📜 {role_title}｜{character.name}（{status_tag}）",
         f"规则：{rule_system_label(character.rule_system)}",
         f"身份：{character.race} · {character.occupation} · {character.age}岁",
     ]

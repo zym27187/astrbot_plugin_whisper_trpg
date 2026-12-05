@@ -224,6 +224,8 @@ def _format_character_snapshot(character: CharacterSheet) -> str:
     return json.dumps(
         {
             "name": character.name,
+            "role_type": character.role_type.value,
+            "owner_name": character.owner_name,
             "rule_system": character.rule_system.value,
             "occupation": character.occupation,
             "race": character.race,
@@ -245,6 +247,15 @@ def _format_character_snapshot(character: CharacterSheet) -> str:
         },
         ensure_ascii=False,
     )
+
+
+def _format_companions_snapshot(companions: list[CharacterSheet] | None) -> str:
+    if not companions:
+        return "（当前无随行群友队友，主角独自前行）"
+    lines = []
+    for comp in companions:
+        lines.append(f"- {_format_character_snapshot(comp)}")
+    return "\n".join(lines)
 
 
 class TrpgLlmService:
@@ -437,17 +448,24 @@ class TrpgLlmService:
         umo: str,
         theme: str,
         character: CharacterSheet,
+        companions: list[CharacterSheet] | None = None,
     ) -> dict[str, Any]:
         """根据自定义主题生成隐藏守秘人手册与开场场景。"""
+        party_hint = (
+            "本局有随行群友队友与主角同行，请在开场描写中自然提及这些同伴就在主角身旁。\n"
+            if companions
+            else ""
+        )
         system_prompt = (
-            "你是顶级 TRPG 守秘人（DM）。你将主持一场「单主角第一视角 + 脑内低语参谋团」的短篇跑团（预计 8~15 回合完结）。\n"
+            "你是顶级 TRPG 守秘人（DM）。你将主持一场「Bot 第一视角主角 + 群友脑内低语与随行队友」的短篇跑团（预计 8~15 回合完结）。\n"
+            f"{party_hint}"
             "请先构思完整、有悬念和反转的隐藏剧本大纲，再写出极具画面感的开场场景。\n"
             "严格只输出一个 JSON 对象，包含字段：\n"
             "- title: 剧本标题（简短有力）\n"
             "- initial_location: 初始地点名\n"
             "- initial_time: 初始时间标签（如：第1天 · 暴雨午夜）\n"
             "- opening_scene: 180~320字开场描写，采用沉浸式氛围、第二人称“你”面向主角，给出明确的第一步危机或悬念\n"
-            "- suggested_actions: 3条可供群友参考的行动方向短句（列表）\n"
+            "- suggested_actions: 3条可供参考的行动方向短句（列表）\n"
             "- secret_outline: 对象，仅DM可见，包含：\n"
             "    - core_truth: 核心真相与幕后反转\n"
             "    - key_npcs: 2~3个关键NPC及其隐藏动机字典\n"
@@ -458,7 +476,8 @@ class TrpgLlmService:
         user_prompt = (
             f"剧本主题：{theme}\n"
             f"规则体系：{rule_system_label(character.rule_system)}\n"
-            f"主角档案：{_format_character_snapshot(character)}"
+            f"主角档案：{_format_character_snapshot(character)}\n"
+            f"随行群友队友：\n{_format_companions_snapshot(companions)}"
         )
         parsed, raw = await self._complete_json(
             role="dm",
@@ -491,14 +510,21 @@ class TrpgLlmService:
         campaign: CampaignState,
         scene_narration: str,
         recent_turns: list[TurnRecord],
+        companions: list[CharacterSheet] | None = None,
     ) -> PovSceneProposal:
         """由 Bot 第一视角 LLM 面对当前场景生成即时心理反应与 3 个预设行动选项。"""
+        party_note = (
+            "如果有随行队友在场，你的预设方案可以巧妙安排队友发挥特长配合（例如让擅长潜行/撬锁/治疗的队友出手或掩护）。\n"
+            if companions
+            else ""
+        )
         system_prompt = (
             f"{self._build_pov_persona_prefix(character)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
             "DM 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
             "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】供脑海里的群友挑选（群友也可以无视这些预设自行下令）。\n"
-            "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 利用自身特长或道具）。\n"
+            f"{party_note}"
+            "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 利用自身或队友特长与道具）。\n"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
             '  "reaction": "30~80字第一人称“我”面对当前场景的即时反应或内心吐槽",\n'
@@ -508,6 +534,7 @@ class TrpgLlmService:
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
             f"【你的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{scene_narration}\n\n"
             f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}"
@@ -546,6 +573,7 @@ class TrpgLlmService:
         character: CharacterSheet,
         campaign: CampaignState,
         recent_turns: list[TurnRecord],
+        companions: list[CharacterSheet] | None = None,
     ) -> PovDecisionResult:
         """无人干预超时后，由 Bot 第一视角 LLM 从当前预设行动中自行择一推进。"""
         options = campaign.world_state.suggested_actions
@@ -557,14 +585,15 @@ class TrpgLlmService:
             f"{self._build_pov_persona_prefix(character)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
             "等待了一段时间后，你脑海里的群友低语难得一片寂静，没有人给你出主意或干预。\n"
-            "请结合你的角色卡性格、当前理智/体力状态和眼前危局，**自主从你刚才列出的预设行动中选择最符合你当下心境的一项**（也可以略作细节发挥），果断行动推进剧情！\n"
+            "请结合你的角色卡性格、身旁随行队友的能力、当前理智/体力状态和眼前危局，**自主从你刚才列出的预设行动中选择最符合你当下心境的一项**（也可以顺手招呼身旁队友配合），果断行动推进剧情！\n"
             "严格只输出一个 JSON 对象：\n"
             "- monologue: 50~120字的第一人称“我”内心独白（自然吐槽脑内安静没人理你，说明为什么自己选了这个方案）\n"
-            "- action: 1~2句清晰、可执行的具体行动宣言（将交给 DM 进行规则裁决与检定）"
+            "- action: 1~2句清晰、可执行的具体行动宣言（可含与随行队友的协同分工，将交给 DM 进行规则裁决与检定）"
         )
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
             f"【你当前的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{campaign.world_state.current_narration}\n\n"
             f"【你刚才拟定的预设行动】\n{options_text}\n\n"
@@ -595,19 +624,32 @@ class TrpgLlmService:
         campaign: CampaignState,
         whispers: list[WhisperMessage],
         recent_turns: list[TurnRecord],
+        companions: list[CharacterSheet] | None = None,
     ) -> PovDecisionResult:
-        """Bot 第一视角整合群友脑内低语，产出内心独白与最终行动宣言。"""
-        whisper_lines = "\n".join(f"- [{w.user_name}]: {w.content}" for w in whispers)
+        """Bot 第一视角整合脑内低语与在队群友队友的亲自行动，产出内心独白与小队最终行动宣言。"""
+        companion_inputs = [w for w in whispers if w.is_companion]
+        whisper_inputs = [w for w in whispers if not w.is_companion]
+        comp_lines = (
+            "\n".join(
+                f"- [随行队友·{w.character_name or w.user_name} ({w.user_name})]: {w.content}"
+                for w in companion_inputs
+            )
+            or "（本回合随行队友未亲自发声，你可以按他们的性格特长自然带动配合）"
+        )
+        whisper_lines = (
+            "\n".join(f"- [{w.user_name}]: {w.content}" for w in whisper_inputs)
+            or "（本回合无额外脑内低语）"
+        )
         system_prompt = (
             f"{self._build_pov_persona_prefix(character)}\n\n"
-            "你现在是一场跑团里的【第一视角主角本人】。你的脑海里不断响起一群“脑内低语”（群友们给你的指挥建议）。\n"
-            "请结合你的角色卡性格、当前理智/体力状态、所处危局，认真听取这些低语：\n"
-            "1. 如果低语意见一致，顺势采纳并按你自己的口吻执行；\n"
-            "2. 如果低语互相吵架/冲突，综合多数倾向、可行性与你当前的精神状态拍板一个明确行动（当理智偏低时，你更容易被胆大或离谱的建议蛊惑）；\n"
-            "3. 如果群友发的是数字如 1/2/3，请对应到当前可选方向。\n"
+            "你现在是一场跑团里的【第一视角主角本人】。你身边可能有随行群友队友，同时脑海里还回响着未入队群友的“脑内低语”。\n"
+            "请结合你的角色卡性格、身旁队友的亲自行动/台词、当前理智/体力状态、所处危局，整合出本回合的明确行动：\n"
+            "1. 对【随行队友亲自发声/动作】，请在独白和行动宣言中把他们的配合动作自然纳入小队行动（他们是活生生站在你身边的队友）；\n"
+            "2. 对【脑内低语】，按多数倾向、可行性与你当前精神状态综合拍板；\n"
+            "3. 如果群友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
             "严格只输出一个 JSON 对象：\n"
-            "- monologue: 60~140字的第一人称“我”内心独白与对脑内低语的吐槽/回应（可点名回应群友观点，戏味十足但简洁）\n"
-            "- action: 1~2句清晰、可执行的具体行动宣言（将交给 DM 进行规则裁决与检定）"
+            "- monologue: 60~140字的第一人称“我”内心独白与对队友/脑内低语的互动吐槽\n"
+            "- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 DM 进行规则裁决与检定）"
         )
         options_text = (
             "\n".join(
@@ -618,10 +660,12 @@ class TrpgLlmService:
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
             f"【你当前的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{campaign.world_state.current_narration}\n\n"
-            f"【参考方向】\n{options_text}\n\n"
+            f"【参考预设行动】\n{options_text}\n\n"
             f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}\n\n"
+            f"【本回合在队队友的亲自行动/发言】\n{comp_lines}\n\n"
             f"【本回合脑内响起的群友低语】\n{whisper_lines}"
         )
         parsed, raw = await self._complete_json(
@@ -649,25 +693,32 @@ class TrpgLlmService:
         campaign: CampaignState,
         bot_action: str,
         recent_turns: list[TurnRecord],
+        companions: list[CharacterSheet] | None = None,
+        pending_join: list[CharacterSheet] | None = None,
+        pending_leave: list[CharacterSheet] | None = None,
     ) -> DmAdjudicationResult:
-        """DM 阶段 1：判断主角行动是否需要掷骰检定；不需要时直接结算。"""
+        """DM 阶段 1：判断主角/小队行动是否需要掷骰检定；不需要时直接结算。"""
         system_prompt = (
             "你是严谨、有镜头感、守规矩的 TRPG 守秘人（DM）。\n"
             "【铁律】你绝对不可以自己编造骰子点数或跳过风险检定！\n"
-            "- 当主角的行动存在不确定性、危险、对抗、侦查隐藏线索、交涉说服、理智冲击时，必须设 need_check=true，仅返回检定请求，等待系统引擎真随机掷骰。\n"
+            "- 当行动存在不确定性、危险、对抗、侦查隐藏线索、交涉说服、理智冲击时，必须设 need_check=true，仅返回检定请求，等待系统引擎真随机掷骰。\n"
+            "- 如果小队中有随行队友负责主操作，可将 check_request.actor_name 设为该队友的精确名字；若另有队友或主角从旁配合，可填 assist_by 以提供协助优势/奖励骰。\n"
             "- 只有当行动完全安全、纯对话或无需检定时，才设 need_check=false，并直接给出 narration 和 state_patch。\n"
+            "- 若本回合有【候补待合流队友】或【申请离队队友】，请在最终 narration 中为他们安排自然合理的剧情登场或体面退场！\n"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
             '  "need_check": true/false,\n'
             '  "check_request": {\n'
-            '    "skill_or_stat": "优先从主角已有技能或属性中选一个精确名称",\n'
+            '    "actor_name": "留空默认主角执行；若由某位在队队友主检定则填该队友角色名",\n'
+            '    "assist_by": "可选，从旁协助的队友或主角名（非空将自动获得优势/奖励骰）",\n'
+            '    "skill_or_stat": "优先从执行者已有技能或属性中选一个精确名称",\n'
             '    "difficulty": "COC填 regular/hard/extreme；DND填 easy/regular/hard/extreme；FREEFORM填 easy/normal/hard",\n'
             '    "dc": null或整数(仅DND需要,如12~18),\n'
             '    "modifier": 0,\n'
             '    "bonus_penalty": 0,\n'
             '    "reason": "为什么要做这次检定（一句话）"\n'
             "  },\n"
-            '  "narration": "仅当 need_check=false 时填写，150~280字第二人称沉浸描写",\n'
+            '  "narration": "仅当 need_check=false 时填写，150~300字第二人称沉浸描写（自然涵盖随行队友互动）",\n'
             '  "state_patch": {\n'
             '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
             '    "add_items": [], "remove_items": [],\n'
@@ -675,14 +726,20 @@ class TrpgLlmService:
             '    "add_clues": [],\n'
             '    "scene_title": null, "scene_location": null, "time_label": null,\n'
             '    "npc_updates": {},\n'
+            '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
             '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
             '    "campaign_ended": false, "ending_type": ""\n'
             "  }\n"
             "}"
         )
-        user_prompt = self._build_dm_context(character, campaign, recent_turns) + (
-            f"\n\n【本回合主角最终行动】\n{bot_action}"
-        )
+        user_prompt = self._build_dm_context(
+            character,
+            campaign,
+            recent_turns,
+            companions=companions,
+            pending_join=pending_join,
+            pending_leave=pending_leave,
+        ) + f"\n\n【本回合主角与小队最终行动】\n{bot_action}"
         parsed, raw = await self._complete_json(
             role="dm",
             umo=umo,
@@ -717,6 +774,9 @@ class TrpgLlmService:
         bot_action: str,
         dice_result: DiceResult,
         recent_turns: list[TurnRecord],
+        companions: list[CharacterSheet] | None = None,
+        pending_join: list[CharacterSheet] | None = None,
+        pending_leave: list[CharacterSheet] | None = None,
     ) -> DmResolutionResult:
         """DM 阶段 2：基于引擎不可篡改的真随机检定结果进行剧情演绎与状态更新。"""
         system_prompt = (
@@ -727,9 +787,10 @@ class TrpgLlmService:
             "- 部分成功（带代价）：达成目的但付出体力/理智/暴露风险等代价；\n"
             "- 失败：受挫、遭遇阻碍或小幅损失，同时给出新的出路，不要把剧情写死；\n"
             "- 大失败：戏剧性惨烈后果或触发重大危机（注意单次扣血/扣SAN合理，避免无趣秒杀）。\n"
+            "- 若本回合有随行队友参与行动、受伤、获得物品或有【候补待合流/申请离队队友】，请在 narration 中生动演绎并在 companion_patches 中同步更新对应队友状态！\n"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
-            '  "narration": "160~320字第二人称沉浸式场景演绎，结尾留出明确的抉择张力",\n'
+            '  "narration": "160~320字第二人称沉浸式场景演绎，自然刻画主角与随行队友的互动，结尾留出抉择张力",\n'
             '  "state_patch": {\n'
             '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
             '    "add_items": [], "remove_items": [],\n'
@@ -737,13 +798,21 @@ class TrpgLlmService:
             '    "add_clues": [],\n'
             '    "scene_title": null, "scene_location": null, "time_label": null,\n'
             '    "npc_updates": {},\n'
+            '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
             '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
             '    "campaign_ended": false, "ending_type": ""\n'
             "  }\n"
             "}"
         )
-        user_prompt = self._build_dm_context(character, campaign, recent_turns) + (
-            f"\n\n【本回合主角行动】\n{bot_action}\n"
+        user_prompt = self._build_dm_context(
+            character,
+            campaign,
+            recent_turns,
+            companions=companions,
+            pending_join=pending_join,
+            pending_leave=pending_leave,
+        ) + (
+            f"\n\n【本回合主角与小队行动】\n{bot_action}\n"
             f"【系统权威掷骰结果（不可更改）】\n{dice_result.detail}\n"
             f"判定等级：{dice_result.outcome.label_zh}"
         )
@@ -840,12 +909,44 @@ class TrpgLlmService:
         character: CharacterSheet,
         campaign: CampaignState,
         recent_turns: list[TurnRecord],
+        *,
+        companions: list[CharacterSheet] | None = None,
+        pending_join: list[CharacterSheet] | None = None,
+        pending_leave: list[CharacterSheet] | None = None,
     ) -> str:
+        total_party = 1 + len(companions or [])
+        difficulty_note = ""
+        if total_party < campaign.min_players:
+            difficulty_note = (
+                f"\n【人数动态难度提示】当前小队共 {total_party} 人，低于本模组推荐最少人数（{campaign.min_players} 人），"
+                "请适当下调遭遇敌人数/伤害与陷阱烈度，确保小编制队伍也能顺利推进与通关。\n"
+            )
+        join_note = ""
+        if pending_join:
+            join_note = (
+                "\n【本回合必须安排剧情合流的新队友（禁止凭空瞬移，请结合当前环境设计合理偶遇/支援桥段）】\n"
+                + _format_companions_snapshot(pending_join)
+                + "\n"
+            )
+        leave_note = ""
+        if pending_leave:
+            leave_note = (
+                "\n【本回合申请体面离队的队友（请安排留守/撤离/分头行动，不要让人物凭空蒸发）】\n"
+                + _format_companions_snapshot(pending_leave)
+                + "\n"
+            )
+
         return (
-            f"【剧本标题】《{campaign.title}》（第 {campaign.turn_count + 1} 回合）\n"
+            f"【剧本标题】《{campaign.title}》（第 {campaign.turn_count + 1} 回合｜"
+            f"当前队伍 {total_party}/{campaign.max_players} 人）\n"
             f"【守秘人隐藏大纲（严禁直接向玩家剧透，仅用于保持主线连贯）】\n"
-            f"{json.dumps(campaign.scenario_secret, ensure_ascii=False)}\n\n"
-            f"【主角当前角色卡】\n{_format_character_snapshot(character)}\n\n"
+            f"{json.dumps(campaign.scenario_secret, ensure_ascii=False)}\n"
+            f"{difficulty_note}"
+            f"\n【主角当前角色卡】\n{_format_character_snapshot(character)}\n\n"
+            f"【当前随行群友队友（未发言时请作为活人感 NPC 自然互动，并追踪其独立状态）】\n"
+            f"{_format_companions_snapshot(companions)}\n"
+            f"{join_note}"
+            f"{leave_note}\n"
             f"【公开世界快照】\n{json.dumps(campaign.world_state.to_dict(), ensure_ascii=False)}\n\n"
             f"【长期剧情摘要】\n{campaign.story_summary or '（尚无长期摘要）'}\n\n"
             f"【近期回合原文】\n{_format_recent_turns_for_prompt(recent_turns)}"

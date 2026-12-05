@@ -721,3 +721,255 @@ async def test_astrbot_persona_binding_and_scenario_adaptation(tmp_path: Path) -
         assert "防雨风衣" in pov_call["system_prompt"]
     finally:
         await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_companion_party_lifecycle_check_assist_cap_and_rollback(
+    tmp_path: Path,
+) -> None:
+    """验证群友个人车卡、开团前入队、中途剧情合流、上限拦截、锁队、队友检定/协助优势、独立状态补丁与回溯。"""
+    storage = TrpgStorage(tmp_path / "party.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 0. 开团序幕：POV 生成预设行动（已携带队友张三）
+            json.dumps(
+                {
+                    "reaction": "还好有张三同行，这座沉没礼拜堂看起来阴森得很。",
+                    "proposed_actions": [
+                        "让张三去探查祭坛符文，我在后方警戒",
+                        "一起悄悄靠近圣骨室门缝",
+                        "搜索中殿长椅找线索",
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            # 1. 第 1 回合：POV 整合在队队友张三的亲自配合 + 围观群友王五的脑内低语
+            json.dumps(
+                {
+                    "monologue": "张三主动上前拆解祭坛符文，脑海里王五也在喊小心陷阱，我立刻举火把替张三照明掩护！",
+                    "action": "由队友张三主检定解除祭坛符文，主角在旁照明协助",
+                },
+                ensure_ascii=False,
+            ),
+            # 2. 第 1 回合 DM 阶段 1：指定由队友张三执行察觉检定，由主角协助获得优势
+            json.dumps(
+                {
+                    "need_check": True,
+                    "check_request": {
+                        "actor_name": "张三",
+                        "assist_by": "伊蕾娜",
+                        "skill_or_stat": "察觉",
+                        "dc": 13,
+                        "reason": "在主角照明协助下识别祭坛符文并避开机关",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # 3. 第 1 回合 DM 阶段 2：演绎后果（同时让候补李四剧情合流 + 更新张三独立血量与物品）
+            json.dumps(
+                {
+                    "narration": "张三在你的照明协助下看破了暗槽，却还是被飞溅的寒水擦伤手臂；恰在此时，圣骨室侧门推开，早一步潜入的李四提剑走了出来与你们汇合！",
+                    "state_patch": {
+                        "hp_delta": 0,
+                        "add_clues": ["祭坛暗槽机关规律"],
+                        "companion_patches": {
+                            "张三": {
+                                "hp_delta": -3,
+                                "add_items": ["海神银徽"],
+                                "add_conditions": ["手臂擦伤"],
+                            }
+                        },
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # 4. 第 1 回合结束：POV 提供下轮预设
+            json.dumps(
+                {
+                    "reaction": "李四居然也摸进来了！人多好办事，先给张三包扎还是直接开机关？",
+                    "proposed_actions": ["用银徽替换星盘", "先替张三处理擦伤", "询问李四刚才发现了什么"],
+                },
+                ensure_ascii=False,
+            ),
+            # 5. 第 2 回合：张三申请离队后的结算（无需检定）
+            json.dumps(
+                {
+                    "monologue": "张三伤势有点重，我点头让他先守在门口石阶帮我们望风。",
+                    "action": "掩护张三退回入口石阶留守望风，我与李四继续深入中殿",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "张三捂着伤口退守到门口高处石阶，举起火把为你和李四守住退路。",
+                    "state_patch": {"scene_title": "双人深入圣坛"},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "reaction": "好了，剩下我和李四搞定星盘！",
+                    "proposed_actions": ["替换潮汐星盘", "检查骑士雕像", "搜查圣骨室暗道"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    renderer = CharacterCardRenderer(output_dir=tmp_path / "renders")
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=renderer,
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            default_rule_system=RuleSystem.DND5E_LITE,
+            max_party_size=3,  # 1 主角 + 最多 2 群友队友，便于测试满员硬拦截
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            whisper_collect_seconds=30,
+            enable_card_image=True,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:50001"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+
+        # 1. Bot 主角车卡并确认（默认 D&D 5e）
+        await orchestrator.create_random_character(umo, "dnd")
+        draft = await storage.get_latest_character(umo, CharacterStatus.DRAFT)
+        assert draft is not None
+        draft.name = "伊蕾娜"
+        await storage.save_character(draft)
+        await orchestrator.confirm_character(umo)
+
+        # 2. 群友张三由热心群友「老王」代车个人卡并代拉入队（归属仍绑定到张三 u1）
+        z_card = await orchestrator.create_user_random_character(
+            umo, "u1", "张三", "dnd", "游荡者", operator_name="老王"
+        )
+        assert "老王" in z_card.text and "张三" in z_card.text
+        z_join = await orchestrator.join_party(umo, "u1", "张三", operator_name="老王")
+        assert "老王" in z_join.text and "已加入冒险集结小队" in z_join.text
+
+        # 3. 开团（沉没礼拜堂推荐 2~5 人，受全局 max_party_size=3 封顶为 3 人）
+        opened = await orchestrator.start_campaign(umo, "沉没礼拜堂")
+        assert "同行队友（2/3 人）" in opened.text
+        assert "张三" in opened.text
+
+        # 4. 群友李四中途车卡并入队 -> 应进入候补待合流状态
+        await orchestrator.create_user_random_character(umo, "u2", "李四", "dnd", "牧师")
+        l_join = await orchestrator.join_party(umo, "u2", "李四")
+        assert "已登记中途入队候补" in l_join.text
+
+        # 5. 第 3 位群友王五尝试入队 -> 应因满员（3/3）被硬拦截，但仍可发低语
+        await orchestrator.create_user_random_character(umo, "u3", "王五", "dnd", "战士")
+        w_join = await orchestrator.join_party(umo, "u3", "王五")
+        assert "小队人数已满" in w_join.text
+
+        # 6. 锁队与解锁验证
+        lock_res = await orchestrator.set_party_lock(umo, True)
+        assert "已锁定" in lock_res.text
+        await orchestrator.set_party_lock(umo, False)
+
+        # 7. 本回合：在队队友张三发 /w（自动标为队友配合）+ 围观群友王五发 /w（脑内低语）
+        z_act = await orchestrator.submit_whisper(umo, "u1", "张三", "我来拆祭坛符文，帮我照个亮！")
+        assert z_act is not None and "随行队友【张三】" in z_act.text
+        w_act = await orchestrator.submit_whisper(umo, "u3", "王五", "小心暗箭陷阱！")
+        assert w_act is not None and "脑内低语" in w_act.text
+
+        z_before = await storage.get_latest_character(
+            umo, CharacterStatus.ACTIVE, role_type=draft.role_type.__class__.COMPANION, owner_user_id="u1"
+        )
+        assert z_before is not None
+        z_hp_before = z_before.hp
+
+        await orchestrator.trigger_resolve_now(umo)
+
+        # 校验骰点播报：执行者为张三 + 伊蕾娜协助优势（2d20kh1）
+        dice_msgs = [m[1].text for m in messenger.sent if "检定骰点结算" in m[1].text]
+        assert len(dice_msgs) == 1
+        assert "执行：张三" in dice_msgs[0]
+        assert "伊蕾娜 协助" in dice_msgs[0]
+        assert "2d20kh1" in dice_msgs[0]
+
+        # 校验 DM Prompt 中带入了候补李四剧情合流指令
+        dm_calls = [c for c in backend.calls if c["role"] == "dm"]
+        assert any("本回合必须安排剧情合流的新队友" in c["user_prompt"] and "李四" in c["user_prompt"] for c in dm_calls)
+
+        # 校验张三独立状态补丁已持久化，且李四已从候补转正为在队
+        z_after = await storage.get_character_by_id(int(z_before.id or 0))
+        assert z_after is not None
+        assert z_after.hp == max(0, z_hp_before - 3)
+        assert "海神银徽" in z_after.inventory
+        assert "手臂擦伤" in z_after.conditions
+
+        party_view = await orchestrator.get_party_payload(umo)
+        assert "3/3 人" in party_view.text
+        assert "李四" in party_view.text
+
+        # 8. 张三中途申请离队 -> 下一回合体面退场
+        leave_res = await orchestrator.leave_party(umo, "u1", "张三")
+        assert "已登记【张三】离队" in leave_res.text
+        await orchestrator.submit_whisper(umo, "u2", "李四", "我掩护张三先退到门口石阶！")
+        await orchestrator.trigger_resolve_now(umo)
+        party_after_leave = await orchestrator.get_party_payload(umo)
+        assert "2/3 人" in party_after_leave.text
+        assert "张三" not in party_after_leave.text
+
+        # 9. 回溯 1 回合 -> 张三应恢复回在队/待离队前快照
+        await orchestrator.rollback_last_turn(umo)
+        party_after_rb = await orchestrator.get_party_payload(umo)
+        assert "张三" in party_after_rb.text
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_storage_migrates_legacy_v01_schema_safely(tmp_path: Path) -> None:
+    """验证升级到 v0.2 时可对旧版 v0.1 SQLite 数据库执行幂等平滑迁移。"""
+    import aiosqlite
+
+    db_path = tmp_path / "legacy.db"
+    async with aiosqlite.connect(str(db_path)) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE characters (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_umo TEXT NOT NULL,
+                rule_system TEXT NOT NULL,
+                status TEXT NOT NULL,
+                name TEXT NOT NULL,
+                sheet_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE campaigns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_umo TEXT NOT NULL,
+                character_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                rule_system TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                scenario_secret_json TEXT NOT NULL,
+                world_state_json TEXT NOT NULL,
+                story_summary TEXT NOT NULL DEFAULT '',
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        await conn.commit()
+
+    storage = TrpgStorage(db_path)
+    await storage.initialize()
+    try:
+        # 迁移后应能正常查询主角与新建队友队列，不抛 OperationalError
+        assert await storage.get_active_campaign("g1") is None
+        assert await storage.list_party_members("g1") == []
+    finally:
+        await storage.close()

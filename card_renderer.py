@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from .dice import dnd_ability_modifier
-from .models import CharacterSheet, CharacterStatus, RuleSystem
+from .models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
 from .rules import rule_system_label
 
 logger = logging.getLogger(__name__)
@@ -429,7 +429,12 @@ class CharacterCardRenderer:
         )
 
         # 规则徽章
-        badge_box = draw.textbbox((0, 0), theme.badge_text, font=f_badge)
+        badge_str = (
+            f"队友 · {theme.badge_text}"
+            if character.role_type == CharacterRole.COMPANION
+            else theme.badge_text
+        )
+        badge_box = draw.textbbox((0, 0), badge_str, font=f_badge)
         bw = badge_box[2] - badge_box[0] + 24
         draw.rounded_rectangle(
             (pad + 38, y + 20, pad + 38 + bw, y + 50),
@@ -438,7 +443,7 @@ class CharacterCardRenderer:
             outline=theme.accent,
             width=1,
         )
-        draw.text((pad + 50, y + 25), theme.badge_text, fill=theme.accent, font=f_badge)
+        draw.text((pad + 50, y + 25), badge_str, fill=theme.accent, font=f_badge)
 
         # 右上角状态徽章
         status_map: dict[CharacterStatus, tuple[str, tuple[int, int, int]]] = {
@@ -459,10 +464,16 @@ class CharacterCardRenderer:
 
         # 姓名与副标题
         draw.text((pad + 38, y + 60), character.name, fill=theme.text_primary, font=f_title)
-        persona_tag = f"  ｜  人格：{character.persona_name}" if character.persona_name else ""
+        extra_tag = ""
+        if character.role_type == CharacterRole.COMPANION and (
+            character.owner_name or character.owner_user_id
+        ):
+            extra_tag = f"  ｜  操控者：{character.owner_name or character.owner_user_id}"
+        elif character.persona_name:
+            extra_tag = f"  ｜  人格：{character.persona_name}"
         subtitle = (
             f"{character.race}  ·  {character.occupation}  ·  {character.age}岁"
-            f"  ｜  {rule_system_label(character.rule_system)}{persona_tag}"
+            f"  ｜  {rule_system_label(character.rule_system)}{extra_tag}"
         )
         draw.text((pad + 38, y + 112), subtitle, fill=theme.text_secondary, font=f_sub)
         y += header_h + gap

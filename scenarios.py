@@ -57,6 +57,18 @@ class ScenarioRepository:
             rule_system = parse_rule_system(
                 str(raw.get("rule_system", RuleSystem.COC7_LITE.value))
             )
+            rec_raw = raw.get("recommended_players")
+            min_players = 1
+            max_players = 5
+            if isinstance(rec_raw, dict):
+                try:
+                    min_players = max(1, int(rec_raw.get("min", 1)))
+                except (TypeError, ValueError):
+                    min_players = 1
+                try:
+                    max_players = max(min_players, int(rec_raw.get("max", 5)))
+                except (TypeError, ValueError):
+                    max_players = max(min_players, 5)
             return ScenarioDefinition(
                 slug=slug,
                 title=title,
@@ -72,6 +84,8 @@ class ScenarioRepository:
                 ][:3],
                 secret_outline=dict(raw.get("secret_outline", {})),
                 tags=[str(x).strip() for x in list(raw.get("tags", [])) if str(x).strip()],
+                min_players=min_players,
+                max_players=max_players,
             )
         except Exception as exc:
             logger.warning("加载模组文件失败 %s: %s", path, exc)

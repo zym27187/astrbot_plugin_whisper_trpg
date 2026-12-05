@@ -15,11 +15,14 @@ from .models import (
     BotPersonaProfile,
     CampaignPhase,
     CampaignState,
+    CharacterRole,
     CharacterSheet,
     CharacterStatus,
     CheckRequest,
     CreationWizardState,
     DiceResult,
+    PartyMember,
+    PartyMemberStatus,
     RuleSystem,
     StatePatch,
     TurnRecord,
@@ -55,6 +58,7 @@ class OrchestratorConfig:
     pov_mode: str = "dual_llm"
     default_rule_system: RuleSystem = RuleSystem.DND5E_LITE
     default_target_umo: str = ""
+    max_party_size: int = 5
     use_astrbot_persona: bool = True
     adapt_persona_to_scenario: bool = True
     whisper_collect_seconds: int = 35
@@ -281,6 +285,7 @@ class TrpgOrchestrator:
         campaign: CampaignState,
         scene_narration: str,
         recent_turns: list[TurnRecord],
+        companions: list[CharacterSheet] | None = None,
     ) -> str:
         """在双引擎模式下由主视角 LLM 为当前场景生成预设行动，并返回主角即时内心反应。"""
         if self._config.pov_mode != "dual_llm":
@@ -292,6 +297,7 @@ class TrpgOrchestrator:
                 campaign=campaign,
                 scene_narration=scene_narration,
                 recent_turns=recent_turns,
+                companions=companions,
             )
             if proposal.proposed_actions:
                 campaign.world_state.suggested_actions = proposal.proposed_actions
@@ -373,8 +379,9 @@ class TrpgOrchestrator:
         lines = ["📚 可用跑团模组列表："]
         for idx, sc in enumerate(scenarios, start=1):
             tags = f" [{'/'.join(sc.tags)}]" if sc.tags else ""
+            cap = min(sc.max_players, self._config.max_party_size)
             lines.append(
-                f"{idx}. 《{sc.title}》（标识：`{sc.slug}`｜{rule_system_label(sc.rule_system)}）{tags}\n"
+                f"{idx}. 《{sc.title}》（标识：`{sc.slug}`｜{rule_system_label(sc.rule_system)}｜推荐 {sc.min_players}~{cap} 人）{tags}\n"
                 f"   简介：{sc.summary}"
             )
         lines.append("\n💡 使用 `/trpg 开团 <模组名或标识>` 游玩内置模组，或 `/trpg 开团 <自定义主题>` 即兴开团。")
@@ -702,6 +709,478 @@ class TrpgOrchestrator:
         return ReplyPayload(text=format_character_text(char))
 
     # ------------------------------------------------------------------
+    # 群友个人队友车卡与小队管理（入队 / 离队 / 队伍 / 锁队）
+    # ------------------------------------------------------------------
+
+    async def _resolve_companion_rule_system(
+        self, group_umo: str, rule_text: str = ""
+    ) -> RuleSystem:
+        """确定群友车个人卡时的规则体系：显式指定 > 当前活跃团规则 > 活跃主角规则 > 全局默认。"""
+        if rule_text.strip():
+            return parse_rule_system(rule_text, default=self._config.default_rule_system)
+        campaign = await self._storage.get_active_campaign(group_umo)
+        if campaign is not None:
+            return campaign.rule_system
+        protag = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+        if protag is not None:
+            return protag.rule_system
+        return self._config.default_rule_system
+
+    async def create_user_random_character(
+        self,
+        group_umo: str,
+        user_id: str,
+        user_name: str,
+        rule_text: str = "",
+        occupation_hint: str = "",
+        operator_name: str = "",
+    ) -> ReplyPayload:
+        """群友为自己（或代其他群友）随机车一张队友角色卡。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+
+        async with self._get_lock(group_umo):
+            rule_system = await self._resolve_companion_rule_system(group_umo, rule_text)
+            await self._storage.archive_characters_by_status(
+                group_umo,
+                CharacterStatus.ACTIVE,
+                role_type=CharacterRole.COMPANION,
+                owner_user_id=user_id,
+            )
+            sheet = generate_random_character(
+                group_umo=group_umo,
+                rule_system=rule_system,
+                name_hint=user_name[:12] if user_name else "",
+                occupation_hint=occupation_hint,
+            )
+            sheet.role_type = CharacterRole.COMPANION
+            sheet.owner_user_id = user_id
+            sheet.owner_name = user_name or user_id
+            sheet.status = CharacterStatus.ACTIVE
+            sheet = await self._storage.save_character(sheet)
+
+            # 若该群友已在开团前集结队列，同步刷新其绑定角色卡 ID
+            waiting = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=None,
+                statuses=(PartyMemberStatus.READY,),
+                with_characters=False,
+            )
+            for member in waiting:
+                if member.owner_user_id == user_id:
+                    member.character_id = int(sheet.id or 0)
+                    member.owner_name = sheet.owner_name
+                    await self._storage.save_party_member(member)
+
+            img = self._render_card_if_enabled(sheet)
+            by_prefix = (
+                f"🎲 [{operator_name}] 已帮 [{sheet.owner_name}] 随机车好队友卡："
+                if operator_name and operator_name != sheet.owner_name
+                else f"🎲 [{sheet.owner_name}] 的队友角色卡已生成："
+            )
+            header = (
+                f"{by_prefix}{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
+                "发送 `/trpg 入队`（或 `/trpg 入队 @TA`）即可作为随行队友加入当前冒险小队。"
+            )
+            return ReplyPayload(
+                text=header if img else f"{header}\n\n{format_character_text(sheet)}",
+                image_path=img,
+            )
+
+    async def create_user_custom_character(
+        self,
+        group_umo: str,
+        user_id: str,
+        user_name: str,
+        description: str,
+        rule_text: str = "",
+        operator_name: str = "",
+    ) -> ReplyPayload:
+        """群友为自己（或代其他群友）通过自然语言描述定制队友角色卡。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        if not description.strip():
+            return ReplyPayload(
+                text="请附上队友设定，例如：`/trpg 队友卡 [@群友] 定制 扛着大盾的社恐矮人牧师，特别会急救`"
+            )
+
+        async with self._get_lock(group_umo):
+            rule_system = await self._resolve_companion_rule_system(group_umo, rule_text)
+            try:
+                raw_data = await self._llm.generate_custom_character(
+                    umo=group_umo,
+                    rule_system=rule_system,
+                    description=description.strip(),
+                    persona=None,
+                )
+            except Exception as exc:
+                logger.warning("群友定制队友卡 LLM 调用失败，回退至随机规则底稿: %s", exc)
+                raw_data = {}
+
+            await self._storage.archive_characters_by_status(
+                group_umo,
+                CharacterStatus.ACTIVE,
+                role_type=CharacterRole.COMPANION,
+                owner_user_id=user_id,
+            )
+            sheet = sanitize_custom_character(
+                group_umo=group_umo,
+                rule_system=rule_system,
+                raw_data=raw_data,
+                fallback_description=description.strip(),
+            )
+            sheet.role_type = CharacterRole.COMPANION
+            sheet.owner_user_id = user_id
+            sheet.owner_name = user_name or user_id
+            sheet.status = CharacterStatus.ACTIVE
+            sheet = await self._storage.save_character(sheet)
+
+            waiting = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=None,
+                statuses=(PartyMemberStatus.READY,),
+                with_characters=False,
+            )
+            for member in waiting:
+                if member.owner_user_id == user_id:
+                    member.character_id = int(sheet.id or 0)
+                    member.owner_name = sheet.owner_name
+                    await self._storage.save_party_member(member)
+
+            img = self._render_card_if_enabled(sheet)
+            by_prefix = (
+                f"✨ [{operator_name}] 已帮 [{sheet.owner_name}] 定制好队友卡："
+                if operator_name and operator_name != sheet.owner_name
+                else f"✨ [{sheet.owner_name}] 的定制队友卡完成："
+            )
+            header = (
+                f"{by_prefix}{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}）\n"
+                "发送 `/trpg 入队`（或 `/trpg 入队 @TA`）即可作为随行队友加入当前冒险小队！"
+            )
+            return ReplyPayload(
+                text=header if img else f"{header}\n\n{format_character_text(sheet)}",
+                image_path=img,
+            )
+
+    async def get_user_character_payload(
+        self, group_umo: str, user_id: str, user_name: str
+    ) -> ReplyPayload:
+        """查看群友自己的个人队友角色卡。"""
+        char = await self._storage.get_latest_character(
+            group_umo,
+            CharacterStatus.ACTIVE,
+            role_type=CharacterRole.COMPANION,
+            owner_user_id=user_id,
+        )
+        if char is None:
+            return ReplyPayload(
+                text=(
+                    f"ℹ️ [{user_name}] 你还没有自己的队友角色卡。\n"
+                    "发送 `/trpg 我的卡 随机` 或 `/trpg 我的卡 定制 <设定描述>` 即可快速车卡，车好后发 `/trpg 入队` 加入小队！"
+                )
+            )
+        img = self._render_card_if_enabled(char)
+        if img is not None:
+            return ReplyPayload(
+                text=f"📜 [{user_name}] 的队友档案：{char.name}（{char.occupation}｜HP {char.hp}/{char.hp_max}）",
+                image_path=img,
+            )
+        return ReplyPayload(text=format_character_text(char))
+
+    async def join_party(
+        self,
+        group_umo: str,
+        user_id: str,
+        user_name: str,
+        operator_name: str = "",
+    ) -> ReplyPayload:
+        """群友携个人卡（或由他人代为拉入）加入当前小队。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+
+        is_proxy = bool(operator_name and operator_name != user_name)
+        who_prefix = f"[{operator_name}] 已帮 [{user_name}] 的" if is_proxy else f"[{user_name}] 的"
+
+        async with self._get_lock(group_umo):
+            char = await self._storage.get_latest_character(
+                group_umo,
+                CharacterStatus.ACTIVE,
+                role_type=CharacterRole.COMPANION,
+                owner_user_id=user_id,
+            )
+            if char is None:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ [{user_name}] 还没有队友卡，请先发 `/trpg 队友卡 [@TA] 随机` 或 `/trpg 队友卡 [@TA] 定制 <描述>` 车卡后再入队。"
+                    )
+                )
+
+            campaign = await self._storage.get_active_campaign(group_umo)
+            # 1. 开团前集结阶段
+            if campaign is None:
+                waiting = await self._storage.list_party_members(
+                    group_umo,
+                    campaign_id=None,
+                    statuses=(PartyMemberStatus.READY,),
+                    with_characters=False,
+                )
+                for m in waiting:
+                    if m.owner_user_id == user_id:
+                        m.character_id = int(char.id or 0)
+                        m.owner_name = user_name or user_id
+                        await self._storage.save_party_member(m)
+                        return ReplyPayload(
+                            text=f"ℹ️ [{user_name}] 的队友【{char.name}】已在开团集结队列中（当前集结 {1 + len(waiting)}/{self._config.max_party_size} 人，含主角）。"
+                        )
+
+                if 1 + len(waiting) >= self._config.max_party_size:
+                    return ReplyPayload(
+                        text=(
+                            f"⚠️ 当前小队集结人数已达全局上限（{self._config.max_party_size} 人，含 Bot 主角）。\n"
+                            "开团后你依然可以通过 `/w <建议>` 作为脑内低语参谋团参与指挥！"
+                        )
+                    )
+
+                await self._storage.save_party_member(
+                    PartyMember(
+                        group_umo=group_umo,
+                        campaign_id=None,
+                        character_id=int(char.id or 0),
+                        owner_user_id=user_id,
+                        owner_name=user_name or user_id,
+                        status=PartyMemberStatus.READY,
+                        joined_turn=0,
+                    )
+                )
+                return ReplyPayload(
+                    text=(
+                        f"🛡️ {who_prefix}队友【{char.name}（{char.occupation}）】已加入冒险集结小队！\n"
+                        f"当前总人数：{1 + len(waiting) + 1}/{self._config.max_party_size} 人（含主角），开团时将直接同行。"
+                    )
+                )
+
+            # 2. 开团中：校验锁队、规则一致与人数上限，走「候补待剧情合流」
+            if campaign.party_locked:
+                return ReplyPayload(
+                    text=(
+                        "🔒 管理员已锁定本局小队，暂不开放中途入队。\n"
+                        "你依然可以通过 `/w <建议>` 或 `@我` 作为脑内低语参谋团指挥主角！"
+                    )
+                )
+
+            if char.rule_system != campaign.rule_system:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ [{user_name}] 的队友卡规则为「{rule_system_label(char.rule_system)}」，"
+                        f"与当前团《{campaign.title}》的「{rule_system_label(campaign.rule_system)}」不一致。\n"
+                        "请发 `/trpg 队友卡 [@TA] 随机`（会自动匹配本团规则）重车后再入队。"
+                    )
+                )
+
+            current_members = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=int(campaign.id or 0),
+                statuses=(
+                    PartyMemberStatus.ACTIVE,
+                    PartyMemberStatus.PENDING_JOIN,
+                    PartyMemberStatus.PENDING_LEAVE,
+                ),
+                with_characters=False,
+            )
+            for m in current_members:
+                if m.owner_user_id == user_id:
+                    if m.status == PartyMemberStatus.PENDING_LEAVE:
+                        m.status = PartyMemberStatus.ACTIVE
+                        await self._storage.save_party_member(m)
+                        return ReplyPayload(
+                            text=f"🤝 已取消离队申请，【{char.name}】继续留在小队中同行！"
+                        )
+                    st = "已在队同行" if m.status == PartyMemberStatus.ACTIVE else "已登记候补，将在下一回合剧情合流"
+                    return ReplyPayload(text=f"ℹ️ [{user_name}] 的队友【{char.name}】{st}。")
+
+            effective_max = min(campaign.max_players, self._config.max_party_size)
+            occupied = sum(
+                1
+                for m in current_members
+                if m.status in (PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN)
+            )
+            if 1 + occupied >= effective_max:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ 本局小队人数已满（当前 {1 + occupied}/{effective_max} 人，受本模组与全局上限限制）。\n"
+                        "你依然可以随时发 `/w <建议>` 作为脑内低语参谋团左右主角命运！"
+                    )
+                )
+
+            await self._storage.save_party_member(
+                PartyMember(
+                    group_umo=group_umo,
+                    campaign_id=int(campaign.id or 0),
+                    character_id=int(char.id or 0),
+                    owner_user_id=user_id,
+                    owner_name=user_name or user_id,
+                    status=PartyMemberStatus.PENDING_JOIN,
+                    joined_turn=campaign.turn_count + 1,
+                )
+            )
+            return ReplyPayload(
+                text=(
+                    f"✨ {who_prefix}队友【{char.name}（{char.occupation}）】已登记中途入队候补！\n"
+                    f"（当前编制：{1 + occupied + 1}/{effective_max} 人）\n"
+                    "下一回合结算时，DM 会结合当前环境安排自然合理的剧情合流切入点，随后本人发 `/w` 即可亲自驱动该队友行动，没空时也会由 AI 自动托管协同！"
+                )
+            )
+
+    async def leave_party(self, group_umo: str, user_id: str, user_name: str) -> ReplyPayload:
+        """群友退出当前小队（开团前直接移出；开团中登记下回合体面退场）。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                waiting = await self._storage.list_party_members(
+                    group_umo,
+                    campaign_id=None,
+                    statuses=(PartyMemberStatus.READY,),
+                    with_characters=True,
+                )
+                for m in waiting:
+                    if m.owner_user_id == user_id and m.id is not None:
+                        await self._storage.delete_party_member(m.id)
+                        cname = m.character.name if m.character else user_name
+                        return ReplyPayload(text=f"👋 [{user_name}] 的队友【{cname}】已退出开团集结小队。")
+                return ReplyPayload(text=f"ℹ️ [{user_name}] 你当前未在开团集结队列中。")
+
+            members = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=int(campaign.id or 0),
+                statuses=(PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN),
+                with_characters=True,
+            )
+            for m in members:
+                if m.owner_user_id == user_id:
+                    cname = m.character.name if m.character else user_name
+                    if m.status == PartyMemberStatus.PENDING_JOIN:
+                        m.status = PartyMemberStatus.LEFT
+                        await self._storage.save_party_member(m)
+                        return ReplyPayload(text=f"👋 已取消【{cname}】的中途入队候补。")
+                    m.status = PartyMemberStatus.PENDING_LEAVE
+                    await self._storage.save_party_member(m)
+                    return ReplyPayload(
+                        text=f"👋 已登记【{cname}】离队，下一回合 DM 会安排 TA 留守或撤离体面退场。"
+                    )
+            return ReplyPayload(text=f"ℹ️ [{user_name}] 你当前不在本局随行小队中。")
+
+    async def set_party_lock(self, group_umo: str, locked: bool) -> ReplyPayload:
+        """管理员锁定或解锁本局小队中途入队开关。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前没有进行中的跑团。")
+            campaign.party_locked = locked
+            await self._storage.save_campaign(campaign)
+            if locked:
+                return ReplyPayload(
+                    text=f"🔒 已锁定《{campaign.title}》小队，暂不再接受中途入队（未入队群友仍可 `/w` 低语指挥）。"
+                )
+            return ReplyPayload(
+                text=f"🔓 已解锁《{campaign.title}》小队，未满员前群友可通过 `/trpg 入队` 申请剧情合流。"
+            )
+
+    async def get_party_payload(self, group_umo: str) -> ReplyPayload:
+        """展示当前群聊的小队阵容与人数上下限信息。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="ℹ️ 本群尚未绑定跑团，发送 `/trpg 绑定` 即可启用。")
+
+        campaign = await self._storage.get_active_campaign(group_umo)
+        if campaign is None:
+            protag = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+            waiting = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=None,
+                statuses=(PartyMemberStatus.READY,),
+                with_characters=True,
+            )
+            lines = [
+                f"🛡️ 开团前集结小队（当前 {(1 if protag else 0) + len(waiting)}/{self._config.max_party_size} 人）"
+            ]
+            if protag:
+                lines.append(
+                    f"👑 主角：{protag.name}（{protag.occupation}｜{rule_system_label(protag.rule_system)}）"
+                )
+            else:
+                lines.append("👑 主角：尚未锁定（请先 `/trpg 车卡 随机` 并 `/trpg 车卡 确认`）")
+            if waiting:
+                for idx, m in enumerate(waiting, start=1):
+                    c = m.character
+                    if c:
+                        lines.append(
+                            f"  {idx}. {c.name}（{c.occupation}｜操控者：{m.owner_name}｜❤️ HP {c.hp}/{c.hp_max}）"
+                        )
+            else:
+                lines.append("（暂无群友队友入队，发送 `/trpg 我的卡 随机` + `/trpg 入队` 即可组队同行）")
+            return ReplyPayload(text="\n".join(lines))
+
+        protag = await self._storage.get_character_by_id(campaign.character_id)
+        members = await self._storage.list_party_members(
+            group_umo,
+            campaign_id=int(campaign.id or 0),
+            statuses=(
+                PartyMemberStatus.ACTIVE,
+                PartyMemberStatus.PENDING_JOIN,
+                PartyMemberStatus.PENDING_LEAVE,
+            ),
+            with_characters=True,
+        )
+        effective_max = min(campaign.max_players, self._config.max_party_size)
+        active_count = sum(
+            1
+            for m in members
+            if m.status in (PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN)
+        )
+        lock_tag = "🔒已锁队" if campaign.party_locked else "🔓可中途合流"
+        lines = [
+            f"🛡️ 《{campaign.title}》小队阵容（{1 + active_count}/{effective_max} 人｜模组推荐 {campaign.min_players}~{effective_max} 人｜{lock_tag}）"
+        ]
+        if protag:
+            lines.append("👑 " + self._format_short_member_bar(protag))
+        if members:
+            for m in members:
+                c = m.character
+                if not c:
+                    continue
+                st_tag = {
+                    PartyMemberStatus.ACTIVE: "🤝 在队",
+                    PartyMemberStatus.PENDING_JOIN: "⏳ 候补待合流",
+                    PartyMemberStatus.PENDING_LEAVE: "🚪 待退场",
+                }.get(m.status, "")
+                lines.append(
+                    f"{st_tag}｜{self._format_short_member_bar(c)}（{m.owner_name}）"
+                )
+        else:
+            lines.append("（当前为主角单人行动，群友可发 `/trpg 我的卡 随机` + `/trpg 入队` 申请中途合流）")
+        return ReplyPayload(text="\n".join(lines))
+
+    @staticmethod
+    def _format_short_member_bar(char: CharacterSheet) -> str:
+        if char.rule_system == RuleSystem.COC7_LITE:
+            bar = (
+                f"{char.name}({char.occupation})｜❤️ HP {char.hp}/{char.hp_max}"
+                f"｜🧠 SAN {char.san}/{char.san_max}｜✨ MP {char.mp}/{char.mp_max}"
+            )
+        elif char.rule_system == RuleSystem.DND5E_LITE:
+            bar = (
+                f"{char.name}({char.occupation})｜❤️ HP {char.hp}/{char.hp_max}"
+                f"｜🛡️ AC {char.ac}｜✨ MP {char.mp}/{char.mp_max}"
+            )
+        else:
+            bar = (
+                f"{char.name}({char.occupation})｜❤️ 体力 {char.hp}/{char.hp_max}"
+                f"｜🧠 精神 {char.san}/{char.san_max}"
+            )
+        if char.conditions:
+            bar += f"｜⚠️ {','.join(char.conditions)}"
+        return bar
+
+    # ------------------------------------------------------------------
     # 开团 / 状态 / 暂停 / 继续 / 回溯 / 结束 / 战报
     # ------------------------------------------------------------------
 
@@ -734,6 +1213,8 @@ class TrpgOrchestrator:
             if scenario is not None:
                 title = scenario.title
                 scenario_summary = scenario.summary
+                min_players = scenario.min_players
+                max_players = min(scenario.max_players, self._config.max_party_size)
                 secret = scenario.secret_outline
                 world = WorldState(
                     scene_title="序幕",
@@ -745,10 +1226,24 @@ class TrpgOrchestrator:
             else:
                 theme = query or "暴风雪山庄的诡异委托"
                 scenario_summary = theme
+                min_players = 1
+                max_players = self._config.max_party_size
+                waiting_preview = await self._storage.list_party_members(
+                    group_umo,
+                    campaign_id=None,
+                    statuses=(PartyMemberStatus.READY,),
+                    with_characters=True,
+                )
+                preview_companions = [
+                    m.character
+                    for m in waiting_preview[: max(0, max_players - 1)]
+                    if m.character is not None
+                ]
                 generated = await self._llm.generate_improv_scenario(
                     umo=group_umo,
                     theme=theme,
                     character=character,
+                    companions=preview_companions,
                 )
                 title = str(generated.get("title", theme))[:30]
                 secret = dict(generated.get("secret_outline", {}))
@@ -784,26 +1279,53 @@ class TrpgOrchestrator:
                 world_state=world,
                 story_summary="",
                 turn_count=0,
+                min_players=min_players,
+                max_players=max_players,
+                party_locked=False,
             )
+            campaign = await self._storage.save_campaign(campaign)
+
+            # 将开团前已集结的同规则队友编入本局（按先来后到至 max_players - 1）
+            admitted_members = await self._storage.bind_waiting_party_to_campaign(
+                group_umo,
+                int(campaign.id or 0),
+                max_companions=max(0, max_players - 1),
+            )
+            companions = [m.character for m in admitted_members if m.character is not None]
+
             pov_reaction = await self._refresh_pov_proposals(
                 group_umo=group_umo,
                 character=character,
                 campaign=campaign,
                 scene_narration=world.current_narration,
                 recent_turns=[],
+                companions=companions,
             )
             campaign = await self._storage.save_campaign(campaign)
             self._pending_whispers[group_umo] = {}
             self._consecutive_auto_turns[group_umo] = 0
             auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
 
+            total_party = 1 + len(companions)
+            party_notice = ""
+            if total_party < min_players:
+                party_notice = (
+                    f"⚖️ 当前小队 {total_party} 人（低于模组推荐 {min_players}~{max_players} 人），"
+                    "已自动启用动态难度适配；群友也可随时 `/trpg 我的卡 随机` + `/trpg 入队` 中途合流！"
+                )
+            elif companions:
+                names = "、".join(f"{c.name}({c.occupation})" for c in companions)
+                party_notice = f"🛡️ 同行队友（{total_party}/{max_players} 人）：{names}"
+
             opening_text = self._format_scene_broadcast(
                 campaign=campaign,
                 character=character,
                 narration=world.current_narration,
                 changes=[],
+                companions=companions,
                 pov_reaction=pov_reaction,
                 adaptation_note=adaptation_note,
+                party_notice=party_notice,
                 is_opening=True,
                 auto_scheduled=auto_scheduled,
             )
@@ -849,9 +1371,31 @@ class TrpgOrchestrator:
             f"当前场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）",
         ]
         if char:
+            lines.append("👑 主角：" + self._format_short_member_bar(char))
+        party_members = await self._storage.list_party_members(
+            group_umo,
+            campaign_id=int(campaign.id or 0),
+            statuses=(
+                PartyMemberStatus.ACTIVE,
+                PartyMemberStatus.PENDING_JOIN,
+                PartyMemberStatus.PENDING_LEAVE,
+            ),
+            with_characters=True,
+        )
+        if party_members:
+            eff_max = min(campaign.max_players, self._config.max_party_size)
+            active_cnt = sum(
+                1
+                for m in party_members
+                if m.status in (PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN)
+            )
             lines.append(
-                f"主角：{char.name}｜❤️ HP {char.hp}/{char.hp_max}｜🧠 SAN {char.san}/{char.san_max}"
-                + (f"｜⚠️ {','.join(char.conditions)}" if char.conditions else "")
+                f"🛡️ 随行队友（共 {1 + active_cnt}/{eff_max} 人）："
+                + "；".join(
+                    f"{m.character.name}({'候补' if m.status == PartyMemberStatus.PENDING_JOIN else '待离队' if m.status == PartyMemberStatus.PENDING_LEAVE else f'HP {m.character.hp}/{m.character.hp_max}'})"
+                    for m in party_members
+                    if m.character is not None
+                )
             )
         if campaign.world_state.clues:
             lines.append(f"已获线索（{len(campaign.world_state.clues)}）：{'；'.join(campaign.world_state.clues[-5:])}")
@@ -948,6 +1492,30 @@ class TrpgOrchestrator:
             restored_char.id = campaign.character_id
             await self._storage.save_character(restored_char)
 
+            # 同步恢复回溯快照中的随行队友角色卡与队列状态
+            for raw_m in list(snap.get("party_members", [])):
+                if not isinstance(raw_m, dict):
+                    continue
+                if isinstance(raw_m.get("character"), dict):
+                    c_obj = CharacterSheet.from_dict(raw_m["character"])
+                    await self._storage.save_character(c_obj)
+                m_id = raw_m.get("id")
+                if m_id is not None:
+                    await self._storage.save_party_member(
+                        PartyMember(
+                            id=int(m_id),
+                            group_umo=str(raw_m.get("group_umo", group_umo)),
+                            campaign_id=raw_m.get("campaign_id"),
+                            character_id=int(raw_m.get("character_id", 0)),
+                            owner_user_id=str(raw_m.get("owner_user_id", "")),
+                            owner_name=str(raw_m.get("owner_name", "")),
+                            status=PartyMemberStatus(
+                                raw_m.get("status", PartyMemberStatus.ACTIVE.value)
+                            ),
+                            joined_turn=int(raw_m.get("joined_turn", 0)),
+                        )
+                    )
+
             campaign.world_state = WorldState.from_dict(snap["world_state"])
             campaign.story_summary = str(snap.get("story_summary", ""))
             campaign.turn_count = int(snap.get("turn_count", max(0, campaign.turn_count - 1)))
@@ -1025,26 +1593,54 @@ class TrpgOrchestrator:
                 if 0 <= idx < len(campaign.world_state.suggested_actions):
                     expanded = f"选择预设行动 {choice_key}：{campaign.world_state.suggested_actions[idx]}"
 
+            # 识别发言者是否为本局在队群友队友
+            active_party = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=int(campaign.id or 0),
+                statuses=(PartyMemberStatus.ACTIVE,),
+                with_characters=True,
+            )
+            matched_member = next(
+                (m for m in active_party if m.owner_user_id == user_id and m.character is not None),
+                None,
+            )
+            is_companion = matched_member is not None
+            comp_char_name = (
+                matched_member.character.name
+                if matched_member is not None and matched_member.character is not None
+                else ""
+            )
+
             bucket[user_id] = WhisperMessage(
                 user_id=user_id,
                 user_name=user_name or user_id,
                 content=expanded[:200],
+                is_companion=is_companion,
+                character_name=comp_char_name,
             )
             count = len(bucket)
+            speaker_tag = (
+                f"随行队友【{comp_char_name}】({user_name})" if is_companion else f"[{user_name}]"
+            )
 
             if was_empty:
                 campaign.phase = CampaignPhase.COLLECTING
                 await self._storage.save_campaign(campaign)
                 if count >= self._config.max_whispers_per_turn:
                     trigger_now = True
-                    reply = ReplyPayload(text=f"🌀 收到 [{user_name}] 的脑内低语，主角立刻开始行动……")
+                    reply = ReplyPayload(text=f"🌀 收到 {speaker_tag} 的行动指令，小队立刻行动……")
                 else:
                     self._start_collect_timer(group_umo)
+                    lead = (
+                        f"🤝 {speaker_tag} 率先采取了配合行动！"
+                        if is_companion
+                        else f"🌀 脑海里响起了 {speaker_tag} 的低语！"
+                    )
                     reply = ReplyPayload(
                         text=(
-                            f"🌀 脑海里响起了 [{user_name}] 的低语！\n"
-                            f"⏳ 将在 {self._config.whisper_collect_seconds} 秒后汇总所有声音并行动"
-                            "（其他群友可继续发 `/w` 或 `@我` 补充/唱反调，或发 `/trpg 立即行动` 提前结算）。"
+                            f"{lead}\n"
+                            f"⏳ 将在 {self._config.whisper_collect_seconds} 秒后汇总小队与低语并行动"
+                            "（其他群友可继续发 `/w` 或 `@我` 补充/配合，或发 `/trpg 立即行动` 提前结算）。"
                         )
                     )
             else:
@@ -1052,12 +1648,13 @@ class TrpgOrchestrator:
                     self._cancel_collect_task(group_umo)
                     trigger_now = True
                     reply = ReplyPayload(
-                        text=f"🌀 已集齐 {count} 位群友的脑内低语，主角不再犹豫，立刻行动！"
+                        text=f"🌀 已集齐 {count} 条队友行动与脑内低语，立刻推进！"
                     )
                 else:
                     action_word = "更新了" if is_update else "加入了"
+                    kind_word = "队友配合行动" if is_companion else "脑内低语"
                     reply = ReplyPayload(
-                        text=f"💭 [{user_name}] {action_word}脑内低语（当前共 {count} 条声音）。"
+                        text=f"💭 {speaker_tag} {action_word}{kind_word}（当前共 {count} 条声音）。"
                     )
 
         if trigger_now:
@@ -1123,11 +1720,36 @@ class TrpgOrchestrator:
             if character is None:
                 return
 
+            all_party_members = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=int(campaign.id or 0),
+                statuses=(
+                    PartyMemberStatus.ACTIVE,
+                    PartyMemberStatus.PENDING_JOIN,
+                    PartyMemberStatus.PENDING_LEAVE,
+                ),
+                with_characters=True,
+            )
+            active_members = [m for m in all_party_members if m.status == PartyMemberStatus.ACTIVE]
+            pending_join_members = [
+                m for m in all_party_members if m.status == PartyMemberStatus.PENDING_JOIN
+            ]
+            pending_leave_members = [
+                m for m in all_party_members if m.status == PartyMemberStatus.PENDING_LEAVE
+            ]
+            active_companions = [m.character for m in active_members if m.character is not None]
+            pending_join_chars = [
+                m.character for m in pending_join_members if m.character is not None
+            ]
+            pending_leave_chars = [
+                m.character for m in pending_leave_members if m.character is not None
+            ]
+
             whispers = [] if autonomous else list(bucket.values())
             self._pending_whispers[group_umo] = {}
             self._cancel_all_timers(group_umo)
 
-            pre_snapshot = build_snapshot(character, campaign)
+            pre_snapshot = build_snapshot(character, campaign, all_party_members)
             campaign.phase = CampaignPhase.RESOLVING
             await self._storage.save_campaign(campaign)
 
@@ -1136,13 +1758,14 @@ class TrpgOrchestrator:
             )
 
             try:
-                # 1. Bot 第一视角抉择（无人干预超时自主选择 / 整合群友低语）
+                # 1. Bot 第一视角抉择（无人干预超时自主选择 / 整合队友动作与群友低语）
                 if autonomous:
                     pov = await self._llm.choose_autonomous_pov_action(
                         umo=group_umo,
                         character=character,
                         campaign=campaign,
                         recent_turns=recent_turns,
+                        companions=active_companions,
                     )
                     bot_monologue = pov.monologue
                     bot_decision = pov.action
@@ -1163,6 +1786,7 @@ class TrpgOrchestrator:
                         campaign=campaign,
                         whispers=whispers,
                         recent_turns=recent_turns,
+                        companions=active_companions,
                     )
                     bot_monologue = pov.monologue
                     bot_decision = pov.action
@@ -1178,29 +1802,58 @@ class TrpgOrchestrator:
                     )
                 else:
                     bot_monologue = ""
-                    bot_decision = "；".join(f"[{w.user_name}] {w.content}" for w in whispers)
+                    bot_decision = "；".join(
+                        f"[队友·{w.character_name or w.user_name}] {w.content}"
+                        if w.is_companion
+                        else f"[{w.user_name}] {w.content}"
+                        for w in whispers
+                    )
                     await self._messenger.send(
                         group_umo,
-                        ReplyPayload(text=f"▶ 【{character.name} 行动】{bot_decision}"),
+                        ReplyPayload(text=f"▶ 【{character.name} 与小队行动】{bot_decision}"),
                     )
 
-                # 2. DM 阶段 1：判断是否需要检定
+                # 2. DM 阶段 1：判断是否需要检定（支持指定队友主检定与队友协助）
                 adj = await self._llm.dm_adjudicate_action(
                     umo=group_umo,
                     character=character,
                     campaign=campaign,
                     bot_action=bot_decision,
                     recent_turns=recent_turns,
+                    companions=active_companions,
+                    pending_join=pending_join_chars,
+                    pending_leave=pending_leave_chars,
                 )
 
                 check_req: CheckRequest | None = None
                 dice_res: DiceResult | None = None
                 if adj.need_check and adj.check_request is not None:
                     check_req = adj.check_request
-                    dice_res = perform_check(character, check_req)
+                    actor_char = character
+                    if check_req.actor_name:
+                        matched_actor = next(
+                            (
+                                c
+                                for c in active_companions
+                                if c.name == check_req.actor_name
+                                or check_req.actor_name in c.name
+                                or (c.owner_name and c.owner_name == check_req.actor_name)
+                            ),
+                            None,
+                        )
+                        if matched_actor is not None:
+                            actor_char = matched_actor
+                    dice_res = perform_check(actor_char, check_req)
                     await self._messenger.send(
                         group_umo,
-                        ReplyPayload(text=format_dice_broadcast(dice_res, check_req.reason)),
+                        ReplyPayload(
+                            text=format_dice_broadcast(
+                                dice_res,
+                                check_req.reason,
+                                actor_name=actor_char.name,
+                                assist_by=check_req.assist_by,
+                            )
+                        ),
                     )
                     # 3. DM 阶段 2：依据真随机骰点演绎结果
                     resolved = await self._llm.dm_resolve_checked_action(
@@ -1210,6 +1863,9 @@ class TrpgOrchestrator:
                         bot_action=bot_decision,
                         dice_result=dice_res,
                         recent_turns=recent_turns,
+                        companions=active_companions,
+                        pending_join=pending_join_chars,
+                        pending_leave=pending_leave_chars,
                     )
                     dm_narration = resolved.narration
                     state_patch = resolved.state_patch
@@ -1217,10 +1873,39 @@ class TrpgOrchestrator:
                     dm_narration = adj.narration
                     state_patch = adj.state_patch or StatePatch()
 
-                # 4. 权威状态校验与更新
-                changes = apply_state_patch(character, campaign.world_state, state_patch)
+                # 4. 权威状态校验与更新（主角 + 全体随行队友）
+                companions_for_patch = [*active_companions, *pending_join_chars]
+                changes = apply_state_patch(
+                    character,
+                    campaign.world_state,
+                    state_patch,
+                    companions=companions_for_patch,
+                )
                 campaign.world_state.current_narration = dm_narration
                 campaign.turn_count += 1
+
+                # 落地本回合的剧情合流转正与体面离队
+                for m in pending_join_members:
+                    m.status = PartyMemberStatus.ACTIVE
+                    m.joined_turn = campaign.turn_count
+                    await self._storage.save_party_member(m)
+                    if m.character is not None:
+                        changes.append(f"🤝 新队友入队合流：{m.character.name}")
+                for m in pending_leave_members:
+                    m.status = PartyMemberStatus.LEFT
+                    await self._storage.save_party_member(m)
+                    if m.character is not None:
+                        changes.append(f"👋 队友体面离队：{m.character.name}")
+
+                # 持久化更新后的队友卡状态
+                for comp in companions_for_patch:
+                    await self._storage.save_character(comp)
+
+                next_active_companions = [
+                    m.character
+                    for m in [*active_members, *pending_join_members]
+                    if m.status == PartyMemberStatus.ACTIVE and m.character is not None
+                ]
 
                 # 判断是否自然结团或主角阵亡/失智
                 ended = bool(state_patch.campaign_ended)
@@ -1267,6 +1952,7 @@ class TrpgOrchestrator:
                         campaign=campaign,
                         scene_narration=dm_narration,
                         recent_turns=updated_recent,
+                        companions=next_active_companions,
                     )
                     auto_limit_hit = self._is_auto_advance_paused_by_limit(group_umo)
                     auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
@@ -1282,6 +1968,7 @@ class TrpgOrchestrator:
                     character=character,
                     narration=dm_narration,
                     changes=changes,
+                    companions=next_active_companions,
                     pov_reaction=pov_reaction,
                     is_opening=False,
                     ended=ended,
@@ -1347,8 +2034,10 @@ class TrpgOrchestrator:
         character: CharacterSheet,
         narration: str,
         changes: list[str],
+        companions: list[CharacterSheet] | None = None,
         pov_reaction: str = "",
         adaptation_note: str = "",
+        party_notice: str = "",
         is_opening: bool = False,
         ended: bool = False,
         ending_type: str = "",
@@ -1368,28 +2057,16 @@ class TrpgOrchestrator:
         if is_opening and adaptation_note:
             persona_tag = f"（关联人格：{character.persona_name}）" if character.persona_name else ""
             lines.append(f"✨ 主角入戏微调{persona_tag}：{adaptation_note}")
+        if is_opening and party_notice:
+            lines.append(party_notice)
         lines.extend(["─" * 24, narration.strip(), "─" * 24])
         if changes:
             lines.append("📊 本回合变动：" + " ｜ ".join(changes))
 
-        if character.rule_system == RuleSystem.COC7_LITE:
-            status_bar = (
-                f"👤 {character.name}｜❤️ HP {character.hp}/{character.hp_max}"
-                f"｜🧠 SAN {character.san}/{character.san_max}｜✨ MP {character.mp}/{character.mp_max}"
-            )
-        elif character.rule_system == RuleSystem.DND5E_LITE:
-            status_bar = (
-                f"👤 {character.name}｜❤️ HP {character.hp}/{character.hp_max}"
-                f"｜🛡️ AC {character.ac}｜✨ MP {character.mp}/{character.mp_max}"
-            )
-        else:
-            status_bar = (
-                f"👤 {character.name}｜❤️ 体力 {character.hp}/{character.hp_max}"
-                f"｜🧠 精神 {character.san}/{character.san_max}"
-            )
-        if character.conditions:
-            status_bar += f"｜⚠️ {','.join(character.conditions)}"
-        lines.append(status_bar)
+        lines.append("👑 " + self._format_short_member_bar(character))
+        if companions:
+            for comp in companions:
+                lines.append("🤝 " + self._format_short_member_bar(comp))
 
         if ended:
             tag = f"（{ending_type}）" if ending_type else ""
