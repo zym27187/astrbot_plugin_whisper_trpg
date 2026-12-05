@@ -1,0 +1,625 @@
+"""DM LLM 与 Bot 第一视角（POV）LLM 调用封装、提示词与 JSON 容错解析。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from .models import (
+    CampaignState,
+    CharacterSheet,
+    CheckRequest,
+    DiceResult,
+    RuleSystem,
+    StatePatch,
+    TurnRecord,
+    WhisperMessage,
+)
+from .rules import rule_system_label
+
+logger = logging.getLogger(__name__)
+
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+class LlmBackend(Protocol):
+    """抽象 LLM 调用后端，便于生产接入 AstrBot Context 与单元测试 Mock。"""
+
+    async def complete(
+        self,
+        *,
+        role: str,
+        umo: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        """执行一次无状态补全调用。
+
+        Args:
+            role: 调用角色标识（"dm" 或 "pov"）。
+            umo: 目标会话 unified_msg_origin（用于默认模型回退）。
+            system_prompt: 系统提示词。
+            user_prompt: 用户提示词。
+
+        Returns:
+            模型返回的纯文本结果。
+        """
+        ...
+
+
+class AstrBotLlmBackend:
+    """基于 AstrBot 4.x `context.llm_generate` 的真实 LLM 后端。"""
+
+    def __init__(
+        self,
+        context: Any,
+        *,
+        dm_provider_id: str = "",
+        pov_provider_id: str = "",
+        timeout_seconds: int = 90,
+    ) -> None:
+        self._context = context
+        self._dm_provider_id = dm_provider_id.strip()
+        self._pov_provider_id = pov_provider_id.strip()
+        self._timeout_seconds = max(15, int(timeout_seconds))
+
+    def _resolve_provider_id(self, role: str, umo: str) -> str:
+        configured = self._dm_provider_id if role == "dm" else self._pov_provider_id
+        if configured:
+            return configured
+        try:
+            current = self._context.get_current_chat_provider_id(umo)
+            if current:
+                return str(current)
+        except Exception:
+            pass
+        providers = self._context.get_all_providers()
+        if providers:
+            meta = providers[0].meta()
+            return str(meta.id)
+        raise RuntimeError("未找到可用的 AstrBot LLM Provider，请先在 WebUI 配置聊天模型。")
+
+    async def complete(
+        self,
+        *,
+        role: str,
+        umo: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        provider_id = self._resolve_provider_id(role, umo)
+        coro = self._context.llm_generate(
+            chat_provider_id=provider_id,
+            system_prompt=system_prompt,
+            prompt=user_prompt,
+        )
+        resp = await asyncio.wait_for(coro, timeout=self._timeout_seconds)
+        text = getattr(resp, "completion_text", None)
+        if text is None:
+            return str(resp)
+        return str(text).strip()
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    """从 LLM 输出中尽可能稳健地提取第一个 JSON 对象。
+
+    Args:
+        raw_text: 模型原始输出文本。
+
+    Returns:
+        成功返回解析后的 dict；无法解析返回 None。
+    """
+    if not raw_text:
+        return None
+    text = raw_text.strip()
+
+    # 1. 优先尝试直接解析
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # 2. 尝试解析 markdown code fence 中的内容
+    for match in _CODE_FENCE_RE.finditer(text):
+        candidate = match.group(1).strip()
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    # 3. 扫描最外层平衡大括号
+    start = text.find("{")
+    while start != -1:
+        depth = 0
+        in_str = False
+        escaped = False
+        for idx in range(start, len(text)):
+            ch = text[idx]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_str:
+                escaped = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start : idx + 1]
+                    try:
+                        parsed = json.loads(candidate)
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except json.JSONDecodeError:
+                        break
+        start = text.find("{", start + 1)
+
+    return None
+
+
+@dataclass
+class PovDecisionResult:
+    """Bot 第一视角对群友低语的反应与最终行动。"""
+
+    monologue: str
+    action: str
+
+
+@dataclass
+class DmAdjudicationResult:
+    """DM 阶段 1 判定结果：要么要求检定，要么直接结算。"""
+
+    need_check: bool
+    check_request: CheckRequest | None = None
+    narration: str = ""
+    state_patch: StatePatch | None = None
+
+
+@dataclass
+class DmResolutionResult:
+    """DM 阶段 2 最终剧情演绎与状态补丁。"""
+
+    narration: str
+    state_patch: StatePatch
+
+
+def _format_recent_turns_for_prompt(turns: list[TurnRecord]) -> str:
+    if not turns:
+        return "（本局刚刚开始，暂无历史回合）"
+    blocks: list[str] = []
+    for t in turns:
+        dice_part = f"\n  检定：{t.dice_result.detail}" if t.dice_result else ""
+        blocks.append(
+            f"- 第 {t.turn_no} 回合：\n"
+            f"  主角行动：{t.bot_decision}{dice_part}\n"
+            f"  DM 结算：{t.dm_narration[:280]}"
+        )
+    return "\n".join(blocks)
+
+
+def _format_character_snapshot(character: CharacterSheet) -> str:
+    return json.dumps(
+        {
+            "name": character.name,
+            "rule_system": character.rule_system.value,
+            "occupation": character.occupation,
+            "race": character.race,
+            "hp": f"{character.hp}/{character.hp_max}",
+            "san": f"{character.san}/{character.san_max}",
+            "mp": f"{character.mp}/{character.mp_max}",
+            "luck": character.luck,
+            "ac": character.ac,
+            "attributes": character.attributes,
+            "skills": character.skills,
+            "traits": character.traits,
+            "flaws": character.flaws,
+            "inventory": character.inventory,
+            "conditions": character.conditions,
+            "personality": character.personality,
+        },
+        ensure_ascii=False,
+    )
+
+
+class TrpgLlmService:
+    """封装所有跑团相关的双 LLM 业务协议。"""
+
+    def __init__(self, backend: LlmBackend, bot_persona_hint: str = "") -> None:
+        self._backend = backend
+        self._bot_persona_hint = (
+            bot_persona_hint.strip()
+            or "你是一名被迫卷入未知冒险的吐槽役主角，脑海里总回响着一群吵闹但偶尔靠谱的神秘低语。"
+        )
+
+    async def _complete_json(
+        self,
+        *,
+        role: str,
+        umo: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """调用 LLM 并提取 JSON，解析失败时自动带纠错指令重试 1 次。"""
+        raw = await self._backend.complete(
+            role=role,
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        parsed = extract_json_object(raw)
+        if parsed is not None:
+            return parsed, raw
+
+        retry_prompt = (
+            "你上一次的输出不是合法 JSON。请严格只输出一个合法 JSON 对象，不要包含多余解释。\n"
+            f"上一次输出：\n{raw[:1200]}"
+        )
+        raw_retry = await self._backend.complete(
+            role=role,
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=retry_prompt,
+        )
+        return extract_json_object(raw_retry), raw_retry
+
+    async def generate_custom_character(
+        self,
+        *,
+        umo: str,
+        rule_system: RuleSystem,
+        description: str,
+    ) -> dict[str, Any]:
+        """根据玩家自然语言描述生成定制角色卡 JSON。"""
+        system_prompt = (
+            "你是资深 TRPG 车卡助手。请根据玩家的角色设定，严格输出一个 JSON 对象，不要包含额外说明。\n"
+            f"当前规则：{rule_system_label(rule_system)}。\n"
+            "输出字段：\n"
+            "- name: 角色中文姓名\n"
+            "- occupation: 职业或身份\n"
+            "- personality: 一句话性格（有趣、带一点弱点）\n"
+            "- background: 60~120字背景故事，自然融入“脑海中会响起陌生人低语”的伏笔\n"
+            "- attributes: 属性字典（COC用 STR/CON/DEX/APP/POW/SIZ/INT/EDU 范围为35~75的5倍数；"
+            "DND用 STR/DEX/CON/INT/WIS/CHA 范围为8~16；FREEFORM用 体魄/机敏/洞察/口才 范围为-1~2）\n"
+            "- skills: 技能字典（COC给6~10个常用技能值25~70；DND给4~6个熟练技能加值1~5；FREEFORM留空）\n"
+            "- traits: 2~3个特质短语列表\n"
+            "- flaws: 1~2个弱点短语列表\n"
+            "- inventory: 3~5件贴合身份的随身物品列表"
+        )
+        user_prompt = f"玩家角色描述：{description}"
+        parsed, _ = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return parsed or {}
+
+    async def generate_improv_scenario(
+        self,
+        *,
+        umo: str,
+        theme: str,
+        character: CharacterSheet,
+    ) -> dict[str, Any]:
+        """根据自定义主题生成隐藏守秘人手册与开场场景。"""
+        system_prompt = (
+            "你是顶级 TRPG 守秘人（DM）。你将主持一场「单主角第一视角 + 脑内低语参谋团」的短篇跑团（预计 8~15 回合完结）。\n"
+            "请先构思完整、有悬念和反转的隐藏剧本大纲，再写出极具画面感的开场场景。\n"
+            "严格只输出一个 JSON 对象，包含字段：\n"
+            "- title: 剧本标题（简短有力）\n"
+            "- initial_location: 初始地点名\n"
+            "- initial_time: 初始时间标签（如：第1天 · 暴雨午夜）\n"
+            "- opening_scene: 180~320字开场描写，采用沉浸式氛围、第二人称“你”面向主角，给出明确的第一步危机或悬念\n"
+            "- suggested_actions: 3条可供群友参考的行动方向短句（列表）\n"
+            "- secret_outline: 对象，仅DM可见，包含：\n"
+            "    - core_truth: 核心真相与幕后反转\n"
+            "    - key_npcs: 2~3个关键NPC及其隐藏动机字典\n"
+            "    - key_clues: 3~4条推进主线的关键线索列表\n"
+            "    - threat_clock: 危机升级的3个阶段描述\n"
+            "    - ending_conditions: 达成好结局/坏结局的条件"
+        )
+        user_prompt = (
+            f"剧本主题：{theme}\n"
+            f"规则体系：{rule_system_label(character.rule_system)}\n"
+            f"主角档案：{_format_character_snapshot(character)}"
+        )
+        parsed, raw = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        if parsed:
+            return parsed
+        return {
+            "title": theme[:24] or "未知的回响",
+            "initial_location": "迷雾笼罩的起点",
+            "initial_time": "第 1 天 · 深夜",
+            "opening_scene": raw[:350] or f"夜色沉沉，你独自踏入了与「{theme}」有关的未知境地，脑海中的低语开始骚动……",
+            "suggested_actions": ["仔细观察四周环境", "翻找随身物品确认线索", "朝最近的异常声源试探前进"],
+            "secret_outline": {
+                "core_truth": f"围绕「{theme}」潜藏着一个意想不到的真相。",
+                "key_npcs": {},
+                "key_clues": ["现场残留的异常痕迹", "神秘的目击记录", "隐藏在核心区域的真相"],
+                "threat_clock": ["异常初现", "危机逼近", "最终对峙"],
+                "ending_conditions": "揭开核心真相并逃离或化解危机。",
+            },
+        }
+
+    async def synthesize_bot_pov_action(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        whispers: list[WhisperMessage],
+        recent_turns: list[TurnRecord],
+    ) -> PovDecisionResult:
+        """Bot 第一视角整合群友脑内低语，产出内心独白与最终行动宣言。"""
+        whisper_lines = "\n".join(f"- [{w.user_name}]: {w.content}" for w in whispers)
+        system_prompt = (
+            f"{self._bot_persona_hint}\n"
+            "你现在是一场跑团里的【第一视角主角本人】。你的脑海里不断响起一群“脑内低语”（群友们给你的指挥建议）。\n"
+            "请结合你的角色卡性格、当前理智/体力状态、所处危局，认真听取这些低语：\n"
+            "1. 如果低语意见一致，顺势采纳并按你自己的口吻执行；\n"
+            "2. 如果低语互相吵架/冲突，综合多数倾向、可行性与你当前的精神状态拍板一个明确行动（当理智偏低时，你更容易被胆大或离谱的建议蛊惑）；\n"
+            "3. 如果群友发的是数字如 1/2/3，请对应到当前可选方向。\n"
+            "严格只输出一个 JSON 对象：\n"
+            "- monologue: 60~140字的第一人称“我”内心独白与对脑内低语的吐槽/回应（可点名回应群友观点，戏味十足但简洁）\n"
+            "- action: 1~2句清晰、可执行的具体行动宣言（将交给 DM 进行规则裁决与检定）"
+        )
+        options_text = (
+            "\n".join(
+                f"{idx + 1}. {opt}" for idx, opt in enumerate(campaign.world_state.suggested_actions)
+            )
+            or "（无预设选项）"
+        )
+        user_prompt = (
+            f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
+            f"【你当前的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
+            f"{campaign.world_state.current_narration}\n\n"
+            f"【参考方向】\n{options_text}\n\n"
+            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}\n\n"
+            f"【本回合脑内响起的群友低语】\n{whisper_lines}"
+        )
+        parsed, raw = await self._complete_json(
+            role="pov",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        if parsed and (parsed.get("action") or parsed.get("monologue")):
+            monologue = str(parsed.get("monologue", "")).strip()
+            action = str(parsed.get("action", "")).strip() or monologue
+            return PovDecisionResult(monologue=monologue, action=action)
+
+        fallback_action = "；".join(f"{w.user_name}建议：{w.content}" for w in whispers[:3])
+        return PovDecisionResult(
+            monologue=raw[:160] if raw else "脑子里的声音七嘴八舌的，我深吸一口气决定先动手试试。",
+            action=fallback_action[:200],
+        )
+
+    async def dm_adjudicate_action(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        bot_action: str,
+        recent_turns: list[TurnRecord],
+    ) -> DmAdjudicationResult:
+        """DM 阶段 1：判断主角行动是否需要掷骰检定；不需要时直接结算。"""
+        system_prompt = (
+            "你是严谨、有镜头感、守规矩的 TRPG 守秘人（DM）。\n"
+            "【铁律】你绝对不可以自己编造骰子点数或跳过风险检定！\n"
+            "- 当主角的行动存在不确定性、危险、对抗、侦查隐藏线索、交涉说服、理智冲击时，必须设 need_check=true，仅返回检定请求，等待系统引擎真随机掷骰。\n"
+            "- 只有当行动完全安全、纯对话或无需检定时，才设 need_check=false，并直接给出 narration 和 state_patch。\n"
+            "严格只输出一个 JSON 对象：\n"
+            "{\n"
+            '  "need_check": true/false,\n'
+            '  "check_request": {\n'
+            '    "skill_or_stat": "优先从主角已有技能或属性中选一个精确名称",\n'
+            '    "difficulty": "COC填 regular/hard/extreme；DND填 easy/regular/hard/extreme；FREEFORM填 easy/normal/hard",\n'
+            '    "dc": null或整数(仅DND需要,如12~18),\n'
+            '    "modifier": 0,\n'
+            '    "bonus_penalty": 0,\n'
+            '    "reason": "为什么要做这次检定（一句话）"\n'
+            "  },\n"
+            '  "narration": "仅当 need_check=false 时填写，150~280字第二人称沉浸描写",\n'
+            '  "state_patch": {\n'
+            '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
+            '    "add_items": [], "remove_items": [],\n'
+            '    "add_conditions": [], "remove_conditions": [],\n'
+            '    "add_clues": [],\n'
+            '    "scene_title": null, "scene_location": null, "time_label": null,\n'
+            '    "npc_updates": {},\n'
+            '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
+            '    "campaign_ended": false, "ending_type": ""\n'
+            "  }\n"
+            "}"
+        )
+        user_prompt = self._build_dm_context(character, campaign, recent_turns) + (
+            f"\n\n【本回合主角最终行动】\n{bot_action}"
+        )
+        parsed, raw = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        if not parsed:
+            return DmAdjudicationResult(
+                need_check=False,
+                narration=raw[:360] or "四周陷入短暂的死寂，你的试探引发了微妙的变化。",
+                state_patch=StatePatch(),
+            )
+
+        need_check = bool(parsed.get("need_check", False))
+        if need_check and isinstance(parsed.get("check_request"), dict):
+            req = CheckRequest.from_dict(parsed["check_request"])
+            if req.skill_or_stat:
+                return DmAdjudicationResult(need_check=True, check_request=req)
+
+        return DmAdjudicationResult(
+            need_check=False,
+            narration=str(parsed.get("narration", "")).strip() or "时间悄然向前推进，新的局势正在展开。",
+            state_patch=StatePatch.from_dict(parsed.get("state_patch")),
+        )
+
+    async def dm_resolve_checked_action(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        bot_action: str,
+        dice_result: DiceResult,
+        recent_turns: list[TurnRecord],
+    ) -> DmResolutionResult:
+        """DM 阶段 2：基于引擎不可篡改的真随机检定结果进行剧情演绎与状态更新。"""
+        system_prompt = (
+            "你是严谨且富有画面感的 TRPG 守秘人（DM）。\n"
+            "系统引擎已完成真随机掷骰检定，你必须严格尊重该成败等级演绎后果：\n"
+            "- 大成功：超额收获、关键突破或绝佳转机；\n"
+            "- 极难/困难/成功：顺利达成目标并推进线索；\n"
+            "- 部分成功（带代价）：达成目的但付出体力/理智/暴露风险等代价；\n"
+            "- 失败：受挫、遭遇阻碍或小幅损失，同时给出新的出路，不要把剧情写死；\n"
+            "- 大失败：戏剧性惨烈后果或触发重大危机（注意单次扣血/扣SAN合理，避免无趣秒杀）。\n"
+            "严格只输出一个 JSON 对象：\n"
+            "{\n"
+            '  "narration": "160~320字第二人称沉浸式场景演绎，结尾留出明确的抉择张力",\n'
+            '  "state_patch": {\n'
+            '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
+            '    "add_items": [], "remove_items": [],\n'
+            '    "add_conditions": [], "remove_conditions": [],\n'
+            '    "add_clues": [],\n'
+            '    "scene_title": null, "scene_location": null, "time_label": null,\n'
+            '    "npc_updates": {},\n'
+            '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
+            '    "campaign_ended": false, "ending_type": ""\n'
+            "  }\n"
+            "}"
+        )
+        user_prompt = self._build_dm_context(character, campaign, recent_turns) + (
+            f"\n\n【本回合主角行动】\n{bot_action}\n"
+            f"【系统权威掷骰结果（不可更改）】\n{dice_result.detail}\n"
+            f"判定等级：{dice_result.outcome.label_zh}"
+        )
+        parsed, raw = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        if not parsed:
+            return DmResolutionResult(
+                narration=raw[:360] or f"检定结果为「{dice_result.outcome.label_zh}」，局势随之发生变化。",
+                state_patch=StatePatch(),
+            )
+        return DmResolutionResult(
+            narration=str(parsed.get("narration", "")).strip()
+            or f"检定结果为「{dice_result.outcome.label_zh}」，眼前的危机出现了新的转折。",
+            state_patch=StatePatch.from_dict(parsed.get("state_patch")),
+        )
+
+    async def summarize_story(
+        self,
+        *,
+        umo: str,
+        existing_summary: str,
+        turns: list[TurnRecord],
+    ) -> str:
+        """将近期回合压缩合并到长期滚动摘要中。"""
+        system_prompt = (
+            "你是跑团记录官。请将已有剧情摘要与最新若干回合压缩为一段 180~280 字的简洁中文摘要，"
+            "保留关键线索、NPC 关系变化、重大决定和未解悬念，直接输出纯文本摘要。"
+        )
+        user_prompt = (
+            f"【已有摘要】\n{existing_summary or '（无）'}\n\n"
+            f"【新增回合】\n{_format_recent_turns_for_prompt(turns)}"
+        )
+        try:
+            text = await self._backend.complete(
+                role="dm",
+                umo=umo,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
+            return text.strip()[:450]
+        except Exception as exc:
+            logger.warning("滚动剧情摘要压缩失败，保留原摘要: %s", exc)
+            return existing_summary
+
+    async def generate_campaign_report(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        turns: list[TurnRecord],
+    ) -> str:
+        """生成结团或中途的精彩战报回顾。"""
+        system_prompt = (
+            "你是跑团战报撰写者。请用生动有趣的口吻，为这场「Bot 第一视角 + 群友脑内低语」的跑团写一份精彩战报（250~420字），"
+            "包含：冒险高光时刻、最离谱/最神机妙算的群友低语、主角最终状态与结局点评。直接输出纯文本。"
+        )
+        highlights = []
+        for t in turns[-10:]:
+            who = "、".join(w.user_name for w in t.whispers[:4]) or "神秘低语"
+            dice = f"（{t.dice_result.skill_or_stat}:{t.dice_result.outcome.label_zh}）" if t.dice_result else ""
+            highlights.append(f"R{t.turn_no}[{who}]: {t.bot_decision[:60]}{dice}")
+        user_prompt = (
+            f"剧本：《{campaign.title}》（共 {campaign.turn_count} 回合，状态：{campaign.phase.value}）\n"
+            f"主角：{character.name}（{character.occupation}，HP {character.hp}/{character.hp_max}，SAN {character.san}/{character.san_max}）\n"
+            f"长期摘要：{campaign.story_summary or '无'}\n"
+            f"已发现线索：{'；'.join(campaign.world_state.clues) or '无'}\n"
+            f"关键回合：\n" + "\n".join(highlights)
+        )
+        try:
+            return (
+                await self._backend.complete(
+                    role="dm",
+                    umo=umo,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                )
+            ).strip()
+        except Exception as exc:
+            logger.warning("生成战报失败，使用基础模板: %s", exc)
+            return (
+                f"📖 《{campaign.title}》战报简讯\n"
+                f"主角：{character.name}｜共经历 {campaign.turn_count} 回合\n"
+                f"当前状态：HP {character.hp}/{character.hp_max}｜SAN {character.san}/{character.san_max}\n"
+                f"线索：{'、'.join(campaign.world_state.clues) or '暂无'}"
+            )
+
+    def _build_dm_context(
+        self,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        recent_turns: list[TurnRecord],
+    ) -> str:
+        return (
+            f"【剧本标题】《{campaign.title}》（第 {campaign.turn_count + 1} 回合）\n"
+            f"【守秘人隐藏大纲（严禁直接向玩家剧透，仅用于保持主线连贯）】\n"
+            f"{json.dumps(campaign.scenario_secret, ensure_ascii=False)}\n\n"
+            f"【主角当前角色卡】\n{_format_character_snapshot(character)}\n\n"
+            f"【公开世界快照】\n{json.dumps(campaign.world_state.to_dict(), ensure_ascii=False)}\n\n"
+            f"【长期剧情摘要】\n{campaign.story_summary or '（尚无长期摘要）'}\n\n"
+            f"【近期回合原文】\n{_format_recent_turns_for_prompt(recent_turns)}"
+        )

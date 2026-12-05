@@ -1,0 +1,131 @@
+{
+  "dm_provider_id": {
+    "description": "DM（守秘人）专用 LLM Provider",
+    "type": "string",
+    "default": "",
+    "hint": "负责世界推演、隐藏剧本掌控、检定判定与状态更新。留空则使用 AstrBot 当前默认聊天 Provider。",
+    "_special": "select_provider"
+  },
+  "pov_provider_id": {
+    "description": "Bot 主角（第一视角）专用 LLM Provider",
+    "type": "string",
+    "default": "",
+    "hint": "负责听取群友脑内低语并以 Bot 第一人称吐槽与拍板行动。留空则使用当前默认聊天 Provider。",
+    "_special": "select_provider"
+  },
+  "pov_mode": {
+    "description": "叙事引擎模式",
+    "type": "string",
+    "default": "dual_llm",
+    "options": [
+      "dual_llm",
+      "dm_only"
+    ],
+    "hint": "dual_llm=双引擎沉浸模式（DM 与 Bot 主视角分离，戏味最足）；dm_only=单 DM 轻量模式（更省 Token）。"
+  },
+  "default_rule_system": {
+    "description": "默认车卡与检定规则体系",
+    "type": "string",
+    "default": "coc7_lite",
+    "options": [
+      "coc7_lite",
+      "freeform",
+      "dnd5e_lite"
+    ],
+    "hint": "coc7_lite=克苏鲁精简版（d100 + SAN）；freeform=2d6 通用叙事；dnd5e_lite=西幻精简版（d20）。"
+  },
+  "default_target_umo": {
+    "description": "默认跑团群聊会话标识（unified_msg_origin）",
+    "type": "string",
+    "default": "",
+    "hint": "可留空，直接在目标群聊内发送 /trpg 绑定 即可自动绑定。"
+  },
+  "whisper_collect_seconds": {
+    "description": "首条低语后的收集倒计时（秒）",
+    "type": "int",
+    "default": 35,
+    "minimum": 5,
+    "maximum": 300,
+    "hint": "场景发出后等待第 1 条低语，收到首条低语后启动此倒计时，给其他群友留出补充或反对的时间。"
+  },
+  "max_whispers_per_turn": {
+    "description": "单回合最多收集的低语条数",
+    "type": "int",
+    "default": 12,
+    "minimum": 1,
+    "maximum": 50,
+    "hint": "达到该人数/条数后将提前触发结算，避免长等待。"
+  },
+  "whisper_capture_mode": {
+    "description": "群友低语触发方式",
+    "type": "string",
+    "default": "command_only",
+    "options": [
+      "command_only",
+      "prefix_enabled"
+    ],
+    "hint": "command_only=仅通过 /w、/低语、/行动 或 @Bot 触发（默认，零误触）；prefix_enabled=额外允许用 > 或 ！ 开头直接低语。"
+  },
+  "suppress_default_chat": {
+    "description": "命中跑团低语时拦截默认聊天回复",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，群友 @Bot 发送低语时不会同时触发 AstrBot 默认闲聊模型抢答。"
+  },
+  "enable_card_image": {
+    "description": "启用 Pillow 角色卡图片渲染",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，/trpg 角色卡 与车卡结果将以精美图片发送；缺少中文字体时自动优雅降级为纯文本。"
+  },
+  "card_font_path": {
+    "description": "自定义角色卡中文字体路径",
+    "type": "string",
+    "default": "",
+    "hint": "留空则自动探测插件目录、AstrBot 数据目录及系统内置中文字体（支持 .ttf / .otf / .ttc）。"
+  },
+  "bot_persona_hint": {
+    "description": "Bot 主角基础底色提示",
+    "type": "string",
+    "default": "你是一名被迫卷入未知冒险的吐槽役主角，脑海里总回响着一群吵闹但偶尔靠谱的神秘低语。",
+    "hint": "注入给 Bot 第一视角 LLM 的基础口吻设定，会与当前角色卡的性格与理智值叠加。"
+  },
+  "summary_interval_turns": {
+    "description": "滚动剧情摘要触发间隔（回合）",
+    "type": "int",
+    "default": 5,
+    "minimum": 2,
+    "maximum": 20,
+    "hint": "每隔多少回合自动将早期回合压缩进长期剧情摘要，防止长团失忆与 Token 膨胀。"
+  },
+  "recent_turns_window": {
+    "description": "近期原文记忆保留回合数",
+    "type": "int",
+    "default": 6,
+    "minimum": 2,
+    "maximum": 15,
+    "hint": "每次请求 DM 与主角 LLM 时附带的最近完整回合数。"
+  },
+  "llm_timeout_seconds": {
+    "description": "单次 LLM 调用超时时间（秒）",
+    "type": "int",
+    "default": 90,
+    "minimum": 15,
+    "maximum": 300,
+    "hint": "防止模型卡死导致群聊跑团状态机锁死。"
+  },
+  "max_reroll_count": {
+    "description": "随机车卡最大重投次数",
+    "type": "int",
+    "default": 3,
+    "minimum": 0,
+    "maximum": 10,
+    "hint": "防止无限刷满属性卡，保留跑团仪式感。"
+  },
+  "admin_users": {
+    "description": "插件额外管理员用户 ID 列表",
+    "type": "list",
+    "default": [],
+    "hint": "除 AstrBot 全局管理员外，额外允许执行绑定/解绑/强制结团等管理指令的用户 ID。"
+  }
+}

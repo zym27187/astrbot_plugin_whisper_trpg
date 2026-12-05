@@ -1,0 +1,643 @@
+"""Pillow 角色卡图片渲染器，支持多规则暗黑羊皮纸风格与中文字体自动探测。"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from .dice import dnd_ability_modifier
+from .models import CharacterSheet, CharacterStatus, RuleSystem
+from .rules import rule_system_label
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _CardTheme:
+    """不同规则体系的卡片配色主题。"""
+
+    bg: tuple[int, int, int]
+    panel: tuple[int, int, int]
+    panel_alt: tuple[int, int, int]
+    border: tuple[int, int, int]
+    accent: tuple[int, int, int]
+    accent_soft: tuple[int, int, int]
+    text_primary: tuple[int, int, int]
+    text_secondary: tuple[int, int, int]
+    bar_bg: tuple[int, int, int]
+    hp_color: tuple[int, int, int]
+    san_color: tuple[int, int, int]
+    mp_color: tuple[int, int, int]
+    badge_text: str
+
+
+_THEMES: dict[RuleSystem, _CardTheme] = {
+    RuleSystem.COC7_LITE: _CardTheme(
+        bg=(15, 22, 20),
+        panel=(24, 34, 31),
+        panel_alt=(31, 44, 40),
+        border=(86, 108, 92),
+        accent=(212, 175, 106),
+        accent_soft=(66, 84, 71),
+        text_primary=(239, 234, 220),
+        text_secondary=(165, 176, 166),
+        bar_bg=(41, 54, 49),
+        hp_color=(196, 77, 77),
+        san_color=(96, 149, 198),
+        mp_color=(165, 122, 201),
+        badge_text="COC 7e 调查员档案",
+    ),
+    RuleSystem.DND5E_LITE: _CardTheme(
+        bg=(28, 20, 17),
+        panel=(42, 30, 25),
+        panel_alt=(54, 39, 32),
+        border=(148, 107, 68),
+        accent=(226, 177, 94),
+        accent_soft=(112, 54, 44),
+        text_primary=(245, 236, 222),
+        text_secondary=(192, 172, 152),
+        bar_bg=(66, 48, 40),
+        hp_color=(198, 68, 63),
+        san_color=(214, 158, 68),
+        mp_color=(94, 150, 209),
+        badge_text="D&D 5e 冒险者档案",
+    ),
+    RuleSystem.FREEFORM: _CardTheme(
+        bg=(18, 22, 34),
+        panel=(28, 35, 52),
+        panel_alt=(37, 46, 68),
+        border=(88, 114, 156),
+        accent=(106, 209, 198),
+        accent_soft=(62, 86, 124),
+        text_primary=(236, 241, 248),
+        text_secondary=(162, 178, 201),
+        bar_bg=(47, 58, 84),
+        hp_color=(222, 96, 104),
+        san_color=(104, 174, 228),
+        mp_color=(234, 185, 92),
+        badge_text="自由叙事 · 主角档案",
+    ),
+}
+
+_SYSTEM_FONT_CANDIDATES: tuple[str, ...] = (
+    # AstrBot 容器中常见插件已带中文字体
+    "/AstrBot/data/steam_status_monitor/fonts/MiSans-Regular.ttf",
+    "/AstrBot/data/steam_status_monitor/fonts/NotoSansHans-Regular.otf",
+    "/AstrBot/data/steam_status_monitor/fonts/NotoSansHans-Medium.otf",
+    # Linux 常见中文字体
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.otf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    # macOS 系统字体
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/Library/Fonts/Arial Unicode.ttf",
+    # Windows 系统字体
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simhei.ttf",
+)
+
+_BOLD_FONT_CANDIDATES: tuple[str, ...] = (
+    "/AstrBot/data/steam_status_monitor/fonts/MiSans-Bold.ttf",
+    "/AstrBot/data/steam_status_monitor/fonts/NotoSansHans-Medium.otf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "C:/Windows/Fonts/msyhbd.ttc",
+)
+
+
+class CharacterCardRenderer:
+    """负责将 CharacterSheet 渲染为高颜值 PNG 角色卡图片。"""
+
+    def __init__(self, output_dir: Path, custom_font_path: str = "") -> None:
+        self._output_dir = output_dir
+        self._custom_font_path = custom_font_path.strip()
+        self._regular_font_path: str | None = None
+        self._bold_font_path: str | None = None
+        self._font_resolved = False
+
+    def _font_supports_cjk(self, font_path: str) -> bool:
+        """校验字体文件是否可加载且包含中文字形（避免渲染成豆腐块）。"""
+        path = Path(font_path)
+        if not path.is_file():
+            return False
+        try:
+            font = ImageFont.truetype(str(path), 24)
+            # 对比汉字与罕见缺字掩码，或确保汉字渲染具有非空墨迹区域
+            mask_cn = font.getmask("脑")
+            mask_missing = font.getmask("\uffff")
+            if mask_cn.size[0] <= 0 or mask_cn.size[1] <= 0:
+                return False
+            if mask_cn.size == mask_missing.size and bytes(mask_cn) == bytes(mask_missing):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _discover_fonts(self) -> tuple[str | None, str | None]:
+        """按优先级探测可用的常规与粗体中文字体路径。"""
+        if self._font_resolved:
+            return self._regular_font_path, self._bold_font_path
+
+        self._font_resolved = True
+        candidates: list[str] = []
+        if self._custom_font_path:
+            candidates.append(self._custom_font_path)
+
+        # 插件自带 fonts/ 目录
+        plugin_fonts = Path(__file__).resolve().parent / "fonts"
+        if plugin_fonts.is_dir():
+            for ext in ("*.ttf", "*.otf", "*.ttc"):
+                candidates.extend(str(p) for p in sorted(plugin_fonts.glob(ext)))
+
+        # 扫描 /AstrBot/data/**/fonts 下已有字体（适配 Docker 容器复用）
+        astrbot_data = Path("/AstrBot/data")
+        if astrbot_data.is_dir():
+            for font_dir in astrbot_data.glob("*/fonts"):
+                for ext in ("*.ttf", "*.otf", "*.ttc"):
+                    candidates.extend(str(p) for p in sorted(font_dir.glob(ext)))
+
+        candidates.extend(_SYSTEM_FONT_CANDIDATES)
+
+        for cand in candidates:
+            if self._font_supports_cjk(cand):
+                self._regular_font_path = cand
+                break
+
+        bold_candidates: list[str] = []
+        if self._custom_font_path:
+            bold_candidates.append(self._custom_font_path)
+        bold_candidates.extend(_BOLD_FONT_CANDIDATES)
+        for cand in bold_candidates:
+            if self._font_supports_cjk(cand):
+                self._bold_font_path = cand
+                break
+        if self._bold_font_path is None:
+            self._bold_font_path = self._regular_font_path
+
+        if self._regular_font_path is None:
+            logger.warning("未找到可用中文字体，角色卡图片渲染将自动降级为纯文本。")
+        return self._regular_font_path, self._bold_font_path
+
+    def _load_font(self, size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+        reg, bld = self._discover_fonts()
+        path = bld if bold else reg
+        if not path:
+            raise RuntimeError("无可用中文字体")
+        return ImageFont.truetype(path, size)
+
+    def _wrap_text(
+        self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int
+    ) -> list[str]:
+        """按像素宽度进行中英文混合自动换行。"""
+        if not text:
+            return []
+        lines: list[str] = []
+        for paragraph in text.splitlines():
+            current = ""
+            for ch in paragraph:
+                candidate = current + ch
+                bbox = draw.textbbox((0, 0), candidate, font=font)
+                if bbox[2] - bbox[0] <= max_width or not current:
+                    current = candidate
+                else:
+                    lines.append(current)
+                    current = ch
+            if current:
+                lines.append(current)
+        return lines
+
+    def _draw_progress_bar(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x: int,
+        y: int,
+        w: int,
+        label: str,
+        current: int,
+        maximum: int,
+        bar_color: tuple[int, int, int],
+        theme: _CardTheme,
+        font_label: ImageFont.FreeTypeFont,
+        font_val: ImageFont.FreeTypeFont,
+    ) -> None:
+        draw.text((x, y), label, fill=theme.text_secondary, font=font_label)
+        val_text = f"{current} / {maximum}"
+        v_box = draw.textbbox((0, 0), val_text, font=font_val)
+        draw.text((x + w - (v_box[2] - v_box[0]), y), val_text, fill=theme.text_primary, font=font_val)
+
+        bar_y = y + 30
+        bar_h = 14
+        draw.rounded_rectangle((x, bar_y, x + w, bar_y + bar_h), radius=7, fill=theme.bar_bg)
+        ratio = max(0.0, min(1.0, current / max(1, maximum)))
+        fill_w = int(w * ratio)
+        if fill_w > 0:
+            draw.rounded_rectangle(
+                (x, bar_y, x + max(12, fill_w), bar_y + bar_h),
+                radius=7,
+                fill=bar_color,
+            )
+
+    def _draw_pills(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x: int,
+        y: int,
+        max_w: int,
+        items: list[str],
+        fill_color: tuple[int, int, int],
+        border_color: tuple[int, int, int],
+        text_color: tuple[int, int, int],
+        font: ImageFont.FreeTypeFont,
+        dry_run: bool = False,
+    ) -> int:
+        """绘制流式换行胶囊标签，返回占用的总高度。"""
+        if not items:
+            return 0
+        cur_x = x
+        cur_y = y
+        pill_h = 34
+        gap_x = 10
+        gap_y = 10
+        for item in items:
+            t_box = draw.textbbox((0, 0), item, font=font)
+            tw = t_box[2] - t_box[0]
+            pw = tw + 24
+            if cur_x > x and cur_x + pw > x + max_w:
+                cur_x = x
+                cur_y += pill_h + gap_y
+            if not dry_run:
+                draw.rounded_rectangle(
+                    (cur_x, cur_y, cur_x + pw, cur_y + pill_h),
+                    radius=12,
+                    fill=fill_color,
+                    outline=border_color,
+                    width=1,
+                )
+                draw.text((cur_x + 12, cur_y + 6), item, fill=text_color, font=font)
+            cur_x += pw + gap_x
+        return (cur_y - y) + pill_h
+
+    def render(self, character: CharacterSheet, filename_prefix: str = "card") -> Path | None:
+        """将角色卡渲染为 PNG 图片并保存到输出目录。
+
+        Args:
+            character: 要渲染的角色卡。
+            filename_prefix: 输出文件名前缀。
+
+        Returns:
+            成功返回 PNG 文件路径；若无可用中文字体或渲染失败则返回 None。
+        """
+        reg, _ = self._discover_fonts()
+        if not reg:
+            return None
+
+        theme = _THEMES[character.rule_system]
+        width = 960
+        pad = 36
+        inner_w = width - pad * 2
+
+        try:
+            f_title = self._load_font(38, bold=True)
+            f_sub = self._load_font(20, bold=False)
+            f_badge = self._load_font(17, bold=True)
+            f_section = self._load_font(22, bold=True)
+            f_body = self._load_font(19, bold=False)
+            f_stat_name = self._load_font(16, bold=True)
+            f_stat_val = self._load_font(28, bold=True)
+            f_small = self._load_font(16, bold=False)
+        except Exception as exc:
+            logger.warning("加载角色卡字体失败，自动降级为纯文本: %s", exc)
+            return None
+
+        # 预测量文本与动态区块高度
+        probe = Image.new("RGB", (width, 100), theme.bg)
+        pdraw = ImageDraw.Draw(probe)
+
+        personality_lines = self._wrap_text(
+            pdraw, f"性格：{character.personality or '神秘莫测'}", f_body, inner_w - 48
+        )
+        background_lines = self._wrap_text(
+            pdraw, f"背景：{character.background or '暂无详细背景记录。'}", f_body, inner_w - 48
+        )
+
+        # 计算各区块高度
+        header_h = 152
+        bars_h = 128
+
+        attr_items = list(character.attributes.items())
+        attr_cols = 4 if len(attr_items) != 6 else 3
+        attr_rows = (len(attr_items) + attr_cols - 1) // attr_cols if attr_items else 0
+        attrs_h = (56 + attr_rows * 92 + 12) if attr_rows else 0
+
+        top_skills = sorted(character.skills.items(), key=lambda kv: kv[1], reverse=True)[:12]
+        skill_rows = (len(top_skills) + 1) // 2
+        skills_h = (56 + skill_rows * 42 + 16) if skill_rows else 0
+
+        # 背包 / 特质 / 弱点 / 异常状态胶囊区
+        tags_h = 56
+        if character.inventory:
+            tags_h += 30 + self._draw_pills(
+                pdraw, pad + 24, 0, inner_w - 48, character.inventory,
+                theme.panel_alt, theme.border, theme.text_primary, f_small, dry_run=True
+            ) + 14
+        if character.traits:
+            tags_h += 30 + self._draw_pills(
+                pdraw, pad + 24, 0, inner_w - 48, character.traits,
+                theme.accent_soft, theme.accent, theme.text_primary, f_small, dry_run=True
+            ) + 14
+        if character.flaws or character.conditions:
+            warn_items = [f"弱点·{x}" for x in character.flaws] + [
+                f"状态·{x}" for x in character.conditions
+            ]
+            tags_h += 30 + self._draw_pills(
+                pdraw, pad + 24, 0, inner_w - 48, warn_items,
+                (92, 38, 42), (196, 86, 86), (255, 226, 226), f_small, dry_run=True
+            ) + 14
+        tags_h += 12
+
+        bio_lines_count = len(personality_lines) + len(background_lines)
+        bio_h = 56 + bio_lines_count * 30 + 26
+        footer_h = 46
+
+        gap = 18
+        total_h = (
+            pad
+            + header_h
+            + gap
+            + bars_h
+            + (gap + attrs_h if attrs_h else 0)
+            + (gap + skills_h if skills_h else 0)
+            + gap
+            + tags_h
+            + gap
+            + bio_h
+            + footer_h
+            + pad
+        )
+
+        img = Image.new("RGB", (width, total_h), theme.bg)
+        draw = ImageDraw.Draw(img)
+
+        # 外框细装饰线
+        draw.rounded_rectangle(
+            (14, 14, width - 14, total_h - 14),
+            radius=24,
+            outline=theme.border,
+            width=2,
+        )
+
+        y = pad
+
+        # ---------------- 1. 顶部档案横幅 ----------------
+        draw.rounded_rectangle(
+            (pad, y, width - pad, y + header_h),
+            radius=18,
+            fill=theme.panel,
+            outline=theme.border,
+            width=1,
+        )
+        # 左侧装饰金条
+        draw.rounded_rectangle(
+            (pad + 14, y + 18, pad + 21, y + header_h - 18),
+            radius=4,
+            fill=theme.accent,
+        )
+
+        # 规则徽章
+        badge_box = draw.textbbox((0, 0), theme.badge_text, font=f_badge)
+        bw = badge_box[2] - badge_box[0] + 24
+        draw.rounded_rectangle(
+            (pad + 38, y + 20, pad + 38 + bw, y + 50),
+            radius=10,
+            fill=theme.accent_soft,
+            outline=theme.accent,
+            width=1,
+        )
+        draw.text((pad + 50, y + 25), theme.badge_text, fill=theme.accent, font=f_badge)
+
+        # 右上角状态徽章
+        status_map: dict[CharacterStatus, tuple[str, tuple[int, int, int]]] = {
+            CharacterStatus.DRAFT: ("草稿 · 待确认", (180, 140, 62)),
+            CharacterStatus.ACTIVE: ("出战中", (64, 152, 108)),
+            CharacterStatus.ARCHIVED: ("已归档", (110, 120, 130)),
+            CharacterStatus.DEAD: ("已阵亡", (186, 62, 62)),
+        }
+        st_label, st_color = status_map[character.status]
+        st_box = draw.textbbox((0, 0), st_label, font=f_badge)
+        sw = st_box[2] - st_box[0] + 26
+        draw.rounded_rectangle(
+            (width - pad - 24 - sw, y + 20, width - pad - 24, y + 50),
+            radius=10,
+            fill=st_color,
+        )
+        draw.text((width - pad - 24 - sw + 13, y + 25), st_label, fill=(255, 255, 255), font=f_badge)
+
+        # 姓名与副标题
+        draw.text((pad + 38, y + 60), character.name, fill=theme.text_primary, font=f_title)
+        subtitle = (
+            f"{character.race}  ·  {character.occupation}  ·  {character.age}岁"
+            f"  ｜  {rule_system_label(character.rule_system)}"
+        )
+        draw.text((pad + 38, y + 112), subtitle, fill=theme.text_secondary, font=f_sub)
+        y += header_h + gap
+
+        # ---------------- 2. 核心状态进度条 ----------------
+        draw.rounded_rectangle(
+            (pad, y, width - pad, y + bars_h),
+            radius=18,
+            fill=theme.panel,
+            outline=theme.border,
+            width=1,
+        )
+        col_gap = 28
+        if character.rule_system == RuleSystem.COC7_LITE:
+            bars: list[tuple[str, int, int, tuple[int, int, int]]] = [
+                ("体力 HP", character.hp, character.hp_max, theme.hp_color),
+                ("理智 SAN", character.san, character.san_max, theme.san_color),
+                ("魔法 MP", character.mp, character.mp_max, theme.mp_color),
+                ("幸运 LUCK", character.luck, 99, theme.accent),
+            ]
+        elif character.rule_system == RuleSystem.DND5E_LITE:
+            bars = [
+                ("生命 HP", character.hp, character.hp_max, theme.hp_color),
+                ("护甲 AC", character.ac, 22, theme.san_color),
+                ("精力 MP", character.mp, character.mp_max, theme.mp_color),
+            ]
+        else:
+            bars = [
+                ("体力", character.hp, character.hp_max, theme.hp_color),
+                ("精神", character.san, character.san_max, theme.san_color),
+                ("灵感点", character.luck, 6, theme.accent),
+            ]
+
+        bar_w = (inner_w - 48 - col_gap * (len(bars) - 1)) // len(bars)
+        for idx, (label, cur_v, max_v, color) in enumerate(bars):
+            bx = pad + 24 + idx * (bar_w + col_gap)
+            self._draw_progress_bar(
+                draw, bx, y + 34, bar_w, label, cur_v, max_v, color, theme, f_sub, f_sub
+            )
+        y += bars_h + gap
+
+        # ---------------- 3. 基础属性矩阵 ----------------
+        if attrs_h:
+            draw.rounded_rectangle(
+                (pad, y, width - pad, y + attrs_h),
+                radius=18,
+                fill=theme.panel,
+                outline=theme.border,
+                width=1,
+            )
+            draw.text((pad + 24, y + 16), "基础属性", fill=theme.accent, font=f_section)
+            cell_gap = 14
+            cell_w = (inner_w - 48 - cell_gap * (attr_cols - 1)) // attr_cols
+            cell_h = 78
+            for idx, (k, v) in enumerate(attr_items):
+                row_i = idx // attr_cols
+                col_i = idx % attr_cols
+                cx = pad + 24 + col_i * (cell_w + cell_gap)
+                cy = y + 54 + row_i * (cell_h + 14)
+                draw.rounded_rectangle(
+                    (cx, cy, cx + cell_w, cy + cell_h),
+                    radius=12,
+                    fill=theme.panel_alt,
+                    outline=theme.border,
+                    width=1,
+                )
+                k_box = draw.textbbox((0, 0), k, font=f_stat_name)
+                draw.text(
+                    (cx + (cell_w - (k_box[2] - k_box[0])) // 2, cy + 10),
+                    k,
+                    fill=theme.text_secondary,
+                    font=f_stat_name,
+                )
+                if character.rule_system == RuleSystem.DND5E_LITE:
+                    val_str = f"{v} ({dnd_ability_modifier(v):+d})"
+                elif character.rule_system == RuleSystem.FREEFORM:
+                    val_str = f"{v:+d}"
+                else:
+                    val_str = str(v)
+                v_box = draw.textbbox((0, 0), val_str, font=f_stat_val)
+                draw.text(
+                    (cx + (cell_w - (v_box[2] - v_box[0])) // 2, cy + 34),
+                    val_str,
+                    fill=theme.text_primary,
+                    font=f_stat_val,
+                )
+            y += attrs_h + gap
+
+        # ---------------- 4. 核心技能 / 专长 ----------------
+        if skills_h:
+            draw.rounded_rectangle(
+                (pad, y, width - pad, y + skills_h),
+                radius=18,
+                fill=theme.panel,
+                outline=theme.border,
+                width=1,
+            )
+            draw.text((pad + 24, y + 16), "核心技能与专长", fill=theme.accent, font=f_section)
+            sk_col_w = (inner_w - 48 - 28) // 2
+            for idx, (sk_name, sk_val) in enumerate(top_skills):
+                col_i = idx % 2
+                row_i = idx // 2
+                sx = pad + 24 + col_i * (sk_col_w + 28)
+                sy = y + 56 + row_i * 42
+                draw.rounded_rectangle(
+                    (sx, sy, sx + sk_col_w, sy + 32),
+                    radius=8,
+                    fill=theme.panel_alt,
+                )
+                draw.text((sx + 14, sy + 5), sk_name, fill=theme.text_primary, font=f_body)
+                v_str = (
+                    f"{sk_val}%"
+                    if character.rule_system == RuleSystem.COC7_LITE
+                    else f"{sk_val:+d}"
+                )
+                v_color = (
+                    theme.accent
+                    if (
+                        (character.rule_system == RuleSystem.COC7_LITE and sk_val >= 50)
+                        or (character.rule_system != RuleSystem.COC7_LITE and sk_val >= 2)
+                    )
+                    else theme.text_secondary
+                )
+                vb = draw.textbbox((0, 0), v_str, font=f_body)
+                draw.text((sx + sk_col_w - 14 - (vb[2] - vb[0]), sy + 5), v_str, fill=v_color, font=f_body)
+            y += skills_h + gap
+
+        # ---------------- 5. 背包、特质与异常状态 ----------------
+        draw.rounded_rectangle(
+            (pad, y, width - pad, y + tags_h),
+            radius=18,
+            fill=theme.panel,
+            outline=theme.border,
+            width=1,
+        )
+        draw.text((pad + 24, y + 16), "行囊与状态标签", fill=theme.accent, font=f_section)
+        ty = y + 54
+        if character.inventory:
+            draw.text((pad + 24, ty), "随身物品", fill=theme.text_secondary, font=f_small)
+            ty += 26
+            ty += self._draw_pills(
+                draw, pad + 24, ty, inner_w - 48, character.inventory,
+                theme.panel_alt, theme.border, theme.text_primary, f_small
+            ) + 14
+        if character.traits:
+            draw.text((pad + 24, ty), "特质优势", fill=theme.text_secondary, font=f_small)
+            ty += 26
+            ty += self._draw_pills(
+                draw, pad + 24, ty, inner_w - 48, character.traits,
+                theme.accent_soft, theme.accent, theme.text_primary, f_small
+            ) + 14
+        if character.flaws or character.conditions:
+            warn_items = [f"弱点·{x}" for x in character.flaws] + [
+                f"状态·{x}" for x in character.conditions
+            ]
+            draw.text((pad + 24, ty), "弱点与异常", fill=theme.text_secondary, font=f_small)
+            ty += 26
+            self._draw_pills(
+                draw, pad + 24, ty, inner_w - 48, warn_items,
+                (92, 38, 42), (196, 86, 86), (255, 226, 226), f_small
+            )
+        y += tags_h + gap
+
+        # ---------------- 6. 性格与背景档案 ----------------
+        draw.rounded_rectangle(
+            (pad, y, width - pad, y + bio_h),
+            radius=18,
+            fill=theme.panel,
+            outline=theme.border,
+            width=1,
+        )
+        draw.text((pad + 24, y + 16), "主角档案与心智备注", fill=theme.accent, font=f_section)
+        by = y + 54
+        for line in personality_lines:
+            draw.text((pad + 24, by), line, fill=theme.text_primary, font=f_body)
+            by += 30
+        for line in background_lines:
+            draw.text((pad + 24, by), line, fill=theme.text_secondary, font=f_body)
+            by += 30
+        y += bio_h
+
+        # ---------------- 7. 底部水印 ----------------
+        footer_text = "WHISPER TRPG · 脑内低语第一视角跑团系统"
+        fb = draw.textbbox((0, 0), footer_text, font=f_small)
+        draw.text(
+            ((width - (fb[2] - fb[0])) // 2, y + 16),
+            footer_text,
+            fill=theme.text_secondary,
+            font=f_small,
+        )
+
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        safe_id = character.id if character.id is not None else "draft"
+        out_path = self._output_dir / f"{filename_prefix}_{safe_id}.png"
+        img.save(out_path, format="PNG", optimize=True)
+        return out_path

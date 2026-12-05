@@ -1,0 +1,414 @@
+"""astrbot_plugin_whisper_trpg 核心模块与端到端流程单元测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from astrbot_plugin_whisper_trpg.card_renderer import CharacterCardRenderer
+from astrbot_plugin_whisper_trpg.dice import perform_check, roll_expression
+from astrbot_plugin_whisper_trpg.llm_client import TrpgLlmService, extract_json_object
+from astrbot_plugin_whisper_trpg.models import (
+    CampaignPhase,
+    CharacterStatus,
+    CheckOutcome,
+    CheckRequest,
+    RuleSystem,
+    StatePatch,
+    WorldState,
+)
+from astrbot_plugin_whisper_trpg.orchestrator import (
+    OrchestratorConfig,
+    ReplyPayload,
+    TrpgOrchestrator,
+)
+from astrbot_plugin_whisper_trpg.rules import (
+    apply_state_patch,
+    generate_random_character,
+    parse_rule_system,
+    sanitize_custom_character,
+)
+from astrbot_plugin_whisper_trpg.scenarios import ScenarioRepository
+from astrbot_plugin_whisper_trpg.storage import TrpgStorage
+
+_PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+
+class FakeLlmBackend:
+    """可编排返回值的 Mock LLM 后端。"""
+
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, str]] = []
+
+    async def complete(
+        self,
+        *,
+        role: str,
+        umo: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        self.calls.append(
+            {
+                "role": role,
+                "umo": umo,
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+            }
+        )
+        if not self._responses:
+            return "{}"
+        return self._responses.pop(0)
+
+
+class FakeMessenger:
+    """记录主动推送消息的 Mock Messenger。"""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, ReplyPayload]] = []
+
+    async def send(self, group_umo: str, payload: ReplyPayload) -> None:
+        self.sent.append((group_umo, payload))
+
+
+def test_dice_expression_and_multi_rule_checks() -> None:
+    """验证骰子表达式解析与三套规则检定均可稳定执行。"""
+    rolls, mod, total = roll_expression("3d6+2")
+    assert len(rolls) == 3
+    assert mod == 2
+    assert total == sum(rolls) + 2
+
+    coc_char = generate_random_character("g1", RuleSystem.COC7_LITE)
+    coc_res = perform_check(coc_char, CheckRequest(skill_or_stat="侦查", difficulty="hard", bonus_penalty=1))
+    assert 1 <= coc_res.total <= 100
+    assert len(coc_res.rolls) == 2
+    assert coc_res.outcome in set(CheckOutcome)
+
+    dnd_char = generate_random_character("g1", RuleSystem.DND5E_LITE)
+    dnd_res = perform_check(dnd_char, CheckRequest(skill_or_stat="察觉", dc=14, bonus_penalty=-1))
+    assert len(dnd_res.rolls) == 2
+    assert dnd_res.target == 14
+
+    free_char = generate_random_character("g1", RuleSystem.FREEFORM)
+    free_res = perform_check(free_char, CheckRequest(skill_or_stat=free_char.traits[0], difficulty="normal"))
+    assert len(free_res.rolls) == 2
+    assert free_res.outcome in set(CheckOutcome)
+
+
+def test_sanitize_custom_character_prevents_overpowered_stats() -> None:
+    """验证自然语言定制车卡的防超模边界校验。"""
+    overpowered = {
+        "name": "龙傲天",
+        "occupation": "全知者",
+        "attributes": {
+            "STR": 999,
+            "CON": 999,
+            "DEX": 999,
+            "APP": 999,
+            "POW": 999,
+            "SIZ": 999,
+            "INT": 999,
+            "EDU": 999,
+        },
+        "skills": {"侦查": 999, "格斗": 500},
+        "inventory": ["神剑", "圣盾", "A", "B", "C", "D", "E", "F"],
+    }
+    sheet = sanitize_custom_character("g1", RuleSystem.COC7_LITE, overpowered)
+    assert sum(sheet.attributes.values()) <= 480
+    assert all(30 <= v <= 80 for v in sheet.attributes.values())
+    assert sheet.skills["侦查"] <= 75
+    assert len(sheet.inventory) <= 6
+
+
+def test_state_patch_clamping_and_inventory_guard() -> None:
+    """验证状态补丁会限制单回合异常数值并校验背包存在性。"""
+    char = generate_random_character("g1", RuleSystem.COC7_LITE)
+    char.hp = char.hp_max = 12
+    char.san = 50
+    char.inventory = ["旧怀表"]
+    world = WorldState()
+
+    patch = StatePatch(
+        hp_delta=-999,
+        san_delta=-50,
+        add_items=["黄铜钥匙"],
+        remove_items=["不存在的物品", "旧怀表"],
+        add_clues=["门厅泥脚印"],
+        scene_location="二楼齿轮间",
+    )
+    changes = apply_state_patch(char, world, patch)
+    # 单回合扣血最多 -10（12 -> 2），不会被离谱数字直接秒杀
+    assert char.hp == 2
+    assert char.san == 35
+    assert "黄铜钥匙" in char.inventory
+    assert "旧怀表" not in char.inventory
+    assert "门厅泥脚印" in world.clues
+    assert world.scene_location == "二楼齿轮间"
+    assert len(changes) >= 4
+
+
+def test_extract_json_object_robustness() -> None:
+    """验证 JSON 提取器能处理 markdown code fence 和前后杂文本。"""
+    noisy = '好的，这是判定结果：\n```json\n{"need_check": true, "reason": "侦查暗门"}\n```\n祝好运！'
+    parsed = extract_json_object(noisy)
+    assert parsed == {"need_check": True, "reason": "侦查暗门"}
+    assert parse_rule_system("克苏鲁") == RuleSystem.COC7_LITE
+    assert parse_rule_system("西幻") == RuleSystem.DND5E_LITE
+    assert parse_rule_system("自由") == RuleSystem.FREEFORM
+
+
+def test_pillow_character_card_renderer(tmp_path: Path) -> None:
+    """验证三套规则体系的 Pillow 角色卡图片渲染均可正常产出 PNG。"""
+    renderer = CharacterCardRenderer(output_dir=tmp_path)
+    for rule in (RuleSystem.COC7_LITE, RuleSystem.DND5E_LITE, RuleSystem.FREEFORM):
+        char = generate_random_character("g_render", rule)
+        char.id = 1
+        char.conditions = ["轻度耳鸣"]
+        out_path = renderer.render(char, filename_prefix=f"card_{rule.value}")
+        # macOS / 容器具备中文字体时应成功渲染出非空 PNG
+        if out_path is not None:
+            assert out_path.is_file()
+            assert out_path.stat().st_size > 10_000
+
+
+def test_builtin_scenarios_load() -> None:
+    """验证内置 YAML 模组可正确加载与检索。"""
+    repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
+    items = repo.list_scenarios()
+    assert len(items) >= 2
+    bell = repo.find_scenario("午夜钟楼")
+    assert bell is not None
+    assert bell.slug == "midnight_belltower"
+    assert "core_truth" in bell.secret_outline
+
+
+@pytest.mark.asyncio
+async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
+    """端到端测试：绑定 -> 随机车卡 -> 确认 -> 开团 -> 群友低语 -> 倒计时双引擎检定结算 -> 回溯 -> 战报。"""
+    storage = TrpgStorage(tmp_path / "test.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 1. Bot POV 整合群友低语
+            json.dumps(
+                {
+                    "monologue": "脑子里吵翻了，张三喊我撬忏悔室，李四叫我先看脚印。行吧，我先拿手电扫一遍忏悔室门缝！",
+                    "action": "举起强光手电仔细侦查忏悔室的门缝与地面脚印",
+                },
+                ensure_ascii=False,
+            ),
+            # 2. DM 阶段 1：要求侦查检定
+            json.dumps(
+                {
+                    "need_check": True,
+                    "check_request": {
+                        "skill_or_stat": "侦查",
+                        "difficulty": "regular",
+                        "reason": "在昏暗的忏悔室里发现隐蔽的暗格与剪报",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # 3. DM 阶段 2：基于真随机检定结果演绎剧情并更新状态
+            json.dumps(
+                {
+                    "narration": "手电光束顺着木板缝隙刺入，你在忏悔室跪垫下方摸到了一块松动的木板，里面藏着泛黄的剪报与半枚带血黄铜钥匙。",
+                    "state_patch": {
+                        "hp_delta": 0,
+                        "san_delta": -2,
+                        "add_items": ["半枚黄铜钥匙"],
+                        "add_clues": ["1996年钟楼大火剪报"],
+                        "scene_title": "忏悔室的秘密",
+                        "scene_location": "圣奥古斯丁旧钟楼 · 忏悔室",
+                        "time_label": "暴雨夜 · 23:22",
+                        "suggested_actions": [
+                            "立刻携带钥匙沿石梯上二楼齿轮间",
+                            "细读剪报上关于钟表匠的段落",
+                            "留在门厅监听头顶齿轮声的变化",
+                        ],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # 4. 战报生成
+            "这是一场跌宕起伏的钟楼调查，张三与李四的脑内争吵意外救了主角一命。",
+        ]
+    )
+    messenger = FakeMessenger()
+    renderer = CharacterCardRenderer(output_dir=tmp_path / "renders")
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=renderer,
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            whisper_collect_seconds=1,
+            max_whispers_per_turn=5,
+            enable_card_image=True,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:10086"
+
+    try:
+        # 1. 绑定群聊
+        bind_res = await orchestrator.bind_group(umo, "admin_1")
+        assert "已绑定" in bind_res.text
+
+        # 2. 随机车卡 + 确认
+        char_res = await orchestrator.create_random_character(umo, "coc")
+        assert "随机车卡完成" in char_res.text
+        confirm_res = await orchestrator.confirm_character(umo)
+        assert "主角档案已锁定" in confirm_res.text
+
+        # 3. 开团（使用内置模组）
+        start_res = await orchestrator.start_campaign(umo, "午夜钟楼")
+        assert "午夜钟楼的第七声" in start_res.text
+        assert await orchestrator.can_capture_whisper(umo)
+
+        # 4. 两位群友先后发送脑内低语，等待 1 秒倒计时自动触发双引擎结算
+        w1 = await orchestrator.submit_whisper(umo, "u1", "张三", "直接去撬忏悔室！")
+        assert w1 is not None and "脑海里响起了" in w1.text
+        w2 = await orchestrator.submit_whisper(umo, "u2", "李四", "先打手电看脚印别莽！")
+        assert w2 is not None and "当前共 2 条声音" in w2.text
+
+        await asyncio.sleep(1.3)
+
+        # 应依次主动推送：Bot POV 独白 -> 骰点播报 -> DM 场景演绎
+        assert len(messenger.sent) == 3
+        assert "第一视角" in messenger.sent[0][1].text
+        assert "检定骰点结算" in messenger.sent[1][1].text
+        assert "第 1 回合" in messenger.sent[2][1].text
+        assert "半枚黄铜钥匙" in messenger.sent[2][1].text
+
+        # 校验持久化状态
+        campaign = await storage.get_active_campaign(umo)
+        assert campaign is not None
+        assert campaign.turn_count == 1
+        assert campaign.phase == CampaignPhase.WAITING_WHISPERS
+        assert "1996年钟楼大火剪报" in campaign.world_state.clues
+
+        active_char = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+        assert active_char is not None
+        assert "半枚黄铜钥匙" in active_char.inventory
+
+        # 验证调用角色隔离（1次 pov + 2次 dm）
+        assert [c["role"] for c in backend.calls] == ["pov", "dm", "dm"]
+
+        # 5. 测试回溯功能
+        rb_res = await orchestrator.rollback_last_turn(umo)
+        assert "已回溯至第 0 回合" in rb_res.text
+        campaign_after = await storage.get_active_campaign(umo)
+        assert campaign_after is not None and campaign_after.turn_count == 0
+        char_after = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+        assert char_after is not None and "半枚黄铜钥匙" not in char_after.inventory
+
+        # 6. 测试战报与结团
+        end_res = await orchestrator.end_campaign(umo)
+        assert "跑团已结团" in end_res.text
+        assert await storage.get_active_campaign(umo) is None
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_wizard_dm_only_summary_and_error_recovery(tmp_path: Path) -> None:
+    """测试 3 步向导车卡、dm_only 模式、滚动摘要压缩与 LLM 异常自愈。"""
+
+    class FlakyBackend(FakeLlmBackend):
+        def __init__(self, responses: list[str]) -> None:
+            super().__init__(responses)
+            self.fail_once = True
+
+        async def complete(
+            self, *, role: str, umo: str, system_prompt: str, user_prompt: str
+        ) -> str:
+            if self.fail_once:
+                self.fail_once = False
+                raise TimeoutError("模拟模型超时")
+            return await super().complete(
+                role=role, umo=umo, system_prompt=system_prompt, user_prompt=user_prompt
+            )
+
+    storage = TrpgStorage(tmp_path / "wizard.db")
+    backend = FlakyBackend(
+        responses=[
+            # 第 1 回合（无需检定）
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你推开沉重的木门，海风裹挟着咸腥扑面而来。",
+                    "state_patch": {"scene_title": "中殿入口"},
+                },
+                ensure_ascii=False,
+            ),
+            # 第 2 回合（触发滚动摘要）
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你在石柱底座发现了古老的铭文。",
+                    "state_patch": {"add_clues": ["潮汐铭文"]},
+                },
+                ensure_ascii=False,
+            ),
+            # 滚动摘要输出
+            "主角进入沉没礼拜堂并在石柱底座发现了潮汐铭文。",
+        ]
+    )
+    messenger = FakeMessenger()
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            whisper_collect_seconds=30,
+            summary_interval_turns=2,
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:20001"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        # 3 步交互向导车卡
+        s1 = await orchestrator.start_wizard(umo)
+        assert "第 1 步" in s1.text
+        s2 = await orchestrator.handle_wizard_answer(umo, "dnd")
+        assert "第 2 步" in s2.text
+        s3 = await orchestrator.handle_wizard_answer(umo, "艾琳 游荡者 贪财但讲义气")
+        assert "第 3 步" in s3.text
+        s4 = await orchestrator.handle_wizard_answer(umo, "自动")
+        assert "向导车卡完成" in s4.text
+        await orchestrator.confirm_character(umo)
+
+        # 开团（自动匹配 DND 模组沉没礼拜堂）
+        opened = await orchestrator.start_campaign(umo)
+        assert "沉没礼拜堂的回声" in opened.text
+
+        # 第 1 次结算触发超时异常，验证状态机恢复且保留低语
+        await orchestrator.submit_whisper(umo, "u1", "玩家甲", "推开中殿大门")
+        await orchestrator.trigger_resolve_now(umo)
+        assert any("守秘人信号受到未知干扰" in m[1].text for m in messenger.sent)
+        c_mid = await storage.get_active_campaign(umo)
+        assert c_mid is not None and c_mid.phase == CampaignPhase.WAITING_WHISPERS
+
+        # 重试立即行动成功（第 1 回合）
+        await orchestrator.trigger_resolve_now(umo)
+        c1 = await storage.get_active_campaign(umo)
+        assert c1 is not None and c1.turn_count == 1
+
+        # 第 2 回合完成后自动触发滚动摘要压缩
+        await orchestrator.submit_whisper(umo, "u1", "玩家甲", "检查石柱铭文")
+        await orchestrator.trigger_resolve_now(umo)
+        c2 = await storage.get_active_campaign(umo)
+        assert c2 is not None and c2.turn_count == 2
+        assert "潮汐铭文" in c2.story_summary
+    finally:
+        await orchestrator.shutdown()

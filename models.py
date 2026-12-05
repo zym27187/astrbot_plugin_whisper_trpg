@@ -1,0 +1,485 @@
+"""脑内低语（Whisper TRPG）核心领域数据模型。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+
+def utc_now_iso() -> str:
+    """返回 UTC ISO8601 时间戳字符串。"""
+    return datetime.now(UTC).isoformat()
+
+
+class RuleSystem(StrEnum):
+    """内置跑团规则体系枚举。"""
+
+    COC7_LITE = "coc7_lite"
+    FREEFORM = "freeform"
+    DND5E_LITE = "dnd5e_lite"
+
+
+class CampaignPhase(StrEnum):
+    """跑团会话状态机阶段枚举。"""
+
+    IDLE = "idle"
+    CHAR_CREATING = "char_creating"
+    READY = "ready"
+    WAITING_WHISPERS = "waiting_whispers"
+    COLLECTING = "collecting"
+    RESOLVING = "resolving"
+    PAUSED = "paused"
+    ENDED = "ended"
+
+
+class CharacterStatus(StrEnum):
+    """角色卡生命周期状态。"""
+
+    DRAFT = "draft"
+    ACTIVE = "active"
+    ARCHIVED = "archived"
+    DEAD = "dead"
+
+
+class CheckOutcome(StrEnum):
+    """检定结果等级。"""
+
+    CRITICAL_SUCCESS = "critical_success"
+    EXTREME_SUCCESS = "extreme_success"
+    HARD_SUCCESS = "hard_success"
+    SUCCESS = "success"
+    PARTIAL_SUCCESS = "partial_success"
+    FAILURE = "failure"
+    FUMBLE = "fumble"
+
+    @property
+    def label_zh(self) -> str:
+        """返回中文检定等级名称。"""
+        mapping = {
+            CheckOutcome.CRITICAL_SUCCESS: "大成功",
+            CheckOutcome.EXTREME_SUCCESS: "极难成功",
+            CheckOutcome.HARD_SUCCESS: "困难成功",
+            CheckOutcome.SUCCESS: "成功",
+            CheckOutcome.PARTIAL_SUCCESS: "部分成功（带代价）",
+            CheckOutcome.FAILURE: "失败",
+            CheckOutcome.FUMBLE: "大失败",
+        }
+        return mapping[self]
+
+
+@dataclass
+class CharacterSheet:
+    """主角角色卡模型，兼容多规则体系。"""
+
+    id: int | None = None
+    group_umo: str = ""
+    rule_system: RuleSystem = RuleSystem.COC7_LITE
+    status: CharacterStatus = CharacterStatus.DRAFT
+    name: str = "无名调查员"
+    occupation: str = "自由调查员"
+    race: str = "人类"
+    age: int = 24
+    personality: str = "谨慎、爱吐槽、容易被脑内杂音带偏"
+    background: str = ""
+    hp: int = 12
+    hp_max: int = 12
+    san: int = 60
+    san_max: int = 99
+    mp: int = 12
+    mp_max: int = 12
+    luck: int = 50
+    ac: int = 12
+    attributes: dict[str, int] = field(default_factory=dict)
+    skills: dict[str, int] = field(default_factory=dict)
+    traits: list[str] = field(default_factory=list)
+    flaws: list[str] = field(default_factory=list)
+    inventory: list[str] = field(default_factory=list)
+    conditions: list[str] = field(default_factory=list)
+    reroll_count: int = 0
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为可存入 JSON 的字典。"""
+        return {
+            "id": self.id,
+            "group_umo": self.group_umo,
+            "rule_system": self.rule_system.value,
+            "status": self.status.value,
+            "name": self.name,
+            "occupation": self.occupation,
+            "race": self.race,
+            "age": self.age,
+            "personality": self.personality,
+            "background": self.background,
+            "hp": self.hp,
+            "hp_max": self.hp_max,
+            "san": self.san,
+            "san_max": self.san_max,
+            "mp": self.mp,
+            "mp_max": self.mp_max,
+            "luck": self.luck,
+            "ac": self.ac,
+            "attributes": dict(self.attributes),
+            "skills": dict(self.skills),
+            "traits": list(self.traits),
+            "flaws": list(self.flaws),
+            "inventory": list(self.inventory),
+            "conditions": list(self.conditions),
+            "reroll_count": self.reroll_count,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CharacterSheet:
+        """从字典反序列化角色卡。"""
+        return cls(
+            id=data.get("id"),
+            group_umo=str(data.get("group_umo", "")),
+            rule_system=RuleSystem(data.get("rule_system", RuleSystem.COC7_LITE.value)),
+            status=CharacterStatus(data.get("status", CharacterStatus.DRAFT.value)),
+            name=str(data.get("name", "无名调查员")),
+            occupation=str(data.get("occupation", "自由调查员")),
+            race=str(data.get("race", "人类")),
+            age=int(data.get("age", 24)),
+            personality=str(data.get("personality", "")),
+            background=str(data.get("background", "")),
+            hp=int(data.get("hp", 10)),
+            hp_max=int(data.get("hp_max", 10)),
+            san=int(data.get("san", 50)),
+            san_max=int(data.get("san_max", 99)),
+            mp=int(data.get("mp", 10)),
+            mp_max=int(data.get("mp_max", 10)),
+            luck=int(data.get("luck", 50)),
+            ac=int(data.get("ac", 12)),
+            attributes={str(k): int(v) for k, v in dict(data.get("attributes", {})).items()},
+            skills={str(k): int(v) for k, v in dict(data.get("skills", {})).items()},
+            traits=[str(x) for x in list(data.get("traits", []))],
+            flaws=[str(x) for x in list(data.get("flaws", []))],
+            inventory=[str(x) for x in list(data.get("inventory", []))],
+            conditions=[str(x) for x in list(data.get("conditions", []))],
+            reroll_count=int(data.get("reroll_count", 0)),
+            created_at=str(data.get("created_at", utc_now_iso())),
+            updated_at=str(data.get("updated_at", utc_now_iso())),
+        )
+
+    @property
+    def mental_state_hint(self) -> str:
+        """根据当前理智/体力返回供 POV LLM 参考的精神状态描述。"""
+        if self.hp <= 0:
+            return "濒死重伤，意识模糊，急需自救或撤离"
+        if self.rule_system == RuleSystem.COC7_LITE:
+            if self.san <= 20:
+                return "理智濒临崩溃，极度多疑且容易被脑内激进、荒诞的低语蛊惑"
+            if self.san <= 40:
+                return "精神紧绷、神经质，对脑内奇怪的建议抵抗力下降"
+        elif self.rule_system == RuleSystem.FREEFORM:
+            if self.san <= 2:
+                return "心神动摇，容易做出冲动或偏执的判断"
+        if self.hp <= max(2, self.hp_max // 3):
+            return "身负重伤，行动偏谨慎但肾上腺素飙升"
+        return "神智尚且清醒，能理性权衡脑内参谋团的建议"
+
+
+@dataclass
+class WhisperMessage:
+    """群友发送的一条脑内低语。"""
+
+    user_id: str
+    user_name: str
+    content: str
+    created_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "user_id": self.user_id,
+            "user_name": self.user_name,
+            "content": self.content,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WhisperMessage:
+        """从字典反序列化。"""
+        return cls(
+            user_id=str(data.get("user_id", "")),
+            user_name=str(data.get("user_name", "匿名群友")),
+            content=str(data.get("content", "")),
+            created_at=str(data.get("created_at", utc_now_iso())),
+        )
+
+
+@dataclass
+class CheckRequest:
+    """DM 提出的检定请求。"""
+
+    skill_or_stat: str
+    difficulty: str = "regular"  # COC: regular/hard/extreme; DND: DC数字字符串或数值; Freeform: normal/hard/easy
+    dc: int | None = None
+    modifier: int = 0
+    bonus_penalty: int = 0  # >0 奖励骰/优势, <0 惩罚骰/劣势
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "skill_or_stat": self.skill_or_stat,
+            "difficulty": self.difficulty,
+            "dc": self.dc,
+            "modifier": self.modifier,
+            "bonus_penalty": self.bonus_penalty,
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CheckRequest:
+        """从字典反序列化。"""
+        dc_val = data.get("dc")
+        return cls(
+            skill_or_stat=str(data.get("skill_or_stat", "")),
+            difficulty=str(data.get("difficulty", "regular")),
+            dc=int(dc_val) if dc_val is not None and str(dc_val).strip() != "" else None,
+            modifier=int(data.get("modifier", 0)),
+            bonus_penalty=int(data.get("bonus_penalty", 0)),
+            reason=str(data.get("reason", "")),
+        )
+
+
+@dataclass
+class DiceResult:
+    """引擎真随机掷骰与判定结果。"""
+
+    rule_system: RuleSystem
+    skill_or_stat: str
+    expression: str
+    rolls: list[int]
+    total: int
+    target: int
+    outcome: CheckOutcome
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "rule_system": self.rule_system.value,
+            "skill_or_stat": self.skill_or_stat,
+            "expression": self.expression,
+            "rolls": list(self.rolls),
+            "total": self.total,
+            "target": self.target,
+            "outcome": self.outcome.value,
+            "detail": self.detail,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DiceResult:
+        """从字典反序列化。"""
+        return cls(
+            rule_system=RuleSystem(data.get("rule_system", RuleSystem.COC7_LITE.value)),
+            skill_or_stat=str(data.get("skill_or_stat", "")),
+            expression=str(data.get("expression", "")),
+            rolls=[int(r) for r in list(data.get("rolls", []))],
+            total=int(data.get("total", 0)),
+            target=int(data.get("target", 0)),
+            outcome=CheckOutcome(data.get("outcome", CheckOutcome.FAILURE.value)),
+            detail=str(data.get("detail", "")),
+        )
+
+
+@dataclass
+class StatePatch:
+    """DM 输出的结构化状态变更补丁。"""
+
+    hp_delta: int = 0
+    san_delta: int = 0
+    mp_delta: int = 0
+    add_items: list[str] = field(default_factory=list)
+    remove_items: list[str] = field(default_factory=list)
+    add_conditions: list[str] = field(default_factory=list)
+    remove_conditions: list[str] = field(default_factory=list)
+    add_clues: list[str] = field(default_factory=list)
+    scene_title: str | None = None
+    scene_location: str | None = None
+    time_label: str | None = None
+    npc_updates: dict[str, str] = field(default_factory=dict)
+    suggested_actions: list[str] = field(default_factory=list)
+    campaign_ended: bool = False
+    ending_type: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "hp_delta": self.hp_delta,
+            "san_delta": self.san_delta,
+            "mp_delta": self.mp_delta,
+            "add_items": list(self.add_items),
+            "remove_items": list(self.remove_items),
+            "add_conditions": list(self.add_conditions),
+            "remove_conditions": list(self.remove_conditions),
+            "add_clues": list(self.add_clues),
+            "scene_title": self.scene_title,
+            "scene_location": self.scene_location,
+            "time_label": self.time_label,
+            "npc_updates": dict(self.npc_updates),
+            "suggested_actions": list(self.suggested_actions),
+            "campaign_ended": self.campaign_ended,
+            "ending_type": self.ending_type,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> StatePatch:
+        """从字典安全构造状态补丁，容忍缺失字段与类型抖动。"""
+        if not isinstance(data, dict):
+            return cls()
+
+        def _safe_int(val: Any) -> int:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return 0
+
+        def _safe_str_list(val: Any) -> list[str]:
+            if isinstance(val, list):
+                return [str(x).strip() for x in val if str(x).strip()]
+            return []
+
+        npc_raw = data.get("npc_updates")
+        npc_updates = (
+            {str(k).strip(): str(v).strip() for k, v in npc_raw.items() if str(k).strip()}
+            if isinstance(npc_raw, dict)
+            else {}
+        )
+        return cls(
+            hp_delta=_safe_int(data.get("hp_delta", 0)),
+            san_delta=_safe_int(data.get("san_delta", 0)),
+            mp_delta=_safe_int(data.get("mp_delta", 0)),
+            add_items=_safe_str_list(data.get("add_items")),
+            remove_items=_safe_str_list(data.get("remove_items")),
+            add_conditions=_safe_str_list(data.get("add_conditions")),
+            remove_conditions=_safe_str_list(data.get("remove_conditions")),
+            add_clues=_safe_str_list(data.get("add_clues")),
+            scene_title=(
+                str(data["scene_title"]).strip() if data.get("scene_title") else None
+            ),
+            scene_location=(
+                str(data["scene_location"]).strip() if data.get("scene_location") else None
+            ),
+            time_label=(
+                str(data["time_label"]).strip() if data.get("time_label") else None
+            ),
+            npc_updates=npc_updates,
+            suggested_actions=_safe_str_list(data.get("suggested_actions"))[:3],
+            campaign_ended=bool(data.get("campaign_ended", False)),
+            ending_type=str(data.get("ending_type", "")).strip(),
+        )
+
+
+@dataclass
+class WorldState:
+    """当前团的公开世界快照（玩家可见信息）。"""
+
+    scene_title: str = "序幕"
+    scene_location: str = "未知之地"
+    time_label: str = "第 1 天 · 深夜"
+    current_narration: str = ""
+    clues: list[str] = field(default_factory=list)
+    npcs: dict[str, str] = field(default_factory=dict)
+    suggested_actions: list[str] = field(default_factory=list)
+    ending_summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "scene_title": self.scene_title,
+            "scene_location": self.scene_location,
+            "time_label": self.time_label,
+            "current_narration": self.current_narration,
+            "clues": list(self.clues),
+            "npcs": dict(self.npcs),
+            "suggested_actions": list(self.suggested_actions),
+            "ending_summary": self.ending_summary,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> WorldState:
+        """从字典反序列化世界状态。"""
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            scene_title=str(data.get("scene_title", "序幕")),
+            scene_location=str(data.get("scene_location", "未知之地")),
+            time_label=str(data.get("time_label", "第 1 天 · 深夜")),
+            current_narration=str(data.get("current_narration", "")),
+            clues=[str(x) for x in list(data.get("clues", []))],
+            npcs={str(k): str(v) for k, v in dict(data.get("npcs", {})).items()},
+            suggested_actions=[str(x) for x in list(data.get("suggested_actions", []))],
+            ending_summary=str(data.get("ending_summary", "")),
+        )
+
+
+@dataclass
+class CampaignState:
+    """跑团会话持久状态。"""
+
+    id: int | None = None
+    group_umo: str = ""
+    character_id: int = 0
+    title: str = ""
+    rule_system: RuleSystem = RuleSystem.COC7_LITE
+    phase: CampaignPhase = CampaignPhase.IDLE
+    scenario_secret: dict[str, Any] = field(default_factory=dict)
+    world_state: WorldState = field(default_factory=WorldState)
+    story_summary: str = ""
+    turn_count: int = 0
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass
+class TurnRecord:
+    """单个回合的完整记录与回溯快照。"""
+
+    id: int | None = None
+    campaign_id: int = 0
+    turn_no: int = 0
+    whispers: list[WhisperMessage] = field(default_factory=list)
+    bot_monologue: str = ""
+    bot_decision: str = ""
+    check_request: CheckRequest | None = None
+    dice_result: DiceResult | None = None
+    dm_narration: str = ""
+    state_patch: StatePatch = field(default_factory=StatePatch)
+    pre_snapshot: dict[str, Any] = field(default_factory=dict)
+    created_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass
+class ScenarioDefinition:
+    """本地 YAML 模组定义。"""
+
+    slug: str
+    title: str
+    rule_system: RuleSystem
+    summary: str
+    opening_scene: str
+    initial_location: str
+    initial_time: str
+    suggested_actions: list[str]
+    secret_outline: dict[str, Any]
+    tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CreationWizardState:
+    """分步向导车卡的内存态会话。"""
+
+    step: int = 1
+    rule_system: RuleSystem = RuleSystem.COC7_LITE
+    name: str = ""
+    occupation: str = ""
+    personality: str = ""
+    focus_skills: list[str] = field(default_factory=list)

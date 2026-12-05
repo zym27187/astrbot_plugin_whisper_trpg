@@ -1,0 +1,605 @@
+"""多规则车卡生成、数值校验、状态补丁应用与文本卡面格式化。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .dice import dnd_ability_modifier, pick_random, roll_ndm
+from .models import (
+    CharacterSheet,
+    CharacterStatus,
+    RuleSystem,
+    StatePatch,
+    WorldState,
+    utc_now_iso,
+)
+
+# 预设随机车卡素材池（中文化、有跑团氛围）
+_COC_NAMES = (
+    "林深",
+    "沈知遥",
+    "陆明川",
+    "白露",
+    "陈默",
+    "周见微",
+    "苏晚",
+    "许清言",
+)
+_COC_OCCUPATIONS: dict[str, tuple[list[str], list[str]]] = {
+    "私家侦探": (
+        ["侦查", "心理学", "撬锁", "潜行", "图书馆使用", "话术"],
+        ["旧怀表", "万能开锁铁丝", "强光手电筒", "笔记本与钢笔"],
+    ),
+    "民俗记者": (
+        ["侦查", "图书馆使用", "话术", "聆听", "神秘学", "摄影"],
+        ["便携胶片相机", "录音笔", "旧地图册", "防风打火机"],
+    ),
+    "急诊医生": (
+        ["急救", "医学", "心理学", "侦查", "聆听", "说服"],
+        ["急救药箱", "手术剪", "镇静剂(x2)", "强光笔灯"],
+    ),
+    "古董鉴定师": (
+        ["图书馆使用", "神秘学", "侦查", "说服", "历史", "估价"],
+        ["放大镜", "白手套", "古铜吊坠", "应急照明棒"],
+    ),
+}
+_COC_BASE_SKILLS: dict[str, int] = {
+    "侦查": 25,
+    "聆听": 20,
+    "心理学": 15,
+    "图书馆使用": 20,
+    "说服": 15,
+    "话术": 15,
+    "潜行": 20,
+    "撬锁": 10,
+    "格斗": 25,
+    "闪避": 25,
+    "急救": 30,
+    "神秘学": 10,
+}
+
+_DND_RACES = ("人类", "半精灵", "矮人", "提夫林", "精灵")
+_DND_CLASSES: dict[str, tuple[int, int, list[str], list[str]]] = {
+    "游荡者": (8, 14, ["隐匿", "巧手", "察觉", "欺瞒", "调查"], ["双短剑", "盗贼工具", "皮甲", "攀爬绳"]),
+    "战士": (10, 16, ["运动", "威吓", "察觉", "生存"], ["长剑", "圆盾", "链甲衫", "火把(x3)"]),
+    "法师": (6, 12, ["奥秘", "历史", "调查", "洞悉"], ["橡木法杖", "法术书", "照明水晶", "干粮"]),
+    "牧师": (8, 15, ["医药", "洞悉", "宗教", "说服"], ["战锤", "圣徽", "鳞甲", "治疗药水"]),
+}
+
+_FREEFORM_ARCHETYPES: dict[str, tuple[list[str], list[str], list[str]]] = {
+    "倒霉夜班便利店员": (
+        ["察言观色", "随手抄家伙", "熬夜抗压"],
+        ["极度怕鬼", "钱包空空"],
+        ["防狼喷雾", "充电宝", "便利店塑料袋", "手电筒"],
+    ),
+    "废土拾荒技师": (
+        ["临场修机械", "嗅觉灵敏", "跑路飞快"],
+        ["看见古董就手痒", "社交恐惧"],
+        ["多功能扳手", "胶带卷", "荧光棒(x3)", "旧护目镜"],
+    ),
+    "半吊子除灵学徒": (
+        ["感应异常", "口胡镇场", "跑酷翻墙"],
+        ["法器经常失灵", "好奇心过剩"],
+        ["半叠符纸", "朱砂笔", "铜铃铛", "保温杯"],
+    ),
+}
+
+_PERSONALITIES = (
+    "嘴硬心软的吐槽役，嘴上喊着要跑路，腿却总往前迈",
+    "细节控兼轻度强迫症，喜欢边观察边和脑内声音抬杠",
+    "表面冷静克制，实际上理智掉一点就开始疯狂脑补",
+    "好奇心害死猫的乐天派，对危险总抱有一丝离谱的自信",
+)
+
+
+def parse_rule_system(text: str | None, default: RuleSystem = RuleSystem.COC7_LITE) -> RuleSystem:
+    """解析用户输入或配置中的规则体系名称。
+
+    Args:
+        text: 规则名称或中文别名。
+        default: 无法识别时的默认规则。
+
+    Returns:
+        规范化的 RuleSystem 枚举值。
+    """
+    if not text:
+        return default
+    raw = text.strip().lower()
+    if raw in ("coc", "coc7", "coc7_lite", "克苏鲁", "跑团"):
+        return RuleSystem.COC7_LITE
+    if raw in ("dnd", "dnd5e", "dnd5e_lite", "西幻", "龙与地下城", "奇幻"):
+        return RuleSystem.DND5E_LITE
+    if raw in ("free", "freeform", "自由", "通用", "2d6", "轻规则"):
+        return RuleSystem.FREEFORM
+    return default
+
+
+def rule_system_label(rule_system: RuleSystem) -> str:
+    """返回规则体系的中文显示名称。"""
+    labels = {
+        RuleSystem.COC7_LITE: "COC 7e 精简版 (d100)",
+        RuleSystem.DND5E_LITE: "D&D 5e 精简版 (d20)",
+        RuleSystem.FREEFORM: "通用叙事轻规则 (2d6)",
+    }
+    return labels[rule_system]
+
+
+def generate_random_character(
+    group_umo: str,
+    rule_system: RuleSystem,
+    name_hint: str = "",
+    occupation_hint: str = "",
+    reroll_count: int = 0,
+) -> CharacterSheet:
+    """真随机生成一张符合规则约束的主角角色卡草稿。
+
+    Args:
+        group_umo: 绑定群聊标识。
+        rule_system: 目标规则体系。
+        name_hint: 可选角色名。
+        occupation_hint: 可选职业/身份提示。
+        reroll_count: 当前已重投次数。
+
+    Returns:
+        新建的草稿态 CharacterSheet。
+    """
+    name = name_hint.strip() or pick_random(_COC_NAMES)
+    personality = pick_random(_PERSONALITIES)
+
+    if rule_system == RuleSystem.COC7_LITE:
+        attrs = {
+            "STR": sum(roll_ndm(3, 6)) * 5,
+            "CON": sum(roll_ndm(3, 6)) * 5,
+            "DEX": sum(roll_ndm(3, 6)) * 5,
+            "APP": sum(roll_ndm(3, 6)) * 5,
+            "POW": sum(roll_ndm(3, 6)) * 5,
+            "SIZ": (sum(roll_ndm(2, 6)) + 6) * 5,
+            "INT": (sum(roll_ndm(2, 6)) + 6) * 5,
+            "EDU": (sum(roll_ndm(2, 6)) + 6) * 5,
+        }
+        hp_max = max(8, (attrs["CON"] + attrs["SIZ"]) // 10)
+        mp_max = max(5, attrs["POW"] // 5)
+        san = max(35, min(85, attrs["POW"]))
+        luck = sum(roll_ndm(3, 6)) * 5
+
+        occ_key = occupation_hint.strip()
+        if occ_key not in _COC_OCCUPATIONS:
+            occ_key = pick_random(list(_COC_OCCUPATIONS.keys()))
+        fav_skills, items = _COC_OCCUPATIONS[occ_key]
+
+        skills = dict(_COC_BASE_SKILLS)
+        skills["闪避"] = max(20, attrs["DEX"] // 2)
+        # 按经典快速分配档位给职业技能加点（上限 75）
+        boosts = [45, 40, 35, 30, 25, 20]
+        for idx, sk in enumerate(fav_skills):
+            base = skills.get(sk, 15)
+            add = boosts[idx] if idx < len(boosts) else 20
+            skills[sk] = min(75, base + add)
+
+        return CharacterSheet(
+            group_umo=group_umo,
+            rule_system=RuleSystem.COC7_LITE,
+            status=CharacterStatus.DRAFT,
+            name=name,
+            occupation=occ_key,
+            race="人类",
+            age=20 + sum(roll_ndm(2, 6)),
+            personality=personality,
+            background=f"一名因卷入离奇委托而失眠多日的{occ_key}，最近脑海里开始回荡陌生人的议论声。",
+            hp=hp_max,
+            hp_max=hp_max,
+            san=san,
+            san_max=99,
+            mp=mp_max,
+            mp_max=mp_max,
+            luck=luck,
+            ac=10,
+            attributes=attrs,
+            skills=skills,
+            traits=[f"{occ_key}的职业直觉", "脑内杂音共鸣体"],
+            flaws=["夜间警惕过度"],
+            inventory=list(items),
+            reroll_count=reroll_count,
+        )
+
+    if rule_system == RuleSystem.DND5E_LITE:
+        # 4d6 drop lowest 生成 6 维属性
+        def _roll_stat() -> int:
+            r = sorted(roll_ndm(4, 6))
+            return sum(r[1:])
+
+        attrs = {
+            "STR": _roll_stat(),
+            "DEX": _roll_stat(),
+            "CON": _roll_stat(),
+            "INT": _roll_stat(),
+            "WIS": _roll_stat(),
+            "CHA": _roll_stat(),
+        }
+        cls_key = occupation_hint.strip()
+        if cls_key not in _DND_CLASSES:
+            cls_key = pick_random(list(_DND_CLASSES.keys()))
+        hit_die, base_ac, prof_skills, items = _DND_CLASSES[cls_key]
+        con_mod = dnd_ability_modifier(attrs["CON"])
+        dex_mod = dnd_ability_modifier(attrs["DEX"])
+        hp_max = max(8, hit_die + con_mod + 4)
+        ac = max(10, base_ac + min(2, dex_mod))
+
+        skill_attr_map = {
+            "隐匿": "DEX",
+            "巧手": "DEX",
+            "察觉": "WIS",
+            "欺瞒": "CHA",
+            "调查": "INT",
+            "运动": "STR",
+            "威吓": "CHA",
+            "生存": "WIS",
+            "奥秘": "INT",
+            "历史": "INT",
+            "洞悉": "WIS",
+            "医药": "WIS",
+            "宗教": "INT",
+            "说服": "CHA",
+        }
+        skills = {
+            sk: dnd_ability_modifier(attrs[skill_attr_map.get(sk, "INT")]) + 2
+            for sk in prof_skills
+        }
+        race = pick_random(_DND_RACES)
+        return CharacterSheet(
+            group_umo=group_umo,
+            rule_system=RuleSystem.DND5E_LITE,
+            status=CharacterStatus.DRAFT,
+            name=name,
+            occupation=cls_key,
+            race=race,
+            age=19 + sum(roll_ndm(2, 8)),
+            personality=personality,
+            background=f"出身边陲的{race}{cls_key}，某次触碰古代遗物后，耳畔总能听见异界旅者的低语建议。",
+            hp=hp_max,
+            hp_max=hp_max,
+            san=10,
+            san_max=10,
+            mp=6,
+            mp_max=6,
+            luck=10,
+            ac=ac,
+            attributes=attrs,
+            skills=skills,
+            traits=[f"{cls_key}训练", "异界低语契约"],
+            flaws=["容易轻信闪亮战利品"],
+            inventory=list(items),
+            reroll_count=reroll_count,
+        )
+
+    # Freeform (2d6)
+    arch_key = occupation_hint.strip()
+    if arch_key not in _FREEFORM_ARCHETYPES:
+        arch_key = pick_random(list(_FREEFORM_ARCHETYPES.keys()))
+    traits, flaws, items = _FREEFORM_ARCHETYPES[arch_key]
+    return CharacterSheet(
+        group_umo=group_umo,
+        rule_system=RuleSystem.FREEFORM,
+        status=CharacterStatus.DRAFT,
+        name=name,
+        occupation=arch_key,
+        race="人类",
+        age=20 + sum(roll_ndm(1, 10)),
+        personality=personality,
+        background=f"原本只想安稳度日的{arch_key}，却在某个普通夜晚听见了脑海里群起献策的声音。",
+        hp=6,
+        hp_max=6,
+        san=6,
+        san_max=6,
+        mp=3,
+        mp_max=3,
+        luck=3,
+        ac=10,
+        attributes={"体魄": 1, "机敏": 1, "洞察": 1, "口才": 0},
+        skills=dict.fromkeys(traits, 2),
+        traits=list(traits),
+        flaws=list(flaws),
+        inventory=list(items),
+        reroll_count=reroll_count,
+    )
+
+
+def sanitize_custom_character(
+    group_umo: str,
+    rule_system: RuleSystem,
+    raw_data: dict[str, Any],
+    fallback_description: str = "",
+) -> CharacterSheet:
+    """对 LLM 生成的定制角色卡进行严格数值边界校验，防止超模。
+
+    Args:
+        group_umo: 群聊标识。
+        rule_system: 规则体系。
+        raw_data: LLM 输出的 JSON 字典。
+        fallback_description: 原始玩家描述（用于缺省背景兜底）。
+
+    Returns:
+        校验合法后的草稿态 CharacterSheet。
+    """
+    base = generate_random_character(group_umo, rule_system)
+    if not isinstance(raw_data, dict):
+        if fallback_description:
+            base.background = fallback_description[:180]
+        return base
+
+    name = str(raw_data.get("name", "")).strip()
+    occupation = str(raw_data.get("occupation", "")).strip()
+    personality = str(raw_data.get("personality", "")).strip()
+    background = str(raw_data.get("background", "")).strip()
+    if name:
+        base.name = name[:20]
+    if occupation:
+        base.occupation = occupation[:20]
+    if personality:
+        base.personality = personality[:80]
+    if background:
+        base.background = background[:220]
+    elif fallback_description:
+        base.background = fallback_description[:200]
+
+    raw_items = raw_data.get("inventory")
+    if isinstance(raw_items, list) and raw_items:
+        base.inventory = [str(x).strip()[:24] for x in raw_items if str(x).strip()][:6]
+
+    raw_traits = raw_data.get("traits")
+    if isinstance(raw_traits, list) and raw_traits:
+        base.traits = [str(x).strip()[:24] for x in raw_traits if str(x).strip()][:3]
+
+    raw_flaws = raw_data.get("flaws")
+    if isinstance(raw_flaws, list) and raw_flaws:
+        base.flaws = [str(x).strip()[:24] for x in raw_flaws if str(x).strip()][:2]
+
+    raw_attrs = raw_data.get("attributes")
+    raw_skills = raw_data.get("skills")
+
+    if rule_system == RuleSystem.COC7_LITE:
+        if isinstance(raw_attrs, dict):
+            for key in base.attributes:
+                if key in raw_attrs:
+                    try:
+                        val = int(raw_attrs[key])
+                    except (TypeError, ValueError):
+                        continue
+                    base.attributes[key] = max(30, min(80, (val // 5) * 5))
+            # 防止总属性点超模（上限 480）
+            total_attr = sum(base.attributes.values())
+            if total_attr > 480:
+                scale = 480 / total_attr
+                for key in base.attributes:
+                    base.attributes[key] = max(30, int((base.attributes[key] * scale) // 5) * 5)
+        base.hp_max = max(8, (base.attributes["CON"] + base.attributes["SIZ"]) // 10)
+        base.hp = base.hp_max
+        base.mp_max = max(5, base.attributes["POW"] // 5)
+        base.mp = base.mp_max
+        base.san = max(35, min(80, base.attributes["POW"]))
+
+        if isinstance(raw_skills, dict) and raw_skills:
+            cleaned: dict[str, int] = dict(_COC_BASE_SKILLS)
+            for k, v in raw_skills.items():
+                sk_name = str(k).strip()[:16]
+                if not sk_name:
+                    continue
+                try:
+                    sk_val = int(v)
+                except (TypeError, ValueError):
+                    continue
+                cleaned[sk_name] = max(10, min(75, sk_val))
+            # 限制自定义技能数量与高值溢出
+            base.skills = dict(list(cleaned.items())[:14])
+
+    elif rule_system == RuleSystem.DND5E_LITE:
+        if isinstance(raw_attrs, dict):
+            for key in base.attributes:
+                if key in raw_attrs:
+                    try:
+                        val = int(raw_attrs[key])
+                    except (TypeError, ValueError):
+                        continue
+                    base.attributes[key] = max(8, min(17, val))
+            if sum(base.attributes.values()) > 78:
+                scale = 78 / sum(base.attributes.values())
+                for key in base.attributes:
+                    base.attributes[key] = max(8, int(base.attributes[key] * scale))
+        con_mod = dnd_ability_modifier(base.attributes["CON"])
+        dex_mod = dnd_ability_modifier(base.attributes["DEX"])
+        base.hp_max = max(8, 12 + con_mod)
+        base.hp = base.hp_max
+        base.ac = max(11, min(18, 13 + dex_mod))
+        if isinstance(raw_skills, dict) and raw_skills:
+            cleaned_dnd: dict[str, int] = {}
+            for k, v in list(raw_skills.items())[:8]:
+                sk_name = str(k).strip()[:16]
+                if not sk_name:
+                    continue
+                try:
+                    cleaned_dnd[sk_name] = max(-1, min(6, int(v)))
+                except (TypeError, ValueError):
+                    continue
+            if cleaned_dnd:
+                base.skills = cleaned_dnd
+
+    else:  # FREEFORM
+        if isinstance(raw_attrs, dict):
+            cleaned_free: dict[str, int] = {}
+            for k, v in list(raw_attrs.items())[:4]:
+                try:
+                    cleaned_free[str(k).strip()[:10]] = max(-1, min(2, int(v)))
+                except (TypeError, ValueError):
+                    continue
+            if cleaned_free:
+                base.attributes = cleaned_free
+        base.skills = dict.fromkeys(base.traits, 2)
+        base.hp = base.hp_max = 6
+        base.san = base.san_max = 6
+
+    return base
+
+
+def apply_state_patch(
+    character: CharacterSheet,
+    world: WorldState,
+    patch: StatePatch,
+) -> list[str]:
+    """安全校验并应用 DM 返回的状态变更补丁。
+
+    Args:
+        character: 当前主角角色卡（原地更新）。
+        world: 当前世界快照（原地更新）。
+        patch: DM 输出的状态变更补丁。
+
+    Returns:
+        面向群聊展示的简明变更摘要列表。
+    """
+    changes: list[str] = []
+
+    # 限制单回合数值变化幅度，防止 LLM 输出离谱数字炸团
+    max_hp_step = 4 if character.rule_system == RuleSystem.FREEFORM else 10
+    hp_delta = max(-max_hp_step, min(max_hp_step, patch.hp_delta))
+    if hp_delta != 0:
+        old_hp = character.hp
+        character.hp = max(0, min(character.hp_max, character.hp + hp_delta))
+        actual = character.hp - old_hp
+        if actual != 0:
+            changes.append(f"❤️ 体力 {old_hp} → {character.hp} ({actual:+d})")
+
+    max_san_step = 3 if character.rule_system == RuleSystem.FREEFORM else 15
+    san_delta = max(-max_san_step, min(max_san_step, patch.san_delta))
+    if san_delta != 0:
+        old_san = character.san
+        character.san = max(0, min(character.san_max, character.san + san_delta))
+        actual = character.san - old_san
+        if actual != 0:
+            label = "理智(SAN)" if character.rule_system == RuleSystem.COC7_LITE else "精神"
+            changes.append(f"🧠 {label} {old_san} → {character.san} ({actual:+d})")
+
+    mp_delta = max(-8, min(8, patch.mp_delta))
+    if mp_delta != 0:
+        old_mp = character.mp
+        character.mp = max(0, min(character.mp_max, character.mp + mp_delta))
+        actual = character.mp - old_mp
+        if actual != 0:
+            changes.append(f"✨ 魔力/精力 {old_mp} → {character.mp} ({actual:+d})")
+
+    for item in patch.add_items:
+        if item not in character.inventory and len(character.inventory) < 16:
+            character.inventory.append(item)
+            changes.append(f"🎒 获得物品：{item}")
+
+    for item in patch.remove_items:
+        if item in character.inventory:
+            character.inventory.remove(item)
+            changes.append(f"🗑️ 失去物品：{item}")
+
+    for cond in patch.add_conditions:
+        if cond not in character.conditions and len(character.conditions) < 8:
+            character.conditions.append(cond)
+            changes.append(f"⚠️ 获得状态：{cond}")
+
+    for cond in patch.remove_conditions:
+        if cond in character.conditions:
+            character.conditions.remove(cond)
+            changes.append(f"💚 解除状态：{cond}")
+
+    for clue in patch.add_clues:
+        if clue not in world.clues and len(world.clues) < 25:
+            world.clues.append(clue)
+            changes.append(f"🔎 新线索：{clue}")
+
+    if patch.scene_title:
+        world.scene_title = patch.scene_title[:40]
+    if patch.scene_location:
+        world.scene_location = patch.scene_location[:40]
+    if patch.time_label:
+        world.time_label = patch.time_label[:30]
+    if patch.npc_updates:
+        for npc_name, desc in patch.npc_updates.items():
+            world.npcs[npc_name[:20]] = desc[:80]
+    if patch.suggested_actions:
+        world.suggested_actions = patch.suggested_actions[:3]
+
+    # 濒死/失智保护标记
+    if character.hp <= 0 and "濒死" not in character.conditions:
+        character.conditions.append("濒死")
+        changes.append("💀 主角陷入濒死状态！")
+    if character.rule_system == RuleSystem.COC7_LITE and character.san <= 0:
+        if "永久疯狂" not in character.conditions:
+            character.conditions.append("永久疯狂")
+            changes.append("🌀 主角理智彻底崩塌（永久疯狂）！")
+
+    character.updated_at = utc_now_iso()
+    return changes
+
+
+def format_character_text(character: CharacterSheet) -> str:
+    """将角色卡排版为高可读性的纯文本卡片（作为图片降级或文字速览）。
+
+    Args:
+        character: 角色卡对象。
+
+    Returns:
+        格式化后的纯文本角色卡。
+    """
+    status_tag = {
+        CharacterStatus.DRAFT: "草稿 · 待确认",
+        CharacterStatus.ACTIVE: "出战中",
+        CharacterStatus.ARCHIVED: "已归档",
+        CharacterStatus.DEAD: "已阵亡",
+    }[character.status]
+
+    lines = [
+        f"📜 主角档案｜{character.name}（{status_tag}）",
+        f"规则：{rule_system_label(character.rule_system)}",
+        f"身份：{character.race} · {character.occupation} · {character.age}岁",
+    ]
+    if character.rule_system == RuleSystem.COC7_LITE:
+        lines.append(
+            f"状态：❤️ HP {character.hp}/{character.hp_max} ｜ 🧠 SAN {character.san}/{character.san_max}"
+            f" ｜ ✨ MP {character.mp}/{character.mp_max} ｜ 🍀 幸运 {character.luck}"
+        )
+    elif character.rule_system == RuleSystem.DND5E_LITE:
+        lines.append(
+            f"状态：❤️ HP {character.hp}/{character.hp_max} ｜ 🛡️ AC {character.ac} ｜ ✨ 精力 {character.mp}/{character.mp_max}"
+        )
+    else:
+        lines.append(
+            f"状态：❤️ 体力 {character.hp}/{character.hp_max} ｜ 🧠 精神 {character.san}/{character.san_max}"
+        )
+
+    if character.attributes:
+        if character.rule_system == RuleSystem.DND5E_LITE:
+            attr_str = "  ".join(
+                f"{k}:{v}({dnd_ability_modifier(v):+d})" for k, v in character.attributes.items()
+            )
+        else:
+            attr_str = "  ".join(f"{k}:{v}" for k, v in character.attributes.items())
+        lines.append(f"属性：{attr_str}")
+
+    if character.skills:
+        top_skills = sorted(character.skills.items(), key=lambda x: x[1], reverse=True)[:10]
+        if character.rule_system == RuleSystem.COC7_LITE:
+            sk_str = " · ".join(f"{k} {v}" for k, v in top_skills)
+        else:
+            sk_str = " · ".join(f"{k} {v:+d}" for k, v in top_skills)
+        lines.append(f"专长：{sk_str}")
+
+    if character.traits:
+        lines.append(f"特质：{'、'.join(character.traits)}")
+    if character.flaws:
+        lines.append(f"弱点：{'、'.join(character.flaws)}")
+    if character.conditions:
+        lines.append(f"异常：{'、'.join(character.conditions)}")
+    if character.inventory:
+        lines.append(f"背包：{'、'.join(character.inventory)}")
+    if character.personality:
+        lines.append(f"性格：{character.personality}")
+    if character.background:
+        lines.append(f"背景：{character.background}")
+
+    if character.status == CharacterStatus.DRAFT:
+        lines.append("\n💡 发送 /trpg 车卡 确认 锁定此角色，或再次 /trpg 车卡 随机 重投。")
+    return "\n".join(lines)
