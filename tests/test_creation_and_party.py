@@ -1363,12 +1363,60 @@ def test_builtin_scenarios_define_valid_occupation_pools() -> None:
 
     astra = repo.find_scenario("直达天际")
     assert astra is not None
+    astra_attr_totals: dict[str, int] = {"体魄": 0, "机敏": 0, "洞察": 0, "口才": 0}
     for tpl in astra.occupations:
         c = generate_random_character("g_astra", astra.rule_system, occupation_hint=tpl.name, scenario=astra)
         assert c.occupation == tpl.name
         assert c.occupation not in {"倒霉夜班便利店员", "半吊子除灵学徒"}
         assert c.race != "人类"
         assert sum(c.attributes.values()) == 3
+        for k, v in c.attributes.items():
+            astra_attr_totals[k] += v
+    assert all(v >= 7 for v in astra_attr_totals.values()), f"《直达天际》四维分布失衡: {astra_attr_totals}"
+
+    # 数值平衡门禁：校验所有模组定制主动技均使用引擎真实识别的状态词，且符合 COC 写实蓝耗/控场基线
+    from astrbot_plugin_whisper_trpg.core.dice import (
+        _BUFF_CONDITION_KEYWORDS,
+        _DEBUFF_CONDITION_KEYWORDS,
+        _ENEMY_DOT_CONDS,
+        _ENEMY_HARD_CC,
+    )
+    from astrbot_plugin_whisper_trpg.core.rules import _FREEFORM_ATTRIBUTES
+
+    valid_engine_conds = set(_BUFF_CONDITION_KEYWORDS) | set(_DEBUFF_CONDITION_KEYWORDS) | set(_ENEMY_DOT_CONDS) | {"再生"}
+    for sc in scenarios:
+        if sc.rule_system != RuleSystem.COC7_LITE:
+            continue
+        for tpl in sc.occupations:
+            c = generate_random_character("g_bal", sc.rule_system, occupation_hint=tpl.name, scenario=sc)
+            for ab in c.abilities:
+                if ab.apply_condition:
+                    assert any(kw in ab.apply_condition for kw in valid_engine_conds), (
+                        f"模组《{sc.title}》职业 {tpl.name} 主动技 {ab.name} 使用了引擎未识别的状态词: {ab.apply_condition}"
+                    )
+                    assert not any(kw in ab.apply_condition for kw in _ENEMY_HARD_CC), (
+                        f"COC 模组《{sc.title}》职业 {tpl.name} 主动技 {ab.name} 不应携带硬控 {ab.apply_condition}"
+                    )
+                if ab.tier == "signature":
+                    if ab.target_scope == "all_allies" and ab.san_restore > 0:
+                        assert ab.mp_cost >= 2, (
+                            f"COC 模组《{sc.title}》职业 {tpl.name} 招牌全队回SAN技 {ab.name} MP消耗应≥2"
+                        )
+                    if ab.damage_expr == "1d8+2":
+                        assert ab.mp_cost >= 2, (
+                            f"COC 模组《{sc.title}》职业 {tpl.name} 招牌1d8+2输出技 {ab.name} MP消耗应≥2"
+                        )
+                if ab.kind == "aoe":
+                    assert ab.mp_cost >= 3, (
+                        f"COC 模组《{sc.title}》职业 {tpl.name} AOE技 {ab.name} MP消耗应≥3"
+                    )
+
+    free_totals: dict[str, int] = {"体魄": 0, "机敏": 0, "洞察": 0, "口才": 0}
+    for attrs in _FREEFORM_ATTRIBUTES.values():
+        assert sum(attrs.values()) == 3
+        for k, v in attrs.items():
+            free_totals[k] += v
+    assert all(v >= 7 for v in free_totals.values()), f"Freeform 通用池四维分布失衡: {free_totals}"
 
 
 def test_scenario_occupation_hint_alias_base_and_escape_hatch() -> None:
