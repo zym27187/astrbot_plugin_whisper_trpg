@@ -499,7 +499,7 @@ def test_expanded_occupation_pools_and_aliases() -> None:
     assert len(_DND_CLASSES) == 13
     assert len(_DND_RACES) >= 9
     assert len(_COC_OCCUPATIONS) == 12
-    assert len(_FREEFORM_ARCHETYPES) == 8
+    assert len(_FREEFORM_ARCHETYPES) == 12
 
     for cls_name, (_, _, prof_skills, _) in _DND_CLASSES.items():
         for sk in prof_skills:

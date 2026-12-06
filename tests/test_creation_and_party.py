@@ -1311,38 +1311,61 @@ async def test_select_scenario_without_topic_includes_scenario_titles(
 
 
 def test_builtin_scenarios_define_valid_occupation_pools() -> None:
-    """验证全部内置模组均配置了时代基调与专属/推荐职业池，且随机车卡严格命中对应池与主动技。"""
+    """验证全部内置模组均配置了时代基调与足够丰富的职业池，且随机车卡严格命中对应池与自洽数值。"""
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
     scenarios = repo.list_scenarios()
     assert len(scenarios) >= 7
 
     for sc in scenarios:
         assert sc.era_style.strip(), f"模组《{sc.title}》缺少 era_style 时代基调"
-        assert len(sc.occupations) >= 6, f"模组《{sc.title}》推荐职业池过少"
+        assert len(sc.occupations) >= 11, f"模组《{sc.title}》推荐职业池应至少 11 种"
         allowed_names = {t.name for t in sc.occupations}
         for _ in range(15):
             sheet = generate_random_character("g_sc_pool", sc.rule_system, scenario=sc)
             assert sheet.occupation in allowed_names, (
                 f"模组《{sc.title}》随机车卡职业 {sheet.occupation!r} 未落在模组职业池 {allowed_names}"
             )
-            if sc.rule_system != RuleSystem.FREEFORM:
-                assert len(sheet.abilities) >= 2, f"模组《{sc.title}》职业 {sheet.occupation} 应装配主动技"
+            if sc.rule_system == RuleSystem.COC7_LITE:
+                assert sheet.hp_max >= 10 and sheet.san >= 45
+                assert len(sheet.abilities) == 3
+                for ab in sheet.abilities:
+                    if ab.skill_or_stat in sheet.skills:
+                        assert sheet.skills[ab.skill_or_stat] >= 50, (
+                            f"模组《{sc.title}》职业 {sheet.occupation} 主动技 {ab.name} 依赖技能 {ab.skill_or_stat} 过低"
+                        )
+            elif sc.rule_system == RuleSystem.DND5E_LITE:
+                assert sheet.hp_max >= 9 and len(sheet.abilities) == 3
             else:
                 assert sheet.abilities == []
+                assert sum(sheet.attributes.values()) == 3
 
-    # 验证跨时代模组不会混入错误时代的默认职业或装备
+    # 验证跨时代模组全部职业均不会混入错误时代的默认装备或主动技
     winter = repo.find_scenario("永冬之岛")
     assert winter is not None
-    for _ in range(20):
-        c = generate_random_character("g_winter", winter.rule_system, scenario=winter)
-        assert c.occupation not in {"摄影师", "民俗记者", "警探"}
-        assert "双反胶片相机" not in c.inventory
-        assert "左轮手枪" not in c.inventory
+    for tpl in winter.occupations:
+        c = generate_random_character("g_winter", winter.rule_system, occupation_hint=tpl.name, scenario=winter)
+        assert c.occupation == tpl.name
+        assert all(w not in " ".join(c.inventory) for w in ("相机", "左轮", "手枪", "录音笔", "充电宝"))
+        for ab in c.abilities:
+            assert all(w not in (ab.name + ab.description) for w in ("左轮", "枪", "镁粉", "相机", "快门")), (
+                f"《永冬之岛》职业 {tpl.name} 主动技 {ab.name} 存在时代穿帮"
+            )
+
+    zombie = repo.find_scenario("哪怕是丧尸末日")
+    assert zombie is not None
+    for tpl in zombie.occupations:
+        c = generate_random_character("g_zombie", zombie.rule_system, occupation_hint=tpl.name, scenario=zombie)
+        assert c.occupation == tpl.name
+        for ab in c.abilities:
+            assert all(w not in (ab.name + ab.description) for w in ("左轮", "镁粉", "老兵绝境点杀", "双反")), (
+                f"《丧尸末日》职业 {tpl.name} 主动技 {ab.name} 存在年代穿帮"
+            )
 
     astra = repo.find_scenario("直达天际")
     assert astra is not None
-    for _ in range(20):
-        c = generate_random_character("g_astra", astra.rule_system, scenario=astra)
+    for tpl in astra.occupations:
+        c = generate_random_character("g_astra", astra.rule_system, occupation_hint=tpl.name, scenario=astra)
+        assert c.occupation == tpl.name
         assert c.occupation not in {"倒霉夜班便利店员", "半吊子除灵学徒"}
         assert c.race != "人类"
         assert sum(c.attributes.values()) == 3

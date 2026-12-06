@@ -438,7 +438,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             kind="buff",
             mp_cost=1,
             cooldown=2,
-            skill_or_stat="奥秘",
+            skill_or_stat="魅力",
             apply_condition="加速",
             target_scope="ally",
             description="以超魔技法为队友注入疾风魔力，赋予加速增益（检定优势且攻击附带额外伤害）。",
@@ -1448,15 +1448,15 @@ _DND_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 _COC_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("急诊", "医生", "医师", "医者", "草药", "药师", "护士", "规培", "外科", "法医"), "急诊医生"),
+    (("急诊", "医生", "医师", "医者", "草药", "药师", "兽医", "护士", "规培", "外科", "法医"), "急诊医生"),
     (("心理", "精神", "催眠", "咨询师"), "心理医生"),
-    (("警探", "警察", "巡警", "督察", "刑警", "铁匠", "护卫", "佣兵"), "警探"),
-    (("侦探", "调查员", "密探", "密使", "老玩家", "桌游"), "私家侦探"),
+    (("警探", "警察", "巡警", "督察", "刑警", "铁匠", "护卫", "佣兵", "盾卫", "法务", "律师"), "警探"),
+    (("侦探", "调查员", "密探", "密使", "老玩家", "桌游", "骑手", "外卖"), "私家侦探"),
     (("记者", "编辑", "民俗", "撰稿", "博主", "主播", "自媒体"), "民俗记者"),
-    (("古董", "鉴定", "收藏", "拍卖"), "古董鉴定师"),
-    (("考古", "地质", "探险", "历史学家", "领航", "航海", "船员"), "考古学家"),
-    (("神秘", "占卜", "驱魔", "术士", "灵媒", "神父", "修士", "萨满"), "神秘学者"),
-    (("图书", "档案", "学者", "教授", "教师", "研究员", "程序员", "码农", "运维", "工程师"), "图书管理员"),
+    (("古董", "鉴定", "收藏", "拍卖", "海商", "商人"), "古董鉴定师"),
+    (("考古", "地质", "探险", "历史学家", "领航", "航海", "船员", "露营", "户外"), "考古学家"),
+    (("神秘", "占卜", "驱魔", "术士", "灵媒", "神父", "修士", "萨满", "符文"), "神秘学者"),
+    (("图书", "档案", "学者", "教授", "教师", "研究员", "抄经", "程序员", "码农", "运维", "工程师"), "图书管理员"),
     (("退伍", "军人", "雇佣兵", "保镖", "猎手", "水手", "斥候", "私教", "教练"), "退伍军人"),
     (("作家", "小说", "诗人", "编剧", "史官", "学生", "大学生"), "悬疑作家"),
     (("摄影", "画师", "画家", "暗房", "胶片", "猎人", "弓手"), "摄影师"),
@@ -1471,6 +1471,10 @@ _FREEFORM_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("主播", "电台", "记者", "怪谈", "网红"), "怪谈电台主播"),
     (("厨师", "料理", "餐馆", "调酒", "美食"), "流浪厨师"),
     (("赏金", "猎人", "杀手", "特工", "保镖", "侦探"), "失忆赏金猎人"),
+    (("占卜", "塔罗", "算命", "夜市", "神婆"), "夜市占卜师"),
+    (("消防", "救援", "抢险", "破拆", "队员"), "退役消防员"),
+    (("情报", "线人", "黑市", "掮客", "倒爷"), "黑市情报贩"),
+    (("实习", "医学生", "护士", "药房", "急救"), "落跑实习医学生"),
 )
 _FREEFORM_ARCHETYPE_NAMES: frozenset[str] = frozenset(
     canonical for _, canonical in _FREEFORM_OCC_KEYWORDS
@@ -1524,18 +1528,49 @@ def resolve_class_ability_pool(
     return [copy.deepcopy(a) for a in _FALLBACK_POOLS[rule_system]]
 
 
+def build_abilities_from_specs(
+    specs: Iterable[dict[str, Any]],
+) -> list[CharacterAbility]:
+    """将模组职业模板中声明的主动技字典列表安全构造为 CharacterAbility 对象列表。"""
+    built: list[CharacterAbility] = []
+    for raw in specs:
+        if not isinstance(raw, dict) or not str(raw.get("name", "")).strip():
+            continue
+        item = dict(raw)
+        is_adv = str(item.get("tier", "signature")).strip().lower() == "advanced"
+        if is_adv:
+            item.setdefault("unlocked", False)
+            if not str(item.get("unlock_hint", "")).strip():
+                item["unlock_hint"] = _ADV_UNLOCK_HINT
+        ab = CharacterAbility.from_dict(item)
+        if ab.kind not in _VALID_ABILITY_KINDS:
+            ab.kind = "attack"
+        if ab.target_scope not in _VALID_SCOPES:
+            ab.target_scope = "enemy"
+        built.append(ab)
+        if len(built) >= MAX_CHARACTER_ABILITIES:
+            break
+    return built
+
+
 def assign_class_abilities(
     character: CharacterSheet,
     *,
     overwrite: bool = False,
     occupation_override: str = "",
+    custom_abilities: Iterable[dict[str, Any]] | None = None,
 ) -> list[CharacterAbility]:
-    """为角色卡装配对应职业的招牌主动技能与未解锁高阶技。"""
+    """为角色卡装配对应职业（或模组专属职业模板）的招牌主动技能与未解锁高阶技。"""
     if not rule_supports_abilities(character.rule_system):
         character.abilities = []
         return character.abilities
     if character.abilities and not overwrite:
         return character.abilities
+    if custom_abilities:
+        built = build_abilities_from_specs(custom_abilities)
+        if built:
+            character.abilities = built
+            return character.abilities
     target_occ = occupation_override.strip() or character.occupation
     character.abilities = resolve_class_ability_pool(
         character.rule_system,

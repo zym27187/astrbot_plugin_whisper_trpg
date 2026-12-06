@@ -18,51 +18,412 @@ occupations:
   - name: 英格兰斥候
     base_occupation: 退伍军人
     aliases: [斥候, 侦察兵, 士兵, 哨兵]
-    skills: [侦查, 潜行, 生存, 格斗, 攀爬, 聆听]
+    skills: [侦查, 潜行, 格斗, 生存, 攀爬, 聆听]
     inventory: [铁刃短剑, 厚狼皮斗篷, 打火镰与火绒, 风干咸肉]
     background_hint: 奉东盎格利亚领主密令出海探查北海冰岛异象的精锐斥候
+    abilities:
+      - name: 冰原暗袭
+        kind: attack
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 潜行
+        damage_expr: 1d8+2
+        apply_condition: 流血
+        target_scope: enemy
+        description: 借冰岩阴影贴近敌人破绽挥出短剑突刺，撕裂护甲并造成流血。
+      - name: 哨兵警戒掩护
+        kind: defend
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 侦查
+        apply_condition: 掩护
+        target_scope: all_allies
+        description: 提前识破伏兵与寒风袭向，引导全队据险防守获得掩护减伤。
+      - name: 绝境血战斩
+        kind: attack
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 格斗
+        damage_expr: 1d10+2
+        apply_condition: 倒地
+        target_scope: enemy
+        description: 倾尽北境斥候拼死战意连环重斩，重创强敌并将其击倒。
   - name: 撒克逊修士
     base_occupation: 神秘学者
     aliases: [修士, 神父, 牧师, 学者]
     skills: [神秘学, 历史, 图书馆使用, 外语, 说服, 心理学]
     inventory: [羊皮经卷, 木质十字架, 鹅毛笔与墨囊, 蜂蜡火烛]
     background_hint: 精通拉丁文与古籍考据、随队记录北海异闻的修道院修士
+    abilities:
+      - name: 异兆典籍辨析
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 神秘学
+        apply_condition: 破绽
+        target_scope: enemy
+        description: 引证古经异闻拆解怪物本质，令敌方暴露破绽。
+      - name: 祝祷宁心
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 说服
+        apply_condition: 镇定
+        san_restore: 2
+        target_scope: all_allies
+        description: 低声诵念古老祝祷稳住全队心神，缓解恐惧并恢复理智。
+      - name: 古印驱寒铭文
+        kind: attack
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 神秘学
+        damage_expr: 1d8+3
+        apply_condition: 灼烧
+        san_cost: 1
+        target_scope: enemy
+        description: 以蜂蜡火烛与古经真名燃起炙热驱邪印记，重创异界寒灵。
   - name: 草药医者
     base_occupation: 急诊医生
     aliases: [医者, 医生, 药师]
     skills: [急救, 医学, 生存, 侦查, 心理学, 聆听]
     inventory: [麻布药囊, 止血草药(x2), 骨柄小刀, 亚麻绷带]
     background_hint: 随船照料冻伤与箭创、熟知北地草药配方的巡游医者
+    abilities:
+      - name: 草药止血敷创
+        kind: heal
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 急救
+        damage_expr: 1d6+1
+        target_scope: ally
+        description: 迅速以温热止血草药与亚麻绷带包扎重创，稳住伤势。
+      - name: 驱寒安神汤剂
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 医学
+        apply_condition: 镇定
+        san_restore: 2
+        target_scope: ally
+        description: 递上烈性草药暖剂驱散刺骨寒意与惊恐，平复战友心神。
+      - name: 秘方回春清创
+        kind: heal
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 医学
+        damage_expr: 1d8+3
+        apply_condition: 再生
+        target_scope: ally
+        description: 施展压箱底的北地古方清创疗伤，大幅回血并持续恢复。
   - name: 北海领航员
     base_occupation: 考古学家
     aliases: [水手, 船员, 领航员, 航海家]
-    skills: [侦查, 攀爬, 生存, 聆听, 格斗, 历史]
+    skills: [侦查, 攀爬, 生存, 格斗, 聆听, 历史]
     inventory: [日影木罗盘, 鲸油提灯, 结实麻绳, 海盐皮囊]
     background_hint: 久经北海风浪、熟悉维京长船航道与寒潮规律的老练领航员
+    abilities:
+      - name: 绳索绊缚牵制
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 攀爬
+        damage_expr: 1d6+1
+        apply_condition: 束缚
+        target_scope: enemy
+        description: 甩出厚重航海缆索套住敌人双足，造成钝击并束缚行动。
+      - name: 寒流地形导引
+        kind: defend
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 生存
+        apply_condition: 掩护
+        target_scope: all_allies
+        description: 借冰脊风向与暗礁地形带队迂回，全员获得掩护减伤。
+      - name: 怒海船钩猛击
+        kind: attack
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 格斗
+        damage_expr: 1d8+2
+        apply_condition: 倒地
+        target_scope: enemy
+        description: 抡起铁头船钩借势勾劈强敌，重创目标并令其失衡倒地。
   - name: 王室密使
     base_occupation: 私家侦探
     aliases: [密使, 密探, 侦探, 间谍]
     skills: [侦查, 心理学, 话术, 潜行, 撬锁, 聆听]
     inventory: [蜡封密令筒, 防身短匕, 厚羊毛旅行斗篷, 银币袋]
     background_hint: 奉命暗中调查丹麦维京舰队动向的英格兰王室密使
+    abilities:
+      - name: 密探破绽洞察
+        kind: utility
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 侦查
+        apply_condition: 洞察
+        target_scope: self
+        description: 细勘冰原足迹与敌方重心破绽，为自己附加洞察精准+10并强化调查检定。
+      - name: 斗篷扰袭绊摔
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 潜行
+        damage_expr: 1d4+1
+        apply_condition: 倒地
+        target_scope: enemy
+        description: 甩开厚重斗篷遮挡视线并借势绊摔敌人，打断其攻势。
+      - name: 纵横策谋定局
+        kind: buff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 心理学
+        apply_condition: 鼓舞
+        san_restore: 2
+        target_scope: all_allies
+        description: 迅速串联敌情并下达犀利战术指示，全队士气大振且回复理智。
   - name: 宫廷吟游史官
     base_occupation: 悬疑作家
     aliases: [史官, 诗人, 作家, 歌者]
     skills: [历史, 话术, 说服, 心理学, 神秘学, 聆听]
     inventory: [古诗抄本, 木制小竖琴, 羊皮笔记, 防寒皮帽]
     background_hint: 熟稔盎格鲁-撒克逊与北欧诸神古谣、受托记录冰岛异闻的宫廷史官
+    abilities:
+      - name: 讽刺战谣扰心
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 话术
+        apply_condition: 虚弱
+        target_scope: enemy
+        description: 用北欧与撒克逊双语讽刺诗动摇敌手斗志，使其攻势虚弱。
+      - name: 英灵古谣振奋
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 说服
+        apply_condition: 鼓舞
+        san_restore: 2
+        target_scope: all_allies
+        description: 拨弦高歌远古英雄史诗，驱散永冬阴霾、鼓舞全队并回复理智。
+      - name: 典故破妄斥退
+        kind: debuff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 历史
+        damage_expr: 1d6+1
+        apply_condition: 恐惧
+        target_scope: all_enemies
+        description: 揭穿异端仪式的古老宿命真名，震慑群敌令其陷入动摇恐惧。
   - name: 铁匠护卫
     base_occupation: 警探
     aliases: [铁匠, 护卫, 战士, 佣兵]
     skills: [格斗, 侦查, 攀爬, 生存, 聆听, 估价]
-    inventory: [手斧, 圆木盾, 厚皮护腕, 松脂火把(x2)]
+    inventory: [精钢手斧, 圆木铁箍盾, 厚皮护腕, 松脂火把(x2)]
     background_hint: 臂力过人、受雇随行护卫勘察队的英格兰重手铁匠护卫
+    abilities:
+      - name: 重斧破冰劈
+        kind: attack
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 格斗
+        damage_expr: 1d8+2
+        target_scope: enemy
+        description: 抡起亲手锻打的精钢手斧势大力沉劈下，劈裂冰甲与盾牌。
+      - name: 铁箍盾墙援护
+        kind: defend
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 侦查
+        apply_condition: 掩护
+        target_scope: all_allies
+        description: 抢占前排架起圆木铁箍盾与火把防线，为全队提供坚实掩护。
+      - name: 烈火松脂横扫
+        kind: aoe
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 格斗
+        damage_expr: 1d6+2
+        apply_condition: 灼烧
+        target_scope: all_enemies
+        description: 挥舞浸透松脂的烈焰火把与战斧横扫敌群，对寒灵造成灼烧重创。
   - name: 极地猎手
     base_occupation: 摄影师
     aliases: [猎手, 猎人, 弓手, 维京猎人]
     skills: [射击, 潜行, 生存, 侦查, 聆听, 攀爬]
     inventory: [紫杉猎弓与箭袋, 剥皮小刀, 兽皮雪靴, 熏鹿肉]
     background_hint: 惯在寒风雪原追踪野兽与寒潮足迹的北境资深猎手
+    abilities:
+      - name: 紫杉穿心箭
+        kind: attack
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 射击
+        damage_expr: 1d8+2
+        target_scope: enemy
+        description: 拉满紫杉长弓在狂风中精准放箭，贯穿目标要害。
+      - name: 雪原隐迹脱身
+        kind: defend
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 潜行
+        apply_condition: 掩护
+        target_scope: all_allies
+        description: 熟稔雪雾盲区与兽道，带队借地形隐蔽躲避敌方猛攻。
+      - name: 火箭齐发压制
+        kind: aoe
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 射击
+        damage_expr: 1d6+2
+        apply_condition: 灼烧
+        target_scope: all_enemies
+        description: 点燃浸油箭簇连珠射出，灼烧并压制袭来的冰原怪物。
+  - name: 维京叛逃盾卫
+    base_occupation: 退伍军人
+    aliases: [盾卫, 维京人, 战士, 斧手]
+    skills: [格斗, 生存, 侦查, 攀爬, 聆听, 话术]
+    inventory: [维京战斧, 彩绘圆盾, 狼毛披肩, 蜂蜜酒皮囊]
+    background_hint: 因厌倦血腥掠夺而投奔英格兰、熟知维京习俗与古斯堪的那维亚语的流亡盾卫
+    abilities:
+      - name: 盾击震退
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 格斗
+        damage_expr: 1d6+1
+        apply_condition: 倒地
+        target_scope: enemy
+        description: 沉肩顶起彩绘圆盾猛撞敌人胸膛，造成冲击并将其震倒。
+      - name: 战吼提振士气
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 生存
+        apply_condition: 鼓舞
+        san_restore: 1
+        target_scope: all_allies
+        description: 拍击盾面发出悍勇北境战吼，令全队无惧严寒与恐惧。
+      - name: 狂战旋斧破阵
+        kind: aoe
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 格斗
+        damage_expr: 1d8+2
+        apply_condition: 流血
+        target_scope: all_enemies
+        description: 怒吼挥斧横扫四周敌阵，撕裂防线并附加流血。
+  - name: 修道院抄经士
+    base_occupation: 图书管理员
+    aliases: [抄经士, 抄经员, 学者, 馆员]
+    skills: [图书馆使用, 历史, 外语, 侦查, 神秘学, 聆听]
+    inventory: [手抄古地图卷, 羽毛笔与骨刀, 铜制放大镜片, 干燥火绒盒]
+    background_hint: 长期抄录北海航海志与远古残卷、一眼能识破异常古文字的年轻抄经士
+    abilities:
+      - name: 古卷线索对照
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 图书馆使用
+        apply_condition: 破绽
+        target_scope: enemy
+        description: 飞速回溯抄录过的奇闻志与旧文，点出怪物与机关的弱点。
+      - name: 冷静史料定心
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 历史
+        apply_condition: 镇定
+        san_restore: 2
+        target_scope: all_allies
+        description: 以克制理性的考据口吻分析怪象，安抚全队动摇的理智。
+      - name: 真名破译反制
+        kind: debuff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 外语
+        damage_expr: 1d6+2
+        apply_condition: 虚弱
+        target_scope: enemy
+        description: 念出古文献记载的克制语咒，打乱邪异存在的心智与节奏。
+  - name: 北海海商
+    base_occupation: 古董鉴定师
+    aliases: [海商, 商人, 货商, 鉴定师]
+    skills: [话术, 说服, 估价, 侦查, 心理学, 生存]
+    inventory: [琥珀护身符, 银币天平袋, 昂贵海狸皮大衣, 火折与油布]
+    background_hint: 常年往返英格兰、丹麦与尼德兰港口、八面玲珑又精于筹备生存物资的北海海商
+    abilities:
+      - name: 利害游说迟滞
+        kind: debuff
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 话术
+        apply_condition: 虚弱
+        target_scope: enemy
+        description: 抛出真假难辨的筹码与威慑话术，扰乱对手心神削弱攻势。
+      - name: 珍藏烈酒应急
+        kind: heal
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 生存
+        damage_expr: 1d4+2
+        san_restore: 1
+        target_scope: ally
+        description: 取出私藏的高纯麦酒与暖身干粮分给战友，回血驱寒并提神。
+      - name: 奇货弱点反制
+        kind: attack
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 侦查
+        damage_expr: 1d8+1
+        apply_condition: 破绽
+        target_scope: enemy
+        description: 凭借老辣眼力识破敌方器物与甲胄缺陷，狠砸要害造成破绽。
+  - name: 异教符文占卜师
+    base_occupation: 神秘学者
+    aliases: [占卜师, 萨满, 符文师, 女巫]
+    skills: [神秘学, 心理学, 侦查, 生存, 聆听, 精神分析]
+    inventory: [刻字鹿角符文袋, 白桦皮火种, 干艾草束, 兽骨短杖]
+    background_hint: 暗中传承古老北欧卢恩占卜术、因感应到「无光千日」凶兆而登岛的神秘占卜师
+    abilities:
+      - name: 卢恩凶兆揭示
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 神秘学
+        apply_condition: 破绽
+        target_scope: enemy
+        description: 抛掷鹿角符文锁定敌方厄运命线，令其陷入破绽状态。
+      - name: 艾草焚烟镇魂
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 心理学
+        apply_condition: 镇定
+        san_restore: 2
+        target_scope: all_allies
+        description: 点燃干艾草驱散寒雾低语，稳固全队理智与抗魅惑意志。
+      - name: 烈火符文焚寒
+        kind: attack
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 神秘学
+        damage_expr: 1d8+3
+        apply_condition: 灼烧
+        san_cost: 1
+        target_scope: enemy
+        description: 在冰面刻下炽炎卢恩引燃火种轰击寒灵，造成高额灼烧伤害。
 summary: 10 世纪凛冬，英格兰与丹麦之间的北海骤然浮现一座白雾笼罩的巨大冰岛。身负英格兰秘密侦查使命的调查员踏上永冻浮岛，迎面撞上的不仅是死敌维京先遣队、永不解冻的冻僵尸骸与刺骨寒风幽灵，更有 75 万年前意图令世界陷入无光永冬的旧日支配者「白色蠕虫」日利姆·夏伊科斯，以及沉睡在冰碑青铜圣剑中等待天命之人的远古大巫师。
 initial_location: 北海神秘冰岛（伊基尔斯） · 南端冰岩海岸
 initial_time: 公元 10 世纪 · 严冬白昼（距接应帆船返航剩余 7 天）

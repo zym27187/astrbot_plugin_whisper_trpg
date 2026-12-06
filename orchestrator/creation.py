@@ -326,11 +326,16 @@ class CreationMixin:
                     existing_sc = self._resolve_scenario_definition(
                         existing_prep.scenario_slug, existing_prep.title
                     )
-                    occ_tip = (
-                        f"\n🎭 模组推荐职业：{' / '.join(t.name for t in existing_sc.occupations[:8])}"
-                        if existing_sc and existing_sc.occupations
-                        else ""
-                    )
+                    if existing_sc and existing_sc.occupations:
+                        preview = " / ".join(t.name for t in existing_sc.occupations[:8])
+                        suffix = (
+                            f" 等共 {len(existing_sc.occupations)} 种"
+                            if len(existing_sc.occupations) > 8
+                            else ""
+                        )
+                        occ_tip = f"\n🎭 模组推荐职业：{preview}{suffix}"
+                    else:
+                        occ_tip = ""
                     return ReplyPayload(
                         text=(
                             f"📋 当前已选定筹备模组：《{existing_prep.title}》\n"
@@ -411,12 +416,19 @@ class CreationMixin:
             elif self._config.enable_replay_mutator and run_number >= 2:
                 mutator_tip = f"\n🌀 检测到本群第 {run_number} 次游玩此模组，开团时将自动启用逻辑自洽扭曲词缀（如需原版请加 `原版`）。"
 
-            occ_tip = (
-                f"\n🎭 本模组推荐职业池：{' / '.join(t.name for t in scenario.occupations[:8])}"
-                "（随机车卡将优先从中抽取）"
-                if scenario is not None and scenario.occupations
-                else ""
-            )
+            if scenario is not None and scenario.occupations:
+                preview = " / ".join(t.name for t in scenario.occupations[:8])
+                suffix = (
+                    f" 等共 {len(scenario.occupations)} 种"
+                    if len(scenario.occupations) > 8
+                    else ""
+                )
+                occ_tip = (
+                    f"\n🎭 本模组推荐职业池：{preview}{suffix}"
+                    "（随机车卡将优先从中抽取）"
+                )
+            else:
+                occ_tip = ""
             return ReplyPayload(
                 segments=[
                     ForwardSegment(

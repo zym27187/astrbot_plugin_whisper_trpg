@@ -20,48 +20,407 @@ occupations:
     skills: [图书馆使用, 侦查, 聆听, 心理学, 潜行, 话术]
     inventory: [智能手机, 大容量充电宝, 防蓝光眼镜, 多面体跑团骰袋]
     background_hint: 刚下班赶来桌游店跑 COC 缓解掉发焦虑的互联网打工人，和李明一样深谙服务器告警之痛
+    abilities:
+      - name: 日志溯源排障
+        kind: debuff
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 图书馆使用
+        apply_condition: 破绽
+        target_scope: enemy
+        description: 像排查线上 P0 故障一样飞速定位异常逻辑漏洞，给目标挂上破绽。
+      - name: 冷静复盘稳态
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 心理学
+        apply_condition: 镇定
+        san_restore: 2
+        target_scope: all_allies
+        description: 把离谱异象当成“只是线上出了个离谱 Bug”条理拆解，稳住全队理智。
+      - name: 强行回滚中断
+        kind: debuff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 侦查
+        damage_expr: 1d6+1
+        apply_condition: 眩晕
+        target_scope: enemy
+        description: 精准戳中系统节点或甩出满电充电宝猛砸干扰，令对手短暂宕机眩晕。
   - name: 急诊规培生
     base_occupation: 急诊医生
     aliases: [医生, 医学生, 护士, 规培生]
     skills: [急救, 医学, 心理学, 侦查, 说服, 聆听]
     inventory: [智能手机, 便携急救包, 酒精湿巾, 多面体跑团骰袋]
     background_hint: 难得轮休来桌游店放松、下意识见人发癫就想摸脉搏量体温的医院急诊规培生
+    abilities:
+      - name: 应急清创包扎
+        kind: heal
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 急救
+        damage_expr: 1d6+1
+        target_scope: ally
+        description: 熟练消毒包扎抓咬伤，迅速回复生命并降低响应污染风险。
+      - name: 职业病安抚劝诊
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 医学
+        apply_condition: 镇定
+        san_restore: 2
+        target_scope: all_allies
+        description: 用临床科普证明“这帮丧尸全是活人发癫”，大幅缓解全队恐慌。
+      - name: 急诊抢救稳症
+        kind: heal
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 医学
+        damage_expr: 1d8+3
+        apply_condition: 再生
+        target_scope: ally
+        description: 掏出全套急诊绝活强行把重伤队友从濒死线拉回并持续回血。
   - name: 自媒体整活博主
     base_occupation: 民俗记者
     aliases: [博主, 主播, up主, 记者, 网红]
     skills: [话术, 摄影, 侦查, 心理学, 聆听, 说服]
     inventory: [智能手机, 迷你补光灯, 折叠自拍杆, 多面体跑团骰袋]
     background_hint: 满脑子短视频热梗与整活点子、跑团时总爱录语音素材的自媒体博主
+    abilities:
+      - name: 补光灯强闪抢拍
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 摄影
+        damage_expr: 1d4
+        apply_condition: 致盲
+        target_scope: enemy
+        description: 把迷你补光灯开到最高档怼脸连拍，闪得目标短暂致盲乱了阵脚。
+      - name: 玩梗整活控场
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 话术
+        apply_condition: 鼓舞
+        san_restore: 2
+        target_scope: all_allies
+        description: 现场输出顶级乐子人吐槽，化解社死尴尬、鼓舞全队并回复理智。
+      - name: 反向带节奏洗脑
+        kind: debuff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 话术
+        apply_condition: 虚弱
+        target_scope: all_enemies
+        description: 用极具洗脑力的短视频话术反向接管现场气氛，令敌群陷入虚弱混乱。
   - name: 清澈脆皮大学生
     base_occupation: 悬疑作家
     aliases: [大学生, 学生, 研究生]
     skills: [图书馆使用, 侦查, 话术, 心理学, 潜行, 历史]
     inventory: [智能手机, 双肩帆布包, 冰美式保温杯, 多面体跑团骰袋]
     background_hint: 趁周末溜出宿舍来跑面团、眼神清澈但脑洞极大且精通各类网络热梗的脆皮大学生
+    abilities:
+      - name: 荒诞胡言乱语
+        kind: debuff
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 话术
+        apply_condition: 虚弱
+        target_scope: enemy
+        description: 抛出让对手大脑过载的清澈离谱逻辑，使其发懵陷入虚弱。
+      - name: 脑洞线索串联
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 图书馆使用
+        apply_condition: 鼓舞
+        san_restore: 1
+        target_scope: all_allies
+        description: 靠刷遍全网的杂学脑洞瞬间串起关键伏笔，提振全队行动优势。
+      - name: 脆皮极速溜号
+        kind: defend
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 潜行
+        apply_condition: 掩护
+        san_restore: 2
+        target_scope: all_allies
+        description: 爆发“抢早八课”级别的求生身法带队穿插掩体，全员获掩护减伤。
   - name: 健身房私教
     base_occupation: 退伍军人
     aliases: [私教, 教练, 体育生, 退伍兵]
     skills: [格斗, 攀爬, 急救, 侦查, 生存, 聆听]
     inventory: [智能手机, 防滑运动手套, 弹力带, 能量棒(x2)]
     background_hint: 固桌里的物理安全感担当，平日里负责劝大家别熬夜跑团、关键时刻能徒手扛人的健身私教
+    abilities:
+      - name: 徒手防身擒拿
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 格斗
+        damage_expr: 1d6+2
+        apply_condition: 倒地
+        target_scope: enemy
+        description: 干净利落地用非致命防身擒拿放倒发癫目标，打断其冲撞。
+      - name: 拉伸补水急救
+        kind: heal
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 急救
+        damage_expr: 1d6+1
+        target_scope: ally
+        description: 递上能量棒并麻利处理扭伤擦伤，帮队友快速恢复体力。
+      - name: 硬核扛人冲阵
+        kind: attack
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 格斗
+        damage_expr: 1d8+3
+        apply_condition: 倒地
+        target_scope: enemy
+        description: 爆发惊人核心力量强行突破阻拦并一击放翻强敌。
   - name: 自由约稿画师
     base_occupation: 摄影师
     aliases: [画师, 绘师, 设计师, 艺术生]
     skills: [摄影, 侦查, 心理学, 潜行, 聆听, 神秘学]
     inventory: [智能手机, 便携平板与触控笔, 速写本, 多面体跑团骰袋]
     background_hint: 刚交完加急稿来桌游店摸鱼画 PC 摸鱼图、对构图和细节极其敏锐的自由画师
+    abilities:
+      - name: 满亮平板晃眼
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 摄影
+        apply_condition: 致盲
+        target_scope: enemy
+        description: 把高亮平板纯白画布猛然怼向敌方视线，制造致盲空档。
+      - name: 构图死角掩护
+        kind: defend
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 潜行
+        apply_condition: 掩护
+        target_scope: all_allies
+        description: 凭出色空间透视感迅速找出视野盲区，掩护全队避开围堵。
+      - name: 细节定格破绽
+        kind: debuff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 侦查
+        damage_expr: 1d6+1
+        apply_condition: 破绽
+        target_scope: enemy
+        description: 一眼识破伪装破绽与画面穿帮细节，重挫目标并标出致命弱点。
   - name: 桌游店资深跑团老油条
     base_occupation: 私家侦探
     aliases: [老玩家, 桌游玩家, 侦探, KP]
     skills: [侦查, 心理学, 神秘学, 话术, 图书馆使用, 聆听]
     inventory: [智能手机, 金属多面体骰盒, 空白人物卡与铅笔, 强光手电]
     background_hint: 跑过几十个 COC 模组、一见异象就条件反射喊着要过侦查和神秘学的桌游店常驻老油条
+    abilities:
+      - name: 条件反射过侦查
+        kind: utility
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 侦查
+        apply_condition: 洞察
+        target_scope: self
+        description: 以资深跑团老手的肌肉记忆扫视全场，为自己附加洞察精准+10并强化调查线索检定。
+      - name: 神话典籍吐槽
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 神秘学
+        apply_condition: 镇定
+        san_restore: 2
+        target_scope: all_allies
+        description: 淡定报出邪神套路把恐怖氛围吐槽成喜剧，全队恢复理智。
+      - name: 强光手电战术反制
+        kind: debuff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 侦查
+        damage_expr: 1d6+1
+        apply_condition: 致盲
+        target_scope: enemy
+        description: 爆闪强光手电配合老辣卡位，致盲强敌并打乱其仪式节奏。
   - name: 都市心理咨询师
     base_occupation: 心理医生
     aliases: [心理师, 咨询师]
     skills: [心理学, 精神分析, 说服, 聆听, 医学, 侦查]
     inventory: [智能手机, 薄荷糖盒, 随身手账, 便携充电宝]
     background_hint: 擅长在混乱场面稳住队友心态、平时常被固桌用来客串精神分析急救员的心理咨询师
+    abilities:
+      - name: 灵魂拷问破防
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 心理学
+        apply_condition: 虚弱
+        target_scope: enemy
+        description: 一针见血戳中对方内心软肋与焦虑点，令其心态动摇陷入虚弱。
+      - name: 现场精神分析
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 精神分析
+        apply_condition: 镇定
+        san_restore: 3
+        target_scope: ally
+        description: 引导深呼吸与现实锚定，快速平复队友惊恐并恢复大量理智。
+      - name: 团体心理防线
+        kind: buff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 精神分析
+        apply_condition: 镇定
+        san_restore: 3
+        target_scope: all_allies
+        description: 为全队建立稳固认知防线，群体回复理智并抵御广告催眠暗示。
+  - name: 外卖闪电骑手
+    base_occupation: 私家侦探
+    aliases: [骑手, 外卖员, 快递员, 车手]
+    skills: [潜行, 侦查, 攀爬, 格斗, 生存, 聆听]
+    inventory: [智能手机, 电动头盔, 结实保温箱, 防雨冲锋衣]
+    background_hint: 刚跑完晚高峰顺路赶来凑桌、熟记全城每条小巷抄近路诀窍的闪电骑手
+    abilities:
+      - name: 头盔保温箱格挡
+        kind: defend
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 潜行
+        apply_condition: 掩护
+        target_scope: all_allies
+        description: 抄起硬壳保温箱与神走位替队友挡开扑袭，全员获掩护减伤。
+      - name: 抄近路疾闪绊敌
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 侦查
+        damage_expr: 1d6+1
+        apply_condition: 倒地
+        target_scope: enemy
+        description: 凭借极佳地形判断借障碍物绊翻追兵，打断敌方冲锋。
+      - name: 极速穿插救援
+        kind: buff
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 潜行
+        apply_condition: 加速
+        target_scope: all_allies
+        description: 带队走最离谱的捷径甩开人潮，赋予全队加速机动优势。
+  - name: 摸鱼法务打工人
+    base_occupation: 警探
+    aliases: [法务, 律师, 法律, 打工人]
+    skills: [法律, 话术, 说服, 心理学, 侦查, 图书馆使用]
+    inventory: [智能手机, 劳动法口袋书, 蓝牙耳机, 多面体跑团骰袋]
+    background_hint: 精通劳动法 N+1 赔偿与合同漏洞、专治画大饼黑心领导的摸鱼法务
+    abilities:
+      - name: N+1灵魂威慑
+        kind: debuff
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 法律
+        apply_condition: 虚弱
+        target_scope: enemy
+        description: 搬出劳动仲裁、专利侵权与刑事责任连环施压，令对手心虚虚弱。
+      - name: 条款拆招掩护
+        kind: buff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 说服
+        apply_condition: 鼓舞
+        san_restore: 2
+        target_scope: all_allies
+        description: 逐条拆穿反派画的大饼与逻辑漏洞，全队士气大振且回复理智。
+      - name: 证据链致命质询
+        kind: attack
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 话术
+        damage_expr: 1d8+1
+        apply_condition: 恐惧
+        target_scope: enemy
+        description: 甩出铁证与法律后果直击要害，造成强力精神打击并震慑目标。
+  - name: 宠物医院兽医
+    base_occupation: 急诊医生
+    aliases: [兽医, 宠物医生, 动物医生]
+    skills: [急救, 医学, 心理学, 格斗, 侦查, 生存]
+    inventory: [智能手机, 宠物防咬厚手套, 应急医用绷带, 猫条(x2)]
+    background_hint: 常年和暴躁大狗哈气主子搏斗练就一身绝技、对付发癫活人意外顺手的宠物医院兽医
+    abilities:
+      - name: 防咬手套稳控
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 格斗
+        damage_expr: 1d4+2
+        apply_condition: 束缚
+        target_scope: enemy
+        description: 戴上防咬手套熟练卡住狂躁目标，将其稳稳制服束缚。
+      - name: 顺毛包扎安抚
+        kind: heal
+        mp_cost: 1
+        cooldown: 1
+        skill_or_stat: 急救
+        damage_expr: 1d6+1
+        san_restore: 1
+        target_scope: ally
+        description: 一边温柔顺毛安抚一边利落清创包扎，恢复生命并安抚惊魂。
+      - name: 群体镇静隔离
+        kind: defend
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 医学
+        apply_condition: 掩护
+        san_restore: 2
+        target_scope: all_allies
+        description: 用专业隔离动线挡开扑咬人群，保护全队减伤并稳住心态。
+  - name: 硬核户外露营佬
+    base_occupation: 考古学家
+    aliases: [露营, 户外, 驴友, 装备党]
+    skills: [生存, 攀爬, 侦查, 急救, 格斗, 聆听]
+    inventory: [智能手机, 折叠工兵铲, 强光露营灯, 多功能瑞士军刀]
+    background_hint: 车后备箱常年塞满露营与应急求生装备、盼着末日演练终于派上用场的硬核户外党
+    abilities:
+      - name: 强光露营灯爆闪
+        kind: debuff
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 侦查
+        damage_expr: 1d4+1
+        apply_condition: 致盲
+        target_scope: enemy
+        description: 瞬间开启高流明露营灯 SOS 频闪干扰敌阵，使其陷入致盲。
+      - name: 战术伞绳搭救
+        kind: defend
+        mp_cost: 1
+        cooldown: 2
+        skill_or_stat: 攀爬
+        apply_condition: 掩护
+        target_scope: all_allies
+        description: 迅速抛绳固定路线并拉扯遇险队友，全队获得掩护减伤。
+      - name: 工兵铲破障猛挥
+        kind: attack
+        tier: advanced
+        mp_cost: 2
+        cooldown: 3
+        skill_or_stat: 生存
+        damage_expr: 1d8+2
+        apply_condition: 倒地
+        target_scope: enemy
+        description: 抄起高碳钢折叠工兵铲势大力沉拍翻障碍与敌手，造成强力击倒。
 summary: 约好今晚七点在桌游店跑 COC 面团，唯独 KP 李明鸽到 18:59 还没现身。突然全城手机齐响劲爆跑团 BGM、闪过五彩斑斓的诡异广告，街上市民瞬间口渴发癫朝城郊水库狂奔！好在你们末日前最后登录的网站（粉色软件、豆包、拼多多、抖音、米画师）各自赋予了不靠谱的超能力——为了今晚能顺利跑上团，现在去拯救世界并把 KP 捞回来吧！
 initial_location: 市区桌游店 · 三楼包间
 initial_time: 18:59（距午夜 00:00 最终仪式剩 5 小时）

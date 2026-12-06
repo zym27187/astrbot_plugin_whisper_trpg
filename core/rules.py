@@ -893,6 +893,26 @@ _FREEFORM_ARCHETYPES: dict[str, tuple[list[str], list[str], list[str]]] = {
         ["记不清昔日仇家", "疑心偏重"],
         ["磨损徽章", "短匕首", "麻绳", "半张通缉令"],
     ),
+    "夜市占卜师": (
+        ["读心察微", "话术绕晕", "灵异直觉"],
+        ["常被当成神棍", "体力孱弱"],
+        ["旧塔罗牌", "铜钱三枚", "便携折叠凳", "小手电"],
+    ),
+    "退役消防员": (
+        ["破门破障", "火场救援", "扛人狂奔"],
+        ["见险就往里冲", "不善拐弯抹角"],
+        ["多功能消防斧", "防烟面罩", "强光头灯", "救援安全绳"],
+    ),
+    "黑市情报贩": (
+        ["三教九流人脉", "潜行盯梢", "见风使舵"],
+        ["见钱眼开", "仇家不少"],
+        ["加密记事本", "备用假证件", "防身折刀", "强力监听耳机"],
+    ),
+    "落跑实习医学生": (
+        ["应急止血缝合", "毒理病理常识", "熬夜极速检索"],
+        ["见到主任就发抖", "严重咖啡因依赖"],
+        ["便携急救包", "听诊器", "手术剪", "高浓黑咖啡"],
+    ),
 }
 
 # Freeform 各模板专属 4 维属性（总和均为 +3，贴合人设与 2d6 自由叙事检定）
@@ -905,6 +925,10 @@ _FREEFORM_ATTRIBUTES: dict[str, dict[str, int]] = {
     "怪谈电台主播": {"体魄": 0, "机敏": 0, "洞察": 1, "口才": 2},
     "流浪厨师": {"体魄": 1, "机敏": 0, "洞察": 1, "口才": 1},
     "失忆赏金猎人": {"体魄": 1, "机敏": 2, "洞察": 0, "口才": 0},
+    "夜市占卜师": {"体魄": 0, "机敏": 0, "洞察": 1, "口才": 2},
+    "退役消防员": {"体魄": 2, "机敏": 1, "洞察": 0, "口才": 0},
+    "黑市情报贩": {"体魄": 0, "机敏": 1, "洞察": 1, "口才": 1},
+    "落跑实习医学生": {"体魄": 0, "机敏": 1, "洞察": 2, "口才": 0},
 }
 
 _PERSONALITIES = (
@@ -1083,9 +1107,9 @@ def generate_random_character(
             "INT": (sum(roll_ndm(2, 6)) + 6) * 5,
             "EDU": (sum(roll_ndm(2, 6)) + 6) * 5,
         }
-        hp_max = max(8, (attrs["CON"] + attrs["SIZ"]) // 10)
+        hp_max = max(10, (attrs["CON"] + attrs["SIZ"]) // 10)
         mp_max = max(5, attrs["POW"] // 5)
-        san = max(35, min(85, attrs["POW"]))
+        san = max(45, min(85, attrs["POW"]))
         luck = sum(roll_ndm(3, 6)) * 5
 
         if sc_tpl is not None:
@@ -1159,7 +1183,17 @@ def generate_random_character(
             inventory=list(items),
             reroll_count=reroll_count,
         )
-        assign_class_abilities(sheet, overwrite=True, occupation_override=ability_occ_override)
+        assign_class_abilities(
+            sheet,
+            overwrite=True,
+            occupation_override=ability_occ_override,
+            custom_abilities=sc_tpl.abilities if sc_tpl is not None and sc_tpl.abilities else None,
+        )
+        # 保底自洽校验：避免定制职业的主动技依赖项落到基础低值技能（<50）导致几乎必败
+        for ab in sheet.abilities:
+            sk_name = ab.skill_or_stat.strip()
+            if sk_name and sk_name in sheet.skills and sheet.skills[sk_name] < 50:
+                sheet.skills[sk_name] = 50
         return sheet
 
     if rule_system == RuleSystem.DND5E_LITE:
@@ -1245,7 +1279,12 @@ def generate_random_character(
             inventory=list(items),
             reroll_count=reroll_count,
         )
-        assign_class_abilities(sheet, overwrite=True, occupation_override=cls_key)
+        assign_class_abilities(
+            sheet,
+            overwrite=True,
+            occupation_override=cls_key,
+            custom_abilities=sc_tpl.abilities if sc_tpl is not None and sc_tpl.abilities else None,
+        )
         return sheet
 
     # Freeform (2d6)
@@ -1419,11 +1458,11 @@ def sanitize_custom_character(
                 scale = 480 / total_attr
                 for key in base.attributes:
                     base.attributes[key] = max(30, int((base.attributes[key] * scale) // 5) * 5)
-        base.hp_max = max(8, (base.attributes["CON"] + base.attributes["SIZ"]) // 10)
+        base.hp_max = max(10, (base.attributes["CON"] + base.attributes["SIZ"]) // 10)
         base.hp = base.hp_max
         base.mp_max = max(5, base.attributes["POW"] // 5)
         base.mp = base.mp_max
-        base.san = max(35, min(80, base.attributes["POW"]))
+        base.san = max(40, min(80, base.attributes["POW"]))
 
         if isinstance(raw_skills, dict) and raw_skills:
             cleaned: dict[str, int] = dict(_COC_BASE_SKILLS)
@@ -1506,7 +1545,21 @@ def sanitize_custom_character(
         if matched_sc_tpl is not None and matched_sc_tpl.base_occupation
         else ""
     )
-    assign_class_abilities(base, overwrite=True, occupation_override=ability_override)
+    assign_class_abilities(
+        base,
+        overwrite=True,
+        occupation_override=ability_override,
+        custom_abilities=(
+            matched_sc_tpl.abilities
+            if matched_sc_tpl is not None and matched_sc_tpl.abilities
+            else None
+        ),
+    )
+    if rule_system == RuleSystem.COC7_LITE:
+        for ab in base.abilities:
+            sk_name = ab.skill_or_stat.strip()
+            if sk_name and sk_name in base.skills and base.skills[sk_name] < 50:
+                base.skills[sk_name] = 50
     return base
 
 

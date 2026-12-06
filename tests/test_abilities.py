@@ -1096,13 +1096,13 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
         await orch.confirm_character(umo)
         await orch.start_campaign(umo)
 
-        # 未领悟压箱底绝活提示贴合 CoC 文案
-        locked_reply = await orch.submit_whisper(umo, "u1", "玩家A", "用 全盘串联")
+        # 未领悟压箱底绝活提示贴合 CoC 文案（《永冬之岛》王室密使专属高阶技）
+        locked_reply = await orch.submit_whisper(umo, "u1", "玩家A", "用 纵横策谋定局")
         assert locked_reply is not None and "压箱底绝活" in locked_reply.text and "尚未领悟解锁" in locked_reply.text
 
-        # 施放【现场细勘】非战斗探索技
-        cast_reply = await orch.submit_whisper(umo, "u1", "玩家A", "用 现场细勘 排查门厅脚印")
-        assert cast_reply is not None and "已锁定主动技能【现场细勘】" in cast_reply.text
+        # 施放【密探破绽洞察】非战斗探索技
+        cast_reply = await orch.submit_whisper(umo, "u1", "玩家A", "用 密探破绽洞察 排查门厅脚印")
+        assert cast_reply is not None and "已锁定主动技能【密探破绽洞察】" in cast_reply.text
         await orch.trigger_resolve_now(umo)
 
         camp = await storage.get_active_campaign(umo)

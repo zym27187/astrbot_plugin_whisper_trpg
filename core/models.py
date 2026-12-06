@@ -1010,7 +1010,7 @@ class TurnRecord:
 
 @dataclass
 class ScenarioOccupationTemplate:
-    """模组专属或推荐职业模板（支持引用内置标准职业或定义模组定制职业底盘）。"""
+    """模组专属或推荐职业模板（支持引用内置标准职业或定义模组定制职业底盘与专属主动技）。"""
 
     name: str
     base_occupation: str = ""
@@ -1022,6 +1022,7 @@ class ScenarioOccupationTemplate:
     attributes: dict[str, int] = field(default_factory=dict)
     races: list[str] = field(default_factory=list)
     background_hint: str = ""
+    abilities: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

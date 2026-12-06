@@ -134,6 +134,12 @@ class ScenarioRepository:
                         attrs[key] = int(v)
                     except (TypeError, ValueError):
                         continue
+            raw_abilities = item.get("abilities")
+            abilities: list[dict[str, Any]] = []
+            if isinstance(raw_abilities, list):
+                for ab_item in raw_abilities[:5]:
+                    if isinstance(ab_item, dict) and str(ab_item.get("name", "")).strip():
+                        abilities.append(dict(ab_item))
             result.append(
                 ScenarioOccupationTemplate(
                     name=name,
@@ -146,6 +152,7 @@ class ScenarioRepository:
                     attributes=attrs,
                     races=_str_list(item.get("races"), limit=10),
                     background_hint=str(item.get("background_hint", "")).strip()[:180],
+                    abilities=abilities,
                 )
             )
         return result
