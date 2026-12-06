@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .dice import dnd_ability_modifier, pick_random, roll_ndm
+from .dice import dnd_ability_modifier, pick_random, roll_die, roll_ndm
 from .models import (
     CharacterRole,
     CharacterSheet,
@@ -601,13 +601,35 @@ def _apply_character_deltas(
 
     max_san_step = 3 if target.rule_system == RuleSystem.FREEFORM else 15
     san_delta = max(-max_san_step, min(max_san_step, patch.san_delta))
+    actual_san_delta = 0
     if san_delta != 0:
         old_san = target.san
         target.san = max(0, min(target.san_max, target.san + san_delta))
-        actual = target.san - old_san
-        if actual != 0:
+        actual_san_delta = target.san - old_san
+        if actual_san_delta != 0:
             label = "SAN" if target.rule_system == RuleSystem.COC7_LITE else "精神"
-            changes.append(f"{tag}🧠 {label} {old_san} → {target.san} ({actual:+d})")
+            changes.append(f"{tag}🧠 {label} {old_san} → {target.san} ({actual_san_delta:+d})")
+
+    # COC 7e 经典疯狂引擎：单次掉 SAN >= 5 且未归零时，真随机执行灵感(INT)检定判定是否陷入临时疯狂
+    if (
+        target.rule_system == RuleSystem.COC7_LITE
+        and actual_san_delta <= -5
+        and target.san > 0
+    ):
+        int_val = max(15, min(95, int(target.attributes.get("INT", 50))))
+        int_roll = roll_die(100)
+        if int_roll <= int_val:
+            symptom = pick_random(_COC_MADNESS_SYMPTOMS)
+            madness_tag = f"临时疯狂·{symptom}"
+            if not any("临时疯狂" in c for c in target.conditions) and len(target.conditions) < 8:
+                target.conditions.append(madness_tag)
+            changes.append(
+                f"{tag}🌀 单次掉 SAN {actual_san_delta} 触发灵感检定({int_roll}/{int_val}成功) → 陷入【{madness_tag}】！"
+            )
+        else:
+            changes.append(
+                f"{tag}🧠 灵感检定({int_roll}/{int_val}失败)，大脑本能回避真相，侥幸未发疯"
+            )
 
     mp_delta = max(-8, min(8, patch.mp_delta))
     if mp_delta != 0:
@@ -649,6 +671,88 @@ def _apply_character_deltas(
             changes.append(f"{tag}🌀 理智崩塌（永久疯狂）！")
 
     target.updated_at = utc_now_iso()
+    return changes
+
+
+_COC_MADNESS_SYMPTOMS: tuple[str, ...] = (
+    "短暂失忆",
+    "极度偏执",
+    "狂躁幻听",
+    "强迫性重复动作",
+    "歇斯底里失笑",
+    "恐惧性失语僵直",
+    "强烈逃跑冲动",
+    "对某物盲目崇拜",
+    "暴力冲动",
+    "时间感知错乱",
+)
+_DOT_CONDITION_KEYWORDS: tuple[str, ...] = (
+    "流血",
+    "出血",
+    "燃烧",
+    "灼烧",
+    "中毒",
+    "剧毒",
+    "冻伤",
+    "腐蚀",
+)
+_HOT_CONDITION_KEYWORDS: tuple[str, ...] = (
+    "再生",
+    "持续治疗",
+    "生命涌动",
+)
+
+
+def apply_turn_condition_effects(
+    character: CharacterSheet,
+    companions: list[CharacterSheet] | None = None,
+) -> list[str]:
+    """每回合自动结算主角与存活队友的持续伤害（DoT）与再生（HoT）状态效果。
+
+    Args:
+        character: 当前主角角色卡（原地更新）。
+        companions: 当前在队随行队友列表（原地更新）。
+
+    Returns:
+        本回合状态持续效果产生的变动摘要列表。
+    """
+    changes: list[str] = []
+    targets: list[tuple[CharacterSheet, str]] = [(character, "")]
+    for comp in companions or []:
+        targets.append((comp, f"[{comp.name}] "))
+
+    for ch, tag in targets:
+        if not ch.conditions:
+            continue
+        dot_cond = next(
+            (c for c in ch.conditions if any(kw in c for kw in _DOT_CONDITION_KEYWORDS)),
+            None,
+        )
+        if dot_cond is not None and ch.hp > 0:
+            dmg = 1 if ch.rule_system == RuleSystem.FREEFORM else roll_die(4)
+            old_hp = ch.hp
+            ch.hp = max(0, ch.hp - dmg)
+            actual = old_hp - ch.hp
+            if actual > 0:
+                changes.append(f"{tag}🩸 受[{dot_cond}]持续伤害：HP {old_hp}→{ch.hp} (-{actual})")
+            if ch.hp <= 0 and "濒死" not in ch.conditions:
+                ch.conditions.append("濒死")
+                changes.append(f"{tag}💀 因[{dot_cond}]陷入濒死重伤！")
+            ch.updated_at = utc_now_iso()
+
+        hot_cond = next(
+            (c for c in ch.conditions if any(kw in c for kw in _HOT_CONDITION_KEYWORDS)),
+            None,
+        )
+        if hot_cond is not None and 0 < ch.hp < ch.hp_max:
+            heal = 1 if ch.rule_system == RuleSystem.FREEFORM else roll_die(3)
+            old_hp = ch.hp
+            ch.hp = min(ch.hp_max, ch.hp + heal)
+            actual = ch.hp - old_hp
+            if actual > 0:
+                changes.append(f"{tag}🌿 受[{hot_cond}]持续回复：HP {old_hp}→{ch.hp} (+{actual})")
+            ch.updated_at = utc_now_iso()
+
     return changes
 
 

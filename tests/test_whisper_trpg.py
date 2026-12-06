@@ -43,6 +43,7 @@ from astrbot_plugin_whisper_trpg.orchestrator import (
 )
 from astrbot_plugin_whisper_trpg.rules import (
     apply_state_patch,
+    apply_turn_condition_effects,
     generate_random_character,
     parse_rule_system,
     sanitize_custom_character,
@@ -2113,8 +2114,11 @@ async def test_progress_brief_no_spoiler_cache_and_fallback(tmp_path: Path) -> N
         await orchestrator.shutdown()
 
 
-def test_combat_initiative_engine_kills_skip_counterattack_and_heals() -> None:
+def test_combat_initiative_engine_kills_skip_counterattack_and_heals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """验证先攻顺位击杀跳过反击、濒死抢救解除状态、防御姿态及敌人血条面板。"""
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.dice.roll_die", lambda sides: min(sides, 15))
     protag = generate_random_character("g_combat", RuleSystem.DND5E_LITE, name_hint="沈知遥")
     protag.hp = 0
     protag.conditions = ["濒死"]
@@ -2202,8 +2206,11 @@ def test_combat_initiative_engine_kills_skip_counterattack_and_heals() -> None:
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_semi_tactical_combat_flow_and_rollback(tmp_path: Path) -> None:
+async def test_orchestrator_semi_tactical_combat_flow_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """端到端测试：遇敌展开先攻血条面板 -> 多角色先攻结算清场退出战斗 -> 回溯恢复战斗快照。"""
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.dice.roll_die", lambda sides: min(sides, 15))
     storage = TrpgStorage(tmp_path / "combat_flow.db")
     backend = FakeLlmBackend(
         [
@@ -2475,3 +2482,197 @@ async def test_protagonist_dying_two_turn_rescue_and_timeout_death(tmp_path: Pat
         assert dead_p is not None and dead_p.status == CharacterStatus.DEAD
     finally:
         await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_startup_recovers_interrupted_campaigns(tmp_path: Path) -> None:
+    """验证重启/热重载后，卡在 RESOLVING 或 COLLECTING 的活跃团会在 initialize() 时自动恢复。"""
+    db_path = tmp_path / "recover.db"
+    storage1 = TrpgStorage(db_path)
+    orch1 = TrpgOrchestrator(
+        storage=storage1,
+        llm_service=TrpgLlmService(FakeLlmBackend([])),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch1.initialize()
+    try:
+        for umo, stuck_phase in (
+            ("aiocqhttp:GroupMessage:88001", CampaignPhase.RESOLVING),
+            ("aiocqhttp:GroupMessage:88002", CampaignPhase.COLLECTING),
+        ):
+            await orch1.bind_group(umo, "admin")
+            await orch1.select_scenario(umo, "星夜庭")
+            await orch1.create_random_character(umo)
+            await orch1.confirm_character(umo)
+            await orch1.start_campaign(umo)
+            camp = await storage1.get_active_campaign(umo)
+            assert camp is not None
+            camp.phase = stuck_phase
+            await storage1.save_campaign(camp)
+    finally:
+        await orch1.shutdown()
+
+    # 模拟插件重启后重新初始化
+    storage2 = TrpgStorage(db_path)
+    orch2 = TrpgOrchestrator(
+        storage=storage2,
+        llm_service=TrpgLlmService(FakeLlmBackend([])),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch2.initialize()
+    try:
+        assert len(orch2.recovered_campaigns) == 2
+        for umo in ("aiocqhttp:GroupMessage:88001", "aiocqhttp:GroupMessage:88002"):
+            camp = await storage2.get_active_campaign(umo)
+            assert camp is not None
+            assert camp.phase == CampaignPhase.WAITING_WHISPERS
+            # 恢复后可以正常接收群友低语，不再报“正在结算中”
+            res = await orch2.submit_whisper(umo, "u1", "群友", "我们继续前进")
+            assert res is not None and "正在执行上一轮" not in res.text
+    finally:
+        await orch2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sensitive_command_permission_guards(tmp_path: Path) -> None:
+    """验证高风险团控保护开启时，路人误触 /trpg 立即行动 会被拦截，已发言者与队友/管理员放行。"""
+    storage = TrpgStorage(tmp_path / "perm.db")
+    backend = FakeLlmBackend(
+        [
+            json.dumps(
+                {
+                    "name": "铁砧",
+                    "occupation": "战士",
+                    "appearance": "厚重板甲。",
+                    "personality": "沉稳",
+                    "background": "盾卫。",
+                    "traits": ["坚定"],
+                    "flaws": ["路痴"],
+                    "inventory": ["塔盾"],
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "小队稳步向前推进。",
+                    "state_patch": {"suggested_actions": ["继续走", "侦查", "休息"]},
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            whisper_collect_seconds=60,
+            enable_card_image=False,
+            restrict_sensitive_commands=True,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:88003"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        await orchestrator.select_scenario(umo, "星夜庭")
+        await orchestrator.create_random_character(umo)
+        await orchestrator.confirm_character(umo)
+        await orchestrator.create_user_random_character(umo, "mate1", "队友甲")
+        await orchestrator.join_party(umo, "mate1", "队友甲")
+        await orchestrator.start_campaign(umo)
+
+        # 1. 无人低语时，非管理员路人被拦截
+        denied_idle = await orchestrator.trigger_resolve_now(
+            umo, operator_id="stranger", is_admin=False
+        )
+        assert denied_idle is not None and "仅管理员或在队队友" in denied_idle.text
+
+        # 2. 低语收集期，未发言路人被拦截，本回合发言者放行
+        await orchestrator.submit_whisper(umo, "speaker1", "参谋", "先探查门锁")
+        denied_collect = await orchestrator.trigger_resolve_now(
+            umo, operator_id="stranger", is_admin=False
+        )
+        assert denied_collect is not None and "仅管理员、在队队友或本回合已发言群友" in denied_collect.text
+
+        allowed_speaker = await orchestrator.trigger_resolve_now(
+            umo, operator_id="speaker1", is_admin=False
+        )
+        assert allowed_speaker is None
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None and camp.turn_count == 1
+    finally:
+        await orchestrator.shutdown()
+
+
+def test_condition_mechanics_dot_hot_and_coc_madness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证异常状态自动影响骰点、每回合 DoT/HoT 结算以及 COC 单次掉 SAN>=5 触发临时疯狂。"""
+    # 1. 减益/增益状态对骰点检定的真实影响
+    dnd_char = generate_random_character("g_cond", RuleSystem.DND5E_LITE, name_hint="林野")
+    dnd_char.conditions = ["中毒"]
+    res_debuff = perform_check(dnd_char, CheckRequest(skill_or_stat="力量", dc=12))
+    assert len(res_debuff.rolls) == 2
+    assert "2d20kl1" in res_debuff.expression
+    assert "受[中毒]影响" in res_debuff.detail
+
+    dnd_char.conditions = ["祝福"]
+    res_buff = perform_check(dnd_char, CheckRequest(skill_or_stat="力量", dc=12))
+    assert len(res_buff.rolls) == 2
+    assert "2d20kh1" in res_buff.expression
+    assert "受[祝福]增益" in res_buff.detail
+
+    dnd_char.conditions = ["祝福", "中毒"]
+    res_neutral = perform_check(dnd_char, CheckRequest(skill_or_stat="力量", dc=12))
+    assert len(res_neutral.rolls) == 1
+    assert "效果抵消" in res_neutral.detail
+
+    # 2. 每回合持续伤害（DoT）与再生（HoT）
+    dnd_char.hp = 10
+    dnd_char.hp_max = 16
+    dnd_char.conditions = ["流血"]
+    ally = generate_random_character("g_cond", RuleSystem.DND5E_LITE, name_hint="牧师")
+    ally.hp = 8
+    ally.hp_max = 16
+    ally.conditions = ["再生"]
+    dot_changes = apply_turn_condition_effects(dnd_char, [ally])
+    assert dnd_char.hp < 10
+    assert ally.hp > 8
+    assert any("受[流血]持续伤害" in c for c in dot_changes)
+    assert any("受[再生]持续回复" in c for c in dot_changes)
+
+    # 3. COC 单次掉 SAN >= 5 触发灵感检定 -> 陷入临时疯狂 -> 后续检定自动附加惩罚骰
+    coc_char = generate_random_character("g_cond", RuleSystem.COC7_LITE, name_hint="调查员")
+    coc_char.attributes["INT"] = 80
+    coc_char.san = 60
+    coc_char.san_max = 80
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.rules.roll_die", lambda _s: 20)
+    changes = apply_state_patch(coc_char, WorldState(), StatePatch(san_delta=-6))
+    assert coc_char.san == 54
+    assert any("临时疯狂·" in c for c in coc_char.conditions)
+    assert any("陷入【临时疯狂·" in c for c in changes)
+
+    mad_check = perform_check(coc_char, CheckRequest(skill_or_stat="侦查"))
+    assert "惩罚骰" in mad_check.expression
+    assert "临时疯狂" in mad_check.detail

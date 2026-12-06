@@ -1,0 +1,842 @@
+"""编排器团务生命周期模块：开团、状态查询、零剧透进度梗概、暂停/继续、结团、回溯与战报。"""
+
+from __future__ import annotations
+
+import logging
+
+from .dice import format_combat_panel
+from .image_gen import evaluate_key_moment
+from .llm_client import format_llm_error, pick_random_mutator
+from .models import (
+    CampaignPhase,
+    CampaignState,
+    CharacterSheet,
+    CharacterStatus,
+    PartyMember,
+    PartyMemberStatus,
+    WorldState,
+)
+from .orchestrator_types import ForwardSegment, ReplyPayload
+from .rules import rule_system_label
+
+try:
+    from astrbot.api import logger
+except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时兜底
+    logger = logging.getLogger(__name__)
+
+
+class CampaignMixin:
+    """跑团启停、状态与进度梗概查询、回溯与战报导出能力。"""
+
+    async def start_campaign(self, group_umo: str, topic: str = "") -> ReplyPayload:
+        """使用当前已选定筹备模组与锁定主角卡正式开启一场跑团（先选团再车卡，严格一团一卡）。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+
+        # 快捷入口：若尚未选团但用户直接发了 `/trpg 开团 <模组名或主题>`，自动转入选团筹备态
+        if topic.strip():
+            existing_campaign = await self._storage.get_active_campaign(group_umo)
+            existing_prep = await self._storage.get_preparation(group_umo)
+            if existing_campaign is None and existing_prep is None:
+                return await self.select_scenario(group_umo, topic)
+
+        async with self._get_lock(group_umo):
+            existing = await self._storage.get_active_campaign(group_umo)
+            if existing is not None:
+                return ReplyPayload(
+                    text=f"⚠️ 本群已有进行中的团《{existing.title}》（第 {existing.turn_count} 回合）。如需重开请先 `/trpg 结束`。"
+                )
+
+            prep = await self._storage.get_preparation(group_umo)
+            if prep is None:
+                return ReplyPayload(
+                    text=(
+                        "⚠️ 尚未选定本局模组！本系统采用【先选团、再车卡、一团一卡】流程：\n"
+                        "1. 发 `/trpg 模组` 查看内置剧本，再发 `/trpg 选团 <模组名或自定义主题>`\n"
+                        "2. 为本局车卡并确认：`/trpg 车卡 随机` → `/trpg 车卡 确认`\n"
+                        "3. 发送 `/trpg 开团` 正式出发！"
+                    )
+                )
+
+            # 解析开团指令中可选的 `变体/原版` 覆盖，若附带了其他不同模组名则拦截防串团
+            query, _, override_mutator = self._parse_topic_modifiers(topic)
+            if query:
+                matched_query = self._scenarios.find_scenario(query)
+                same_scenario = (
+                    (matched_query is not None and matched_query.slug == prep.scenario_slug)
+                    or query.lower() == prep.title.lower()
+                    or (prep.scenario_slug and query.lower() == prep.scenario_slug.lower())
+                    or query.lower() in prep.title.lower()
+                )
+                if not same_scenario:
+                    return ReplyPayload(
+                        text=(
+                            f"⚠️ 当前已为《{prep.title}》筹备开团，不能直接开另一个模组「{query}」。\n"
+                            "如需更换模组请先发送 `/trpg 选团 <新模组名或主题>` 并重新车卡，或直接发 `/trpg 开团` 启动当前已筹备的团。"
+                        )
+                    )
+
+            character = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+            if character is None:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ 尚未为《{prep.title}》锁定主角角色卡！\n"
+                        "请先发 `/trpg 车卡 随机`（或定制/向导）并 `/trpg 车卡 确认`，再发 `/trpg 开团`。"
+                    )
+                )
+
+            if character.rule_system != prep.rule_system:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ 当前主角卡规则（{rule_system_label(character.rule_system)}）与已选模组《{prep.title}》"
+                        f"（{rule_system_label(prep.rule_system)}）不一致。\n"
+                        "请重新发送 `/trpg 车卡 随机` 并 `/trpg 车卡 确认` 后再开团。"
+                    )
+                )
+
+            force_mutator = (
+                override_mutator if override_mutator is not None else prep.force_mutator
+            )
+            scenario = (
+                self._scenarios.find_scenario(prep.scenario_slug)
+                if prep.scenario_slug
+                else None
+            )
+
+            if scenario is not None:
+                title = scenario.title
+                scenario_summary = scenario.summary
+                min_players = scenario.min_players
+                max_players = min(scenario.max_players, self._config.max_party_size)
+                # 深拷贝一份本局独立大纲，确保绝不污染原模组定义
+                secret = dict(scenario.secret_outline)
+                world = WorldState(
+                    scene_title="序幕",
+                    scene_location=scenario.initial_location,
+                    time_label=scenario.initial_time,
+                    current_narration=scenario.opening_scene,
+                    suggested_actions=list(scenario.suggested_actions),
+                )
+            else:
+                theme = prep.title or "暴风雪山庄的诡异委托"
+                scenario_summary = prep.summary or theme
+                min_players = prep.min_players
+                max_players = min(prep.max_players, self._config.max_party_size)
+                waiting_preview = await self._storage.list_party_members(
+                    group_umo,
+                    campaign_id=None,
+                    statuses=(PartyMemberStatus.READY,),
+                    with_characters=True,
+                )
+                preview_companions = [
+                    m.character
+                    for m in waiting_preview[: max(0, max_players - 1)]
+                    if m.character is not None
+                    and m.character.rule_system == character.rule_system
+                ]
+                try:
+                    generated = await self._llm.generate_improv_scenario(
+                        umo=group_umo,
+                        theme=theme,
+                        character=character,
+                        companions=preview_companions,
+                    )
+                except Exception as exc:
+                    err_desc = format_llm_error(exc)
+                    logger.warning("即兴开团剧本生成失败（%s）", err_desc)
+                    return ReplyPayload(
+                        text=(
+                            f"⚠️ 即兴剧本生成失败：{err_desc}\n"
+                            "本次开团未启动，请稍后重试，或发送 `/trpg 选团 <内置模组名>` 更换内置模组。"
+                        )
+                    )
+                title = str(generated.get("title", theme))[:30]
+                secret = dict(generated.get("secret_outline", {}))
+                world = WorldState(
+                    scene_title="序幕",
+                    scene_location=str(generated.get("initial_location", "未知之地"))[:40],
+                    time_label=str(generated.get("initial_time", "第 1 天 · 深夜"))[:30],
+                    current_narration=str(generated.get("opening_scene", "")).strip(),
+                    suggested_actions=[
+                        str(x).strip()
+                        for x in list(generated.get("suggested_actions", []))
+                        if str(x).strip()
+                    ][:3],
+                )
+
+            # 周目检测与逻辑自洽扭曲词缀（仅写入本局 campaigns.scenario_secret，严格周目隔离）
+            past_runs = await self._storage.count_campaigns_by_title(group_umo, title)
+            run_number = past_runs + 1
+            should_mutate = (
+                force_mutator
+                if force_mutator is not None
+                else (self._config.enable_replay_mutator and run_number >= 2)
+            )
+            mutator_notice = ""
+            if should_mutate:
+                m_code, m_label, m_directive = pick_random_mutator()
+                try:
+                    mutated = await self._llm.apply_scenario_mutator(
+                        umo=group_umo,
+                        title=title,
+                        rule_system=character.rule_system,
+                        opening_scene=world.current_narration,
+                        secret_outline=secret,
+                        mutator_code=m_code,
+                        mutator_label=m_label,
+                        mutator_directive=m_directive,
+                        run_number=run_number,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "周目扭曲词缀改写失败（%s），安全回退为原模组大纲", format_llm_error(exc)
+                    )
+                    mutated = {}
+
+                if mutated and isinstance(mutated.get("secret_outline"), dict):
+                    secret = dict(mutated["secret_outline"])
+                    m_name = str(mutated.get("mutator_name", "")).strip()[:24] or m_label
+                    m_hint = (
+                        str(mutated.get("public_hint", "")).strip()[:120]
+                        or "今晚的气息似乎与传闻略有不同，请小心应对。"
+                    )
+                    if mutated.get("opening_scene"):
+                        world.current_narration = str(mutated["opening_scene"]).strip()
+                    secret["_mutator"] = {
+                        "code": m_code,
+                        "label": m_label,
+                        "name": m_name,
+                        "public_hint": m_hint,
+                        "run_number": run_number,
+                    }
+                    mutator_notice = (
+                        f"🌀 第 {run_number} 周目专属词缀【{m_name}】（仅本局生效）：{m_hint}"
+                    )
+
+            adaptation_note = await self._adapt_character_for_scenario(
+                group_umo=group_umo,
+                character=character,
+                scenario_title=title,
+                opening_scene=world.current_narration,
+                scenario_summary=scenario_summary,
+            )
+            if adaptation_note or character.persona_prompt:
+                await self._storage.save_character(character)
+
+            if world.scene_location and world.scene_location not in world.visited_locations:
+                world.visited_locations.append(world.scene_location)
+
+            campaign = CampaignState(
+                group_umo=group_umo,
+                character_id=int(character.id or 0),
+                title=title,
+                rule_system=character.rule_system,
+                phase=CampaignPhase.WAITING_WHISPERS,
+                scenario_secret=secret,
+                world_state=world,
+                story_summary="",
+                turn_count=0,
+                min_players=min_players,
+                max_players=max_players,
+                party_locked=False,
+            )
+            campaign = await self._storage.save_campaign(campaign)
+            # 筹备已转为正式团，清除筹备槽
+            await self._storage.delete_preparation(group_umo)
+
+            # 将开团前已集结的同规则队友编入本局（按先来后到至 max_players - 1）
+            admitted_members = await self._storage.bind_waiting_party_to_campaign(
+                group_umo,
+                int(campaign.id or 0),
+                max_companions=max(0, max_players - 1),
+            )
+            companions = [
+                m.character
+                for m in admitted_members
+                if m.character is not None
+                and m.character.rule_system == campaign.rule_system
+            ]
+
+            pov_reaction = await self._refresh_pov_proposals(
+                group_umo=group_umo,
+                character=character,
+                campaign=campaign,
+                scene_narration=world.current_narration,
+                recent_turns=[],
+                companions=companions,
+            )
+
+            # 审批并后台异步绘制开团序幕封面 CG（零阻塞开场白）
+            opening_cg = evaluate_key_moment(
+                campaign=campaign,
+                character=character,
+                is_opening=True,
+                cooldown_turns=self._config.cg_cooldown_turns,
+                max_auto_cg=self._config.max_auto_cg_per_campaign,
+            )
+            if opening_cg.should_draw and self._is_image_gen_ready():
+                campaign.world_state.auto_cg_count += 1
+                campaign.world_state.last_cg_turn = 0
+                self._schedule_scene_cg(
+                    group_umo=group_umo,
+                    campaign=campaign,
+                    character=character,
+                    companions=companions,
+                    narration=world.current_narration,
+                    trigger_reason=opening_cg.reason,
+                )
+
+            campaign = await self._storage.save_campaign(campaign)
+            self._pending_whispers[group_umo] = {}
+            self._consecutive_auto_turns[group_umo] = 0
+            auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
+
+            total_party = 1 + len(companions)
+            party_notice = ""
+            if total_party < min_players:
+                party_notice = (
+                    f"⚖️ 当前小队 {total_party} 人（低于模组推荐 {min_players}~{max_players} 人），"
+                    "已自动启用动态难度适配；群友也可随时 `/trpg 我的卡 随机` + `/trpg 入队` 中途合流！"
+                )
+            elif companions:
+                names = "、".join(f"{c.name}({c.occupation})" for c in companions)
+                party_notice = f"🛡️ 同行队友（{total_party}/{max_players} 人）：{names}"
+
+            return self._build_scene_payload(
+                campaign=campaign,
+                character=character,
+                narration=world.current_narration,
+                changes=[],
+                companions=companions,
+                pov_reaction=pov_reaction,
+                adaptation_note=adaptation_note,
+                party_notice=party_notice,
+                mutator_notice=mutator_notice,
+                is_opening=True,
+                auto_scheduled=auto_scheduled,
+            )
+
+    async def get_status_payload(self, group_umo: str) -> ReplyPayload:
+        """返回本群当前跑团状态速览。"""
+        bound = await self._storage.is_group_bound(group_umo)
+        if not bound:
+            return ReplyPayload(text="ℹ️ 本群尚未绑定跑团，发送 `/trpg 绑定` 即可启用。")
+
+        campaign = await self._storage.get_active_campaign(group_umo)
+        if campaign is None:
+            prep = await self._storage.get_preparation(group_umo)
+            if prep is None:
+                return ReplyPayload(
+                    text="🟡 已绑定｜尚未选团。发 `/trpg 模组` 查看内置剧本，再发 `/trpg 选团 <模组名或主题>` 开始筹备！"
+                )
+            char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+            draft = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+            waiting = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=None,
+                statuses=(PartyMemberStatus.READY,),
+                with_characters=False,
+            )
+            eff_max = min(prep.max_players, self._config.max_party_size)
+            if char:
+                return ReplyPayload(
+                    text=(
+                        f"🟢 筹备就绪｜模组：《{prep.title}》（{rule_system_label(prep.rule_system)}）\n"
+                        f"主角：{char.name}（{char.occupation}）｜已集结队友：{len(waiting)} 人（编制上限 {eff_max} 人）\n"
+                        "发送 `/trpg 开团` 正式踏入冒险！"
+                    )
+                )
+            if draft:
+                return ReplyPayload(
+                    text=(
+                        f"🟡 筹备中｜模组：《{prep.title}》（{rule_system_label(prep.rule_system)}）\n"
+                        f"主角草稿：{draft.name}（{draft.occupation}，待确认）｜已集结队友：{len(waiting)} 人\n"
+                        "发送 `/trpg 车卡 确认` 锁定主角，或 `/trpg 车卡 随机` 重投。"
+                    )
+                )
+            return ReplyPayload(
+                text=(
+                    f"🟡 筹备中｜模组：《{prep.title}》（{rule_system_label(prep.rule_system)}｜推荐 {prep.min_players}~{eff_max} 人）\n"
+                    "尚未创建主角卡，请发送 `/trpg 车卡 随机`、`/trpg 车卡 定制 <描述>` 或 `/trpg 车卡 向导`。"
+                )
+            )
+
+        char = await self._storage.get_character_by_id(campaign.character_id)
+        pending = self._pending_whispers.get(group_umo, {})
+        idle_rem = self._remaining_idle_seconds(group_umo)
+        collect_rem = self._remaining_collect_seconds(group_umo)
+        if campaign.phase == CampaignPhase.WAITING_WHISPERS:
+            if idle_rem is not None:
+                wait_desc = f"等待干预（约 {idle_rem} 秒后无人干预将由主角自动推进）"
+            elif self._is_auto_advance_paused_by_limit(group_umo):
+                wait_desc = "已达连续自动推进上限，等待群友低语唤醒"
+            else:
+                wait_desc = "等待首条脑内低语"
+        else:
+            wait_desc = ""
+        collect_tip = f"，约 {collect_rem} 秒后结算" if collect_rem is not None else ""
+        phase_zh = {
+            CampaignPhase.WAITING_WHISPERS: wait_desc,
+            CampaignPhase.COLLECTING: f"低语收集中（已收到 {len(pending)} 位群友{collect_tip}）",
+            CampaignPhase.RESOLVING: "DM 结算中",
+            CampaignPhase.PAUSED: "已暂停",
+        }.get(campaign.phase, campaign.phase.value)
+
+        mutator_meta = (
+            campaign.scenario_secret.get("_mutator")
+            if isinstance(campaign.scenario_secret, dict)
+            else None
+        )
+        mutator_line = ""
+        if isinstance(mutator_meta, dict) and mutator_meta.get("name"):
+            mutator_line = (
+                f"\n本周目词缀：🌀 【{mutator_meta['name']}】"
+                f"（第 {mutator_meta.get('run_number', 1)} 周目，仅本局生效）"
+            )
+        segments: list[ForwardSegment] = [
+            ForwardSegment(
+                sender=f"🎭 跑团进度 · 《{campaign.title}》",
+                text=(
+                    f"回合：第 {campaign.turn_count} 回合\n"
+                    f"阶段：{phase_zh}\n"
+                    f"当前场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）"
+                    f"{mutator_line}"
+                ),
+            )
+        ]
+        team_lines: list[str] = []
+        if char:
+            team_lines.append("👑 主角：" + self._format_short_member_bar(char))
+        if campaign.world_state.protag_dying_turns > 0:
+            team_lines.append(
+                f"🚨 濒死抢救倒计时：主角仅剩 {campaign.world_state.protag_dying_turns} 回合抢救窗口，请尽快急救/治疗！"
+            )
+        party_members = await self._storage.list_party_members(
+            group_umo,
+            campaign_id=int(campaign.id or 0),
+            statuses=(
+                PartyMemberStatus.ACTIVE,
+                PartyMemberStatus.PENDING_JOIN,
+                PartyMemberStatus.PENDING_LEAVE,
+            ),
+            with_characters=True,
+        )
+        if party_members:
+            eff_max = min(campaign.max_players, self._config.max_party_size)
+            active_cnt = sum(
+                1
+                for m in party_members
+                if m.status in (PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN)
+            )
+            team_lines.append(
+                f"🛡️ 随行队友（共 {1 + active_cnt}/{eff_max} 人）："
+                + "；".join(
+                    f"{m.character.name}({'候补' if m.status == PartyMemberStatus.PENDING_JOIN else '待离队' if m.status == PartyMemberStatus.PENDING_LEAVE else f'HP {m.character.hp}/{m.character.hp_max}'})"
+                    for m in party_members
+                    if m.character is not None
+                )
+            )
+        if team_lines:
+            segments.append(ForwardSegment(sender="📊 小队当前状态", text="\n".join(team_lines)))
+        if campaign.world_state.combat and campaign.world_state.combat.active:
+            segments.append(
+                ForwardSegment(
+                    sender=f"⚔️ 战斗态势 · 第 {max(1, campaign.world_state.combat.round_no)} 轮",
+                    text=format_combat_panel(campaign.world_state.combat),
+                )
+            )
+        if campaign.world_state.clues:
+            segments.append(
+                ForwardSegment(
+                    sender=f"🔎 已获线索（{len(campaign.world_state.clues)}）",
+                    text="\n".join(f"- {c}" for c in campaign.world_state.clues[-8:]),
+                )
+            )
+        if pending:
+            segments.append(
+                ForwardSegment(
+                    sender=f"🌀 本回合已收集指令（{len(pending)}）",
+                    text="\n".join(f"- [{w.user_name}]: {w.content}" for w in pending.values()),
+                )
+            )
+        return ReplyPayload(segments=segments)
+
+    async def get_progress_brief_payload(self, group_umo: str) -> ReplyPayload:
+        """为懒得翻聊天记录的群友生成一分钟跟团进度梗概（零剧透）。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="ℹ️ 本群尚未绑定跑团，发送 `/trpg 绑定` 即可启用。")
+
+        campaign = await self._storage.get_active_campaign(group_umo)
+        if campaign is None:
+            prep = await self._storage.get_preparation(group_umo)
+            if prep is not None:
+                char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+                draft = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+                waiting = await self._storage.list_party_members(
+                    group_umo,
+                    campaign_id=None,
+                    statuses=(PartyMemberStatus.READY,),
+                    with_characters=True,
+                )
+                eff_max = min(prep.max_players, self._config.max_party_size)
+                protag_desc = (
+                    f"{char.name}（{char.occupation}，已锁定）"
+                    if char is not None
+                    else (
+                        f"{draft.name}（{draft.occupation}，草稿待确认）"
+                        if draft is not None
+                        else "尚未车卡"
+                    )
+                )
+                comp_names = (
+                    "、".join(m.character.name for m in waiting if m.character is not None)
+                    or "暂无（可发 `/trpg 队友卡 随机` + `/trpg 入队` 加入）"
+                )
+                intro_lines = [
+                    f"📦 筹备模组：《{prep.title}》（{rule_system_label(prep.rule_system)}｜编制上限 {eff_max} 人）",
+                    f"👑 主角：{protag_desc}",
+                    f"🛡️ 已集结队友（{len(waiting)} 人）：{comp_names}",
+                ]
+                if prep.summary.strip():
+                    intro_lines.append(f"\n📖 模组简介：{prep.summary.strip()}")
+                if prep.opening_scene.strip():
+                    intro_lines.append(f"🌅 开场引子：{prep.opening_scene.strip()[:260]}")
+                intro_lines.append("\n💡 尚未正式开团，确认主角后发送 `/trpg 开团` 即可出发！")
+                return ReplyPayload(
+                    segments=[
+                        ForwardSegment(
+                            sender=f"🎬 筹备梗概 · 《{prep.title}》",
+                            text="\n".join(intro_lines),
+                        )
+                    ]
+                )
+
+            latest = await self._storage.get_latest_campaign(group_umo)
+            if latest is not None:
+                summary_preview = (
+                    latest.story_summary.strip()
+                    or latest.world_state.current_narration.strip()[:260]
+                    or "（暂无剧情摘要）"
+                )
+                return ReplyPayload(
+                    segments=[
+                        ForwardSegment(
+                            sender=f"🏁 上局回顾 · 《{latest.title}》",
+                            text=(
+                                f"ℹ️ 本群当前没有进行中的跑团。\n"
+                                f"最近一局《{latest.title}》已于第 {latest.turn_count} 回合结团：\n\n"
+                                f"{summary_preview}\n\n"
+                                "发送 `/trpg 战报` 可查看完整精彩战报，或发 `/trpg 选团 <模组名>` 开启新团！"
+                            ),
+                        )
+                    ]
+                )
+            return ReplyPayload(
+                text="ℹ️ 本群尚未开团，也没有筹备中的模组。发送 `/trpg 模组` 查看剧本，或 `/trpg 选团 <模组名>` 开始筹备！"
+            )
+
+        char = await self._storage.get_character_by_id(campaign.character_id)
+        if char is None:
+            return ReplyPayload(text="ℹ️ 找不到当前跑团的主角档案。")
+
+        party_members = await self._storage.list_party_members(
+            group_umo,
+            campaign_id=int(campaign.id or 0),
+            statuses=(
+                PartyMemberStatus.ACTIVE,
+                PartyMemberStatus.PENDING_JOIN,
+                PartyMemberStatus.PENDING_LEAVE,
+            ),
+            with_characters=True,
+        )
+        active_companions = [
+            m.character
+            for m in party_members
+            if m.status == PartyMemberStatus.ACTIVE and m.character is not None
+        ]
+        turns = await self._storage.get_recent_turns(int(campaign.id or 0), limit=8)
+
+        # 生成或命中缓存的一分钟前情梗概（第 0 回合直接展示开场场景，不额外消耗 LLM）
+        if campaign.turn_count == 0 or not turns:
+            opening_text = campaign.world_state.current_narration.strip() or "冒险刚刚拉开序幕。"
+            brief_text = f"【冒险刚刚开场 · 尚未推进回合】\n{opening_text}"
+        else:
+            cache_key = (
+                int(campaign.id or 0),
+                campaign.turn_count,
+                int(turns[-1].id or 0),
+                tuple(c.name for c in active_companions),
+            )
+            cached = self._progress_brief_cache.get(group_umo)
+            if cached is not None and cached[0] == cache_key:
+                brief_text = cached[1]
+            else:
+                try:
+                    generated = await self._llm.generate_progress_brief(
+                        umo=group_umo,
+                        character=char,
+                        campaign=campaign,
+                        turns=turns,
+                        companions=active_companions,
+                    )
+                    if not generated:
+                        raise ValueError("模型未返回有效梗概文本")
+                    brief_text = generated
+                    self._progress_brief_cache[group_umo] = (cache_key, brief_text)
+                except Exception as exc:
+                    err_desc = format_llm_error(exc)
+                    logger.warning("跑团进度梗概 LLM 生成失败（%s），降级使用结构化摘要", err_desc)
+                    fallback_parts = [f"⚠️ 梗概润色暂时不可用（{err_desc}），已为你整理快速跟团摘要：\n"]
+                    if campaign.story_summary.strip():
+                        fallback_parts.append(f"【前情摘要】\n{campaign.story_summary.strip()}")
+                    recent_digest = [
+                        f"• R{t.turn_no}：{t.bot_decision[:50]} → {t.dm_narration[:70]}"
+                        for t in turns[-3:]
+                    ]
+                    if recent_digest:
+                        fallback_parts.append("【最近几回合】\n" + "\n".join(recent_digest))
+                    if campaign.world_state.current_narration.strip():
+                        fallback_parts.append(
+                            f"【当前画面】\n{campaign.world_state.current_narration.strip()[:220]}"
+                        )
+                    brief_text = "\n\n".join(fallback_parts)
+
+        phase_label = {
+            CampaignPhase.WAITING_WHISPERS: "等待干预中",
+            CampaignPhase.COLLECTING: "低语收集中",
+            CampaignPhase.RESOLVING: "DM 结算中",
+            CampaignPhase.PAUSED: "已暂停（发 `/w` 或 `/trpg 继续` 可唤醒）",
+        }.get(campaign.phase, campaign.phase.value)
+
+        situation_lines = [
+            f"📌 进度：第 {campaign.turn_count} 回合｜{phase_label}",
+            f"🗺️ 地点：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）",
+            f"👑 主角：{self._format_short_member_bar(char)}",
+        ]
+        if campaign.world_state.protag_dying_turns > 0:
+            situation_lines.append(
+                f"🚨 濒死抢救警报：主角仅剩 {campaign.world_state.protag_dying_turns} 回合抢救窗口！"
+            )
+        if party_members:
+            member_desc = "；".join(
+                f"{m.character.name}({'候补合流中' if m.status == PartyMemberStatus.PENDING_JOIN else '申请离队中' if m.status == PartyMemberStatus.PENDING_LEAVE else f'HP {m.character.hp}/{m.character.hp_max}'})"
+                for m in party_members
+                if m.character is not None
+            )
+            if member_desc:
+                situation_lines.append(f"🛡️ 随行队友：{member_desc}")
+        if campaign.world_state.combat and campaign.world_state.combat.active:
+            situation_lines.append("\n" + format_combat_panel(campaign.world_state.combat))
+
+        if campaign.world_state.clues:
+            clues_block = "\n".join(f"• {c}" for c in campaign.world_state.clues[-8:])
+            situation_lines.append(f"\n🔎 关键公开线索（共 {len(campaign.world_state.clues)} 条）：\n{clues_block}")
+
+        if campaign.world_state.suggested_actions:
+            actions_block = "\n".join(
+                f"{idx}. {act}"
+                for idx, act in enumerate(campaign.world_state.suggested_actions, 1)
+            )
+            situation_lines.append(
+                f"\n🧭 当前可选方向：\n{actions_block}\n"
+                "💬 直接发 `/w 1~3` 或 `/w <你的想法>` 即可无缝跟团！"
+            )
+        else:
+            situation_lines.append("\n💬 直接发 `/w <你的想法>` 即可传达脑内低语或操控队友参与本回合！")
+
+        return ReplyPayload(
+            segments=[
+                ForwardSegment(
+                    sender=f"🎬 前情提要 · 《{campaign.title}》（第 {campaign.turn_count} 回合）",
+                    text=brief_text,
+                ),
+                ForwardSegment(
+                    sender="📍 眼下局势与快速跟团",
+                    text="\n".join(situation_lines),
+                ),
+            ]
+        )
+
+    async def pause_campaign(self, group_umo: str) -> ReplyPayload:
+        """暂停当前跑团与倒计时。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前没有进行中的跑团。")
+            if campaign.phase == CampaignPhase.PAUSED:
+                return ReplyPayload(text="ℹ️ 跑团已经处于暂停状态。")
+            self._cancel_all_timers(group_umo)
+            campaign.phase = CampaignPhase.PAUSED
+            await self._storage.save_campaign(campaign)
+            return ReplyPayload(text=f"⏸️ 已暂停《{campaign.title}》。发送 `/trpg 继续` 可随时恢复。")
+
+    async def resume_campaign(self, group_umo: str) -> ReplyPayload:
+        """恢复已暂停的跑团。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前没有可恢复的跑团。")
+            if campaign.phase != CampaignPhase.PAUSED:
+                return ReplyPayload(text="ℹ️ 当前跑团并未暂停。")
+            campaign.phase = CampaignPhase.WAITING_WHISPERS
+            await self._storage.save_campaign(campaign)
+            self._pending_whispers[group_umo] = {}
+            self._consecutive_auto_turns[group_umo] = 0
+            auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
+            auto_tip = (
+                f"（若 {self._config.idle_auto_advance_seconds} 秒无人干预，主角将自主择一推进）"
+                if auto_scheduled
+                else ""
+            )
+            return ReplyPayload(
+                text=(
+                    f"▶️ 已恢复《{campaign.title}》（当前：{campaign.world_state.scene_location}）。\n"
+                    f"群友们可以继续通过 `/w 1~3`、`/w <建议>` 或 `@我` 传达脑内低语！{auto_tip}"
+                )
+            )
+
+    async def end_campaign(self, group_umo: str) -> ReplyPayload:
+        """强制结团并生成战报总结。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前没有进行中的跑团。")
+            self._cancel_all_timers(group_umo)
+            self._pending_whispers.pop(group_umo, None)
+            self._consecutive_auto_turns.pop(group_umo, None)
+            campaign.phase = CampaignPhase.ENDED
+            await self._storage.save_campaign(campaign)
+            char = await self._storage.get_character_by_id(campaign.character_id)
+            turns = await self._storage.get_all_turns(int(campaign.id or 0))
+            # 严格一团一卡：结团自动归档本局主角与所有参战/活跃队友卡
+            archived_count = await self._archive_session_characters(group_umo)
+
+        if char is not None:
+            try:
+                report = await self._llm.generate_campaign_report(
+                    umo=group_umo,
+                    character=char,
+                    campaign=campaign,
+                    turns=turns,
+                )
+            except Exception as exc:
+                err_desc = format_llm_error(exc)
+                logger.warning("结团战报 LLM 生成失败（%s）", err_desc)
+                report = (
+                    f"⚠️ 战报 LLM 生成失败：{err_desc}\n"
+                    f"《{campaign.title}》已安全结团存档（共经历 {campaign.turn_count} 回合），"
+                    "稍后可随时发送 `/trpg 战报` 重新生成详细战报。"
+                )
+        else:
+            report = f"《{campaign.title}》已结束，共经历 {campaign.turn_count} 回合。"
+        archive_tip = (
+            f"\n📦 本局 {archived_count} 张角色卡已按【一团一卡】自动归档留念。"
+            if archived_count > 0
+            else "\n📦 本局角色卡已按【一团一卡】封存留念。"
+        )
+        return ReplyPayload(
+            segments=[
+                ForwardSegment(
+                    sender=f"🏁 跑团结团 · 《{campaign.title}》",
+                    text=(
+                        f"🏁 跑团已结团：《{campaign.title}》（共 {campaign.turn_count} 回合）"
+                        f"{archive_tip}\n"
+                        "开启下一场冒险请先发 `/trpg 选团 <模组名或主题>` 再重新车卡。"
+                    ),
+                ),
+                ForwardSegment(sender="📖 本局精彩战报", text=report),
+            ]
+        )
+
+    async def rollback_last_turn(self, group_umo: str) -> ReplyPayload:
+        """回溯到上一回合结束时的角色卡与世界状态。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前没有进行中的跑团，无法回溯。")
+            if campaign.phase == CampaignPhase.RESOLVING:
+                return ReplyPayload(text="⚠️ 当前回合正在结算中，请稍候再试。")
+
+            self._cancel_all_timers(group_umo)
+            self._pending_whispers[group_umo] = {}
+            self._consecutive_auto_turns[group_umo] = 0
+
+            last_turn = await self._storage.pop_latest_turn(int(campaign.id or 0))
+            if last_turn is None or not last_turn.pre_snapshot:
+                return ReplyPayload(text="ℹ️ 当前在第 0 回合或没有可回溯的历史快照。")
+
+            snap = last_turn.pre_snapshot
+            restored_char = CharacterSheet.from_dict(snap["character"])
+            restored_char.id = campaign.character_id
+            await self._storage.save_character(restored_char)
+
+            # 同步恢复回溯快照中的随行队友角色卡与队列状态
+            for raw_m in list(snap.get("party_members", [])):
+                if not isinstance(raw_m, dict):
+                    continue
+                if isinstance(raw_m.get("character"), dict):
+                    c_obj = CharacterSheet.from_dict(raw_m["character"])
+                    await self._storage.save_character(c_obj)
+                m_id = raw_m.get("id")
+                if m_id is not None:
+                    await self._storage.save_party_member(
+                        PartyMember(
+                            id=int(m_id),
+                            group_umo=str(raw_m.get("group_umo", group_umo)),
+                            campaign_id=raw_m.get("campaign_id"),
+                            character_id=int(raw_m.get("character_id", 0)),
+                            owner_user_id=str(raw_m.get("owner_user_id", "")),
+                            owner_name=str(raw_m.get("owner_name", "")),
+                            status=PartyMemberStatus(
+                                raw_m.get("status", PartyMemberStatus.ACTIVE.value)
+                            ),
+                            joined_turn=int(raw_m.get("joined_turn", 0)),
+                        )
+                    )
+
+            campaign.world_state = WorldState.from_dict(snap["world_state"])
+            campaign.story_summary = str(snap.get("story_summary", ""))
+            campaign.turn_count = int(snap.get("turn_count", max(0, campaign.turn_count - 1)))
+            campaign.phase = CampaignPhase.WAITING_WHISPERS
+            await self._storage.save_campaign(campaign)
+
+            return ReplyPayload(
+                text=(
+                    f"⏪ 已回溯至第 {campaign.turn_count} 回合结束时的状态（已撤销第 {last_turn.turn_no} 回合）。\n"
+                    f"主角 {restored_char.name}：HP {restored_char.hp}/{restored_char.hp_max}｜"
+                    f"SAN {restored_char.san}/{restored_char.san_max}\n"
+                    f"当前场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location}）\n"
+                    "请重新发送 `/w <建议>` 传达脑内低语。"
+                )
+            )
+
+    async def generate_report_payload(self, group_umo: str) -> ReplyPayload:
+        """导出最近一局团的战报总结。"""
+        campaign = await self._storage.get_latest_campaign(group_umo)
+        if campaign is None:
+            return ReplyPayload(text="ℹ️ 本群尚未有过跑团记录。")
+        char = await self._storage.get_character_by_id(campaign.character_id)
+        if char is None:
+            return ReplyPayload(text="ℹ️ 找不到对应主角档案。")
+        turns = await self._storage.get_all_turns(int(campaign.id or 0))
+        try:
+            report = await self._llm.generate_campaign_report(
+                umo=group_umo,
+                character=char,
+                campaign=campaign,
+                turns=turns,
+            )
+        except Exception as exc:
+            err_desc = format_llm_error(exc)
+            logger.warning("战报导出 LLM 生成失败（%s）", err_desc)
+            return ReplyPayload(
+                text=f"⚠️ 战报生成失败：{err_desc}\n请稍后重新发送 `/trpg 战报`。"
+            )
+        return ReplyPayload(
+            segments=[
+                ForwardSegment(
+                    sender=f"📖 跑团战报 · 《{campaign.title}》",
+                    text=report,
+                )
+            ]
+        )

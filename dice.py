@@ -147,8 +147,62 @@ def _resolve_character_value(character: CharacterSheet, key: str) -> tuple[str, 
     return raw or "灵感", 25
 
 
+_DEBUFF_CONDITION_KEYWORDS: tuple[str, ...] = (
+    "致盲",
+    "失明",
+    "中毒",
+    "剧毒",
+    "虚弱",
+    "倒地",
+    "眩晕",
+    "麻痹",
+    "束缚",
+    "恐惧",
+    "临时疯狂",
+    "永久疯狂",
+    "重伤",
+    "濒死",
+    "失血",
+)
+_BUFF_CONDITION_KEYWORDS: tuple[str, ...] = (
+    "祝福",
+    "鼓舞",
+    "专注",
+    "加速",
+    "护佑",
+    "神佑",
+    "狂热",
+    "灵感爆发",
+)
+
+
+def evaluate_condition_modifier(
+    conditions: Sequence[str],
+) -> tuple[int, list[str], list[str]]:
+    """评估角色当前异常/增益状态对检定的影响。
+
+    Args:
+        conditions: 角色状态标签列表。
+
+    Returns:
+        (净修正方向 -1/0/+1, 命中的减益列表, 命中的增益列表)。
+    """
+    debuffs: list[str] = []
+    buffs: list[str] = []
+    for cond in conditions:
+        text = str(cond).strip()
+        if not text:
+            continue
+        if any(kw in text for kw in _DEBUFF_CONDITION_KEYWORDS):
+            debuffs.append(text)
+        elif any(kw in text for kw in _BUFF_CONDITION_KEYWORDS):
+            buffs.append(text)
+    shift = (1 if buffs else 0) - (1 if debuffs else 0)
+    return shift, debuffs, buffs
+
+
 def perform_check(character: CharacterSheet, request: CheckRequest) -> DiceResult:
-    """按当前角色卡规则体系执行权威真随机检定（若含队友协助则自动附加优势/奖励骰）。
+    """按当前角色卡规则体系执行权威真随机检定（自动结算队友协助与异常/增益状态）。
 
     Args:
         character: 执行检定的角色卡（主角或随行队友）。
@@ -157,15 +211,18 @@ def perform_check(character: CharacterSheet, request: CheckRequest) -> DiceResul
     Returns:
         包含骰点、目标值、判定等级与可读明细的 DiceResult。
     """
+    cond_shift, debuffs, buffs = evaluate_condition_modifier(character.conditions)
+    assist_shift = 1 if request.assist_by.strip() else 0
+    total_shift = cond_shift + assist_shift
+
     effective_req = request
-    if request.assist_by.strip():
-        # 队友协助检定：D&D/COC 自动提供 +1 优势/奖励骰；Freeform 提供 +1 协助加值
+    if total_shift != 0:
         if character.rule_system == RuleSystem.FREEFORM:
             effective_req = CheckRequest(
                 skill_or_stat=request.skill_or_stat,
                 difficulty=request.difficulty,
                 dc=request.dc,
-                modifier=request.modifier + 1,
+                modifier=request.modifier + total_shift,
                 bonus_penalty=request.bonus_penalty,
                 reason=request.reason,
                 actor_name=request.actor_name,
@@ -177,17 +234,28 @@ def perform_check(character: CharacterSheet, request: CheckRequest) -> DiceResul
                 difficulty=request.difficulty,
                 dc=request.dc,
                 modifier=request.modifier,
-                bonus_penalty=min(2, request.bonus_penalty + 1),
+                bonus_penalty=max(-2, min(2, request.bonus_penalty + total_shift)),
                 reason=request.reason,
                 actor_name=request.actor_name,
                 assist_by=request.assist_by,
             )
 
     if character.rule_system == RuleSystem.COC7_LITE:
-        return _perform_coc7_check(character, effective_req)
-    if character.rule_system == RuleSystem.DND5E_LITE:
-        return _perform_dnd5e_check(character, effective_req)
-    return _perform_freeform_check(character, effective_req)
+        result = _perform_coc7_check(character, effective_req)
+    elif character.rule_system == RuleSystem.DND5E_LITE:
+        result = _perform_dnd5e_check(character, effective_req)
+    else:
+        result = _perform_freeform_check(character, effective_req)
+
+    if debuffs or buffs:
+        if cond_shift < 0:
+            note = f"（⚠️受[{'/'.join(debuffs[:2])}]影响：惩罚/劣势）"
+        elif cond_shift > 0:
+            note = f"（✨受[{'/'.join(buffs[:2])}]增益：奖励/优势）"
+        else:
+            note = f"（⚖️[{buffs[0]}]与[{debuffs[0]}]状态效果抵消）"
+        result.detail = f"{result.detail} {note}"
+    return result
 
 
 def _perform_coc7_check(character: CharacterSheet, request: CheckRequest) -> DiceResult:

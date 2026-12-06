@@ -277,8 +277,12 @@ class WhisperTrpgPlugin(Star):
                 2, int(config.get("recent_turns_window", 6) or 6)
             ),
             max_reroll_count=max(0, int(config.get("max_reroll_count", 3) or 3)),
+            restrict_sensitive_commands=bool(
+                config.get("restrict_sensitive_commands", True)
+            ),
         )
         self._orch_cfg = orch_cfg
+        self._restrict_sensitive_commands = orch_cfg.restrict_sensitive_commands
         self._use_forward = bool(config.get("use_forward_message", True))
         self._group_self_ids: dict[str, str] = {}
         self._fallback_self_id: str = ""
@@ -575,8 +579,8 @@ class WhisperTrpgPlugin(Star):
                         "【日系实况 CG 与团务管理】\n"
                         "• `/trpg 画图 [视角补充]` — 随时手动为当前场景补画一张日系剧场 CG\n"
                         "• `/trpg 梗概`（别名 `进度` / `前情提要`）— 一分钟零剧透前情提要与跟团指引\n"
-                        "• `/trpg 状态` / `/trpg 模组` / `/trpg 战报` / `/trpg 回溯`（撤回上回合）\n"
-                        "• `/trpg 暂停` / `/trpg 继续` / `/trpg 结束`（管理员）/ `/trpg 解绑`（管理员）\n"
+                        "• `/trpg 状态` / `/trpg 模组` / `/trpg 战报` / `/trpg 回溯`（撤回上回合，默认限管理员）\n"
+                        "• `/trpg 暂停`（默认限管理员）/ `/trpg 继续` / `/trpg 结束`（管理员）/ `/trpg 解绑`（管理员）\n"
                         "• 随时发 `/trpg 使用说明` 或 `/跑团说明` 呼出本手册"
                     ),
                 ),
@@ -659,9 +663,17 @@ class WhisperTrpgPlugin(Star):
             return self.orchestrator.list_scenarios_payload()
 
         if sub in ("选团", "筹备", "选模组", "建团", "select", "prepare"):
+            if (
+                rest.strip().lower() in ("取消", "清空", "reset", "cancel")
+                and self._restrict_sensitive_commands
+                and not self._is_manager(event)
+            ):
+                return ReplyPayload(text="⚠️ 为防误触清空筹备，仅管理员可执行 `/trpg 选团 取消`。")
             return await self.orchestrator.select_scenario(umo, rest)
 
         if sub in ("取消选团", "取消筹备", "cancel_prepare"):
+            if self._restrict_sensitive_commands and not self._is_manager(event):
+                return ReplyPayload(text="⚠️ 为防误触清空筹备，仅管理员可执行 `/trpg 取消选团`。")
             return await self.orchestrator.cancel_preparation(umo)
 
         if sub in ("车卡", "card", "char", "create"):
@@ -786,12 +798,16 @@ class WhisperTrpgPlugin(Star):
             return await self.orchestrator.get_progress_brief_payload(umo)
 
         if sub in ("暂停", "pause"):
+            if self._restrict_sensitive_commands and not self._is_manager(event):
+                return ReplyPayload(text="⚠️ 为防大群误触，仅管理员可执行 `/trpg 暂停`。")
             return await self.orchestrator.pause_campaign(umo)
 
         if sub in ("继续", "恢复", "resume"):
             return await self.orchestrator.resume_campaign(umo)
 
         if sub in ("回溯", "撤回", "rollback", "undo"):
+            if self._restrict_sensitive_commands and not self._is_manager(event):
+                return ReplyPayload(text="⚠️ 为防大群误触撤销剧情，仅管理员可执行 `/trpg 回溯`。")
             return await self.orchestrator.rollback_last_turn(umo)
 
         if sub in ("战报", "report", "recap"):
@@ -803,7 +819,11 @@ class WhisperTrpgPlugin(Star):
             return await self.orchestrator.end_campaign(umo)
 
         if sub in ("立即行动", "行动", "结算", "go", "resolve"):
-            return await self.orchestrator.trigger_resolve_now(umo)
+            return await self.orchestrator.trigger_resolve_now(
+                umo,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
+            )
 
         return ReplyPayload(
             text=f"❓ 未知子命令 `{sub}`，发送 `/trpg 使用说明` 或 `/跑团说明` 查看完整指南。"

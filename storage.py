@@ -606,6 +606,34 @@ class TrpgStorage:
         row = await cursor.fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    async def recover_interrupted_campaigns(self) -> list[tuple[str, int, str, str]]:
+        """启动自愈：将因重启或热重载中断在 RESOLVING/COLLECTING 阶段的活跃团安全恢复为等待态。"""
+        cursor = await self.conn.execute(
+            """
+            SELECT id, group_umo, title, phase
+            FROM campaigns
+            WHERE phase IN (?, ?)
+            """,
+            (CampaignPhase.RESOLVING.value, CampaignPhase.COLLECTING.value),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return []
+        now = utc_now_iso()
+        recovered: list[tuple[str, int, str, str]] = []
+        for row in rows:
+            cid = int(row["id"])
+            group_umo = str(row["group_umo"])
+            title = str(row["title"])
+            old_phase = str(row["phase"])
+            await self.conn.execute(
+                "UPDATE campaigns SET phase = ?, updated_at = ? WHERE id = ?",
+                (CampaignPhase.WAITING_WHISPERS.value, now, cid),
+            )
+            recovered.append((group_umo, cid, title, old_phase))
+        await self.conn.commit()
+        return recovered
+
     def _row_to_campaign(self, row: aiosqlite.Row) -> CampaignState:
         return CampaignState(
             id=int(row["id"]),

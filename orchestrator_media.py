@@ -1,0 +1,397 @@
+"""编排器媒体与可视化模块：角色立绘、锁脸参考、关键节点场景 CG 与卡面渲染。"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any
+
+from .image_gen import build_portrait_prompt, build_scene_cg_prompt, save_validated_png
+from .models import (
+    CampaignState,
+    CharacterRole,
+    CharacterSheet,
+    CharacterStatus,
+    PartyMemberStatus,
+)
+from .orchestrator_types import ForwardSegment, ReplyPayload
+from .rules import format_character_text
+
+try:
+    from astrbot.api import logger
+except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时兜底
+    logger = logging.getLogger(__name__)
+
+
+class MediaMixin:
+    """角色立绘生成、场景 CG 补图与角色卡面渲染能力。"""
+
+    def _is_image_gen_ready(self) -> bool:
+        return (
+            self._config.enable_gpt_image
+            and self._image_backend is not None
+            and self._image_backend.is_available()
+        )
+
+    def _spawn_bg_image_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        self._bg_image_tasks.add(task)
+        task.add_done_callback(self._bg_image_tasks.discard)
+
+    def _collect_portrait_references(
+        self, character: CharacterSheet, companions: list[CharacterSheet]
+    ) -> tuple[list[str], list[str]]:
+        """收集主角与在队队友已生成的立绘路径（最多 3 张）作为场景 CG 锁脸参考。"""
+        ref_paths: list[str] = []
+        ref_labels: list[str] = []
+        for idx, ch in enumerate([character, *companions]):
+            if len(ref_paths) >= 3:
+                break
+            p = Path(ch.portrait_path) if ch.portrait_path else None
+            if p is not None and p.is_file():
+                ref_paths.append(str(p))
+                role = "主角" if idx == 0 else "队友"
+                ref_labels.append(f"{role} {ch.name}（{ch.race}{ch.occupation}）")
+        return ref_paths, ref_labels
+
+    def _schedule_portrait_generation(
+        self,
+        group_umo: str,
+        character: CharacterSheet,
+        *,
+        extra_hint: str = "",
+        reference_path: str = "",
+        notify_on_fail: bool = False,
+    ) -> bool:
+        """后台异步生成角色日系半身立绘，完成后回写角色卡并补发立绘与更新后卡面。"""
+        if not self._is_image_gen_ready() or character.id is None:
+            return False
+        char_id = int(character.id)
+        char_snapshot = CharacterSheet.from_dict(character.to_dict())
+        prompt = build_portrait_prompt(
+            char_snapshot,
+            extra_hint=extra_hint,
+            has_reference=bool(reference_path),
+        )
+        ref_list = [reference_path] if reference_path else None
+
+        async def _worker() -> None:
+            assert self._image_backend is not None
+            try:
+                raw_bytes = await self._image_backend.generate_image(
+                    prompt=prompt,
+                    reference_paths=ref_list,
+                )
+                if not raw_bytes:
+                    if notify_on_fail:
+                        await self._messenger.send(
+                            group_umo,
+                            ReplyPayload(
+                                segments=[
+                                    ForwardSegment(
+                                        sender="🎨 角色立绘",
+                                        text=f"⚠️ 为【{char_snapshot.name}】生成立绘未返回图片，请稍后重试。",
+                                    )
+                                ]
+                            ),
+                        )
+                    return
+
+                out_path = self._media_dir / "portraits" / f"portrait_{char_id}.png"
+                saved = save_validated_png(raw_bytes, out_path)
+                if saved is None:
+                    return
+
+                async with self._get_lock(group_umo):
+                    latest = await self._storage.get_character_by_id(char_id)
+                    if latest is None:
+                        return
+                    latest.portrait_path = str(saved)
+                    await self._storage.save_character(latest)
+                    card_img = self._render_card_if_enabled(latest)
+
+                segs = [
+                    ForwardSegment(
+                        sender=f"🎨 立绘落成 · {latest.name}",
+                        text=(
+                            f"✨ 【{latest.name}（{latest.occupation}）】的日系角色立绘已绘制完成！\n"
+                            "后续关键节点场景 CG 将自动引用此立绘保持长相与装扮一致。"
+                        ),
+                    ),
+                    ForwardSegment(
+                        sender=f"🖼️ 角色立绘 · {latest.name}",
+                        image_path=saved,
+                    ),
+                ]
+                if card_img is not None:
+                    segs.append(
+                        ForwardSegment(
+                            sender=f"📜 更新后角色卡 · {latest.name}",
+                            image_path=card_img,
+                        )
+                    )
+                await self._messenger.send(group_umo, ReplyPayload(segments=segs))
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("后台生成角色立绘异常: %s", exc)
+
+        self._spawn_bg_image_task(_worker())
+        return True
+
+    def _schedule_scene_cg(
+        self,
+        *,
+        group_umo: str,
+        campaign: CampaignState,
+        character: CharacterSheet,
+        companions: list[CharacterSheet],
+        narration: str,
+        trigger_reason: str,
+        cg_hint: str = "",
+        extra_hint: str = "",
+        notify_on_fail: bool = False,
+    ) -> bool:
+        """后台异步生成偏日系关键节点场景 CG，完成后以折叠卡片补发到群聊。"""
+        if not self._is_image_gen_ready():
+            return False
+
+        ref_paths, ref_labels = self._collect_portrait_references(character, companions)
+        prompt = build_scene_cg_prompt(
+            campaign=campaign,
+            character=character,
+            companions=companions,
+            narration=narration,
+            trigger_reason=trigger_reason,
+            cg_hint=cg_hint,
+            ref_labels=ref_labels,
+            extra_hint=extra_hint,
+        )
+        camp_id = int(campaign.id or 0)
+        turn_no = campaign.turn_count
+        loc = campaign.world_state.scene_location
+        title = campaign.title
+
+        async def _worker() -> None:
+            assert self._image_backend is not None
+            try:
+                raw_bytes = await self._image_backend.generate_image(
+                    prompt=prompt,
+                    reference_paths=ref_paths or None,
+                )
+                if not raw_bytes:
+                    if notify_on_fail:
+                        await self._messenger.send(
+                            group_umo,
+                            ReplyPayload(
+                                segments=[
+                                    ForwardSegment(
+                                        sender="🎨 实况场景 CG",
+                                        text="⚠️ 场景插画生图未返回图片，请稍后重试。",
+                                    )
+                                ]
+                            ),
+                        )
+                    return
+
+                cg_name = f"cg_c{camp_id}_t{turn_no}_{abs(hash(trigger_reason)) % 100000}.png"
+                saved = save_validated_png(raw_bytes, self._media_dir / "cg" / cg_name)
+                if saved is None:
+                    return
+
+                ref_note = (
+                    f"\n🔗 已应用锁脸参考图：{'、'.join(ref_labels)}"
+                    if ref_labels
+                    else ""
+                )
+                segs = [
+                    ForwardSegment(
+                        sender=f"🎨 实况关键 CG · {trigger_reason}",
+                        text=f"《{title}》第 {turn_no} 回合｜📍 {loc}{ref_note}",
+                    ),
+                    ForwardSegment(
+                        sender=f"🖼️ 剧场插画 · 第 {turn_no} 回合",
+                        image_path=saved,
+                    ),
+                ]
+                await self._messenger.send(group_umo, ReplyPayload(segments=segs))
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("后台生成关键节点 CG 异常: %s", exc)
+
+        self._spawn_bg_image_task(_worker())
+        return True
+
+    async def request_portrait_command(
+        self,
+        group_umo: str,
+        *,
+        is_protagonist: bool,
+        user_id: str = "",
+        user_name: str = "",
+        extra_hint: str = "",
+        reference_bytes: bytes | None = None,
+    ) -> ReplyPayload:
+        """手动触发主角或群友队友的日系立绘生成（可选附带参考图二创）。"""
+        if not self._is_image_gen_ready():
+            return ReplyPayload(text="⚠️ 当前暂未启用立绘生成功能。")
+        if is_protagonist:
+            char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+            if char is None:
+                char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+            if char is None:
+                return ReplyPayload(text="⚠️ 当前暂无主角卡，请先 `/trpg 车卡 随机`。")
+        else:
+            char = await self._storage.get_latest_character(
+                group_umo,
+                CharacterStatus.ACTIVE,
+                role_type=CharacterRole.COMPANION,
+                owner_user_id=user_id,
+            )
+            if char is None:
+                return ReplyPayload(
+                    text=f"⚠️ [{user_name}] 还没有队友卡，请先 `/trpg 队友卡 [@TA] 随机` 车卡。"
+                )
+
+        ref_path_str = ""
+        if reference_bytes:
+            ref_file = self._media_dir / "refs" / f"ref_char_{char.id}.png"
+            saved_ref = save_validated_png(reference_bytes, ref_file)
+            if saved_ref is not None:
+                ref_path_str = str(saved_ref)
+
+        self._schedule_portrait_generation(
+            group_umo,
+            char,
+            extra_hint=extra_hint,
+            reference_path=ref_path_str,
+            notify_on_fail=True,
+        )
+        ref_tip = "（已融合附带参考图）" if ref_path_str else ""
+        return ReplyPayload(
+            text=f"🎨 已提交【{char.name}】的日系半身立绘绘制任务{ref_tip}，后台异步生成中，完成后将自动补发到群里！"
+        )
+
+    async def set_portrait_from_bytes(
+        self,
+        group_umo: str,
+        *,
+        is_protagonist: bool,
+        user_id: str = "",
+        user_name: str = "",
+        raw_bytes: bytes | None = None,
+    ) -> ReplyPayload:
+        """零成本直接上传一张现成图片设为角色立绘（自动嵌进角色卡并作为后续场景 CG 锁脸参考）。"""
+        if not raw_bytes:
+            return ReplyPayload(
+                text="⚠️ 请在发送 `/trpg 设立绘 [@群友]`（或 `/trpg 设主角立绘`）时附带或引用一张图片！"
+            )
+        async with self._get_lock(group_umo):
+            if is_protagonist:
+                char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+                if char is None:
+                    char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+                if char is None:
+                    return ReplyPayload(text="⚠️ 当前暂无主角卡，请先 `/trpg 车卡 随机`。")
+            else:
+                char = await self._storage.get_latest_character(
+                    group_umo,
+                    CharacterStatus.ACTIVE,
+                    role_type=CharacterRole.COMPANION,
+                    owner_user_id=user_id,
+                )
+                if char is None:
+                    return ReplyPayload(
+                        text=f"⚠️ [{user_name}] 还没有队友卡，请先 `/trpg 队友卡 [@TA] 随机` 车卡。"
+                    )
+
+            out_path = self._media_dir / "portraits" / f"portrait_{char.id}.png"
+            saved = save_validated_png(raw_bytes, out_path)
+            if saved is None:
+                return ReplyPayload(text="⚠️ 无法解析该图片文件，请换一张常见格式（PNG/JPG/WebP）重试。")
+            char.portrait_path = str(saved)
+            await self._storage.save_character(char)
+            card_img = self._render_card_if_enabled(char)
+
+        header = (
+            f"🖼️ 已将上传图片设为【{char.name}】的专属立绘！\n"
+            "已自动嵌入角色卡顶部，并将作为后续关键节点 CG 的锁脸参考图。"
+        )
+        return self._build_card_payload(header, char, card_img)
+
+    async def draw_current_scene_command(
+        self, group_umo: str, extra_hint: str = ""
+    ) -> ReplyPayload:
+        """手动为当前跑团场景异步补画一张日系剧场 CG（不受自动冷却与张数上限限制）。"""
+        if not self._is_image_gen_ready():
+            return ReplyPayload(text="⚠️ 当前暂未启用场景插画生成功能。")
+        campaign = await self._storage.get_active_campaign(group_umo)
+        if campaign is None:
+            return ReplyPayload(text="ℹ️ 当前没有进行中的跑团场景可供绘图。")
+        character = await self._storage.get_character_by_id(campaign.character_id)
+        if character is None:
+            return ReplyPayload(text="⚠️ 找不到本局主角档案。")
+        members = await self._storage.list_party_members(
+            group_umo,
+            campaign_id=int(campaign.id or 0),
+            statuses=(PartyMemberStatus.ACTIVE,),
+            with_characters=True,
+        )
+        companions = [m.character for m in members if m.character is not None]
+        self._schedule_scene_cg(
+            group_umo=group_umo,
+            campaign=campaign,
+            character=character,
+            companions=companions,
+            narration=campaign.world_state.current_narration,
+            trigger_reason="群友点播场景 CG",
+            extra_hint=extra_hint,
+            notify_on_fail=True,
+        )
+        return ReplyPayload(
+            text=f"🎨 已提交《{campaign.title}》当前场景的日系插画 CG 绘制任务，后台异步生成中，完成后将自动补发！"
+        )
+
+
+    def render_manual_image(self) -> Path | None:
+        """渲染并缓存固定版本的《脑内低语 · 指令速查图》（不可用时返回 None 降级为文本）。"""
+        if not self._config.enable_card_image:
+            return None
+        try:
+            return self._renderer.render_command_manual()
+        except Exception as exc:
+            logger.warning("渲染指令速查图异常，自动降级为纯文本说明: %s", exc)
+            return None
+
+    def _render_card_if_enabled(self, character: CharacterSheet) -> Path | None:
+        if not self._config.enable_card_image:
+            return None
+        try:
+            return self._renderer.render(character)
+        except Exception as exc:
+            logger.warning("渲染角色卡图片异常，自动降级为纯文本: %s", exc)
+            return None
+
+    def _build_card_payload(
+        self, header: str, character: CharacterSheet, img: Path | None
+    ) -> ReplyPayload:
+        """构造角色卡多分段回复载荷（摘要段 + 独立卡面图片段或详细文本段）。"""
+        role_label = (
+            f"🛡️ 队友卡 · {character.name}"
+            if character.role_type == CharacterRole.COMPANION
+            else f"📜 主角档案 · {character.name}"
+        )
+        segments = [ForwardSegment(sender=role_label, text=header)]
+        if img is not None:
+            segments.append(ForwardSegment(sender=f"🖼️ 角色卡面 · {character.name}", image_path=img))
+        else:
+            segments.append(
+                ForwardSegment(
+                    sender=f"📋 详细面板 · {character.name}",
+                    text=format_character_text(character),
+                )
+            )
+        return ReplyPayload(segments=segments)
