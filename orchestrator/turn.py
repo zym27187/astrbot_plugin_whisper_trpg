@@ -445,20 +445,38 @@ class TurnMixin:
         await self.resolve_turn(group_umo, autonomous=autonomous)
         return None
 
-    async def resolve_turn(self, group_umo: str, *, autonomous: bool = False) -> None:
+    async def resolve_turn(
+        self,
+        group_umo: str,
+        *,
+        autonomous: bool = False,
+        scheduled_wake: bool = False,
+    ) -> None:
         """执行完整回合结算（POV 整合或自主抉择 -> DM 裁定 -> 真随机检定 -> DM 演绎 -> 生成下轮预设 -> 定时推进）。"""
         if self._closing or not self._storage.is_initialized:
             return
+        if scheduled_wake:
+            autonomous = True
         current_task = asyncio.current_task()
         if current_task is not None:
             self._active_resolve_tasks.add(current_task)
         try:
-            await self._resolve_turn_inner(group_umo, autonomous=autonomous)
+            await self._resolve_turn_inner(
+                group_umo,
+                autonomous=autonomous,
+                scheduled_wake=scheduled_wake,
+            )
         finally:
             if current_task is not None:
                 self._active_resolve_tasks.discard(current_task)
 
-    async def _resolve_turn_inner(self, group_umo: str, *, autonomous: bool = False) -> None:
+    async def _resolve_turn_inner(
+        self,
+        group_umo: str,
+        *,
+        autonomous: bool = False,
+        scheduled_wake: bool = False,
+    ) -> None:
         async with self._get_lock(group_umo):
             if self._closing or not self._storage.is_initialized:
                 return
@@ -467,7 +485,13 @@ class TurnMixin:
                 return
 
             bucket = self._pending_whispers.get(group_umo) or {}
-            if autonomous:
+            if scheduled_wake:
+                # 工作日定时推进：仅在群仍绑定、团仍处于暂停态且尚未收到群友新低语时执行单次推进
+                if not await self._storage.is_group_bound(group_umo):
+                    return
+                if campaign.phase != CampaignPhase.PAUSED or bucket:
+                    return
+            elif autonomous:
                 # 若倒计时到期瞬间群友已发来低语或团状态已变，则放弃自动推进，交给低语收集流程
                 if campaign.phase != CampaignPhase.WAITING_WHISPERS or bucket:
                     return
@@ -537,16 +561,29 @@ class TurnMixin:
                     )
                     bot_monologue = pov.monologue
                     bot_decision = pov.action
-                    turn_segments.append(
-                        ForwardSegment(
-                            sender=f"⏱️ {character.name} · 无人干预自主抉择",
-                            text=(
-                                f"⏱️ 【无人干预 · {character.name} 自主抉择】\n"
-                                f"「{bot_monologue}」\n"
-                                f"▶ 自主行动：{bot_decision}"
-                            ),
+                    if scheduled_wake:
+                        sched_time = self._format_workday_schedule_time()
+                        turn_segments.append(
+                            ForwardSegment(
+                                sender=f"☀️ {character.name} · 工作日定时推进",
+                                text=(
+                                    f"☀️ 【工作日 {sched_time} 定时推进 · {character.name} 自主抉择】\n"
+                                    f"「{bot_monologue}」\n"
+                                    f"▶ 自主行动：{bot_decision}"
+                                ),
+                            )
                         )
-                    )
+                    else:
+                        turn_segments.append(
+                            ForwardSegment(
+                                sender=f"⏱️ {character.name} · 无人干预自主抉择",
+                                text=(
+                                    f"⏱️ 【无人干预 · {character.name} 自主抉择】\n"
+                                    f"「{bot_monologue}」\n"
+                                    f"▶ 自主行动：{bot_decision}"
+                                ),
+                            )
+                        )
                 elif self._config.pov_mode == "dual_llm":
                     pov = await self._llm.synthesize_bot_pov_action(
                         umo=group_umo,
@@ -1323,17 +1360,21 @@ class TurnMixin:
                         recent_turns=updated_recent,
                         companions=next_active_companions,
                     )
-                    if autonomous:
-                        self._consecutive_auto_turns[group_umo] = (
-                            self._consecutive_auto_turns.get(group_umo, 0) + 1
-                        )
-                    else:
-                        self._consecutive_auto_turns[group_umo] = 0
-
-                    auto_limit_hit = self._is_auto_advance_paused_by_limit(group_umo)
-                    if auto_limit_hit:
-                        # 触达连续无人干预上限：自动切入休眠存档（PAUSED），绝不长期占坑影响群聊
+                    if scheduled_wake:
+                        # 工作日定时推进严格只推进一次，推完后维持休眠暂停态，避免连环空转
                         campaign.phase = CampaignPhase.PAUSED
+                    else:
+                        if autonomous:
+                            self._consecutive_auto_turns[group_umo] = (
+                                self._consecutive_auto_turns.get(group_umo, 0) + 1
+                            )
+                        else:
+                            self._consecutive_auto_turns[group_umo] = 0
+
+                        auto_limit_hit = self._is_auto_advance_paused_by_limit(group_umo)
+                        if auto_limit_hit:
+                            # 触达连续无人干预上限：自动切入休眠存档（PAUSED），绝不长期占坑影响群聊
+                            campaign.phase = CampaignPhase.PAUSED
                 else:
                     self._consecutive_auto_turns.pop(group_umo, None)
 
@@ -1344,7 +1385,7 @@ class TurnMixin:
                     companions=companions_for_patch,
                     party_members=updated_party_members,
                 )
-                if not ended and not auto_limit_hit:
+                if not ended and not auto_limit_hit and not scheduled_wake:
                     auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
                 if ended:
                     # 严格一团一卡：剧情自然完结或主角阵亡/失智后自动归档本局全部存活角色卡
@@ -1363,6 +1404,7 @@ class TurnMixin:
                     ending_type=state_patch.ending_type,
                     auto_scheduled=auto_scheduled,
                     auto_limit_hit=auto_limit_hit,
+                    scheduled_wake=scheduled_wake,
                 )
                 turn_segments.extend(scene_payload.segments)
 
@@ -1463,11 +1505,14 @@ class TurnMixin:
                     logger.info("插件正在关闭，已中止未完成的回合结算（%s）", err_desc)
                     return
 
-                # 从数据库重读结算前的干净团状态并恢复为 WAITING_WHISPERS，避免阶段 2 失败时落盘半残战斗数据
+                # 从数据库重读结算前的干净团状态并恢复为原等待/暂停阶段，避免阶段 2 失败时落盘半残战斗数据
+                restore_phase = (
+                    CampaignPhase.PAUSED if scheduled_wake else CampaignPhase.WAITING_WHISPERS
+                )
                 try:
                     fresh_campaign = await self._storage.get_active_campaign(group_umo)
                     target_campaign = fresh_campaign if fresh_campaign is not None else campaign
-                    target_campaign.phase = CampaignPhase.WAITING_WHISPERS
+                    target_campaign.phase = restore_phase
                     await self._storage.save_campaign(target_campaign)
                 except Exception as save_exc:
                     logger.warning("回合异常回滚保存团状态失败: %s", save_exc)
@@ -1480,7 +1525,8 @@ class TurnMixin:
                     )
                     # 绝不将触发风控的低语塞回队列，避免后续回合持续中毒卡死
                     self._pending_whispers[group_umo] = {}
-                    self._maybe_schedule_idle_advance(group_umo)
+                    if not scheduled_wake:
+                        self._maybe_schedule_idle_advance(group_umo)
                     if autonomous:
                         safety_text = (
                             f"🛡️ 本轮自主推演触发了模型内容安全策略被拦截（{err_desc}），本回合尚未生效。\n"
@@ -1502,14 +1548,18 @@ class TurnMixin:
                     )
                     return
 
-                logger.exception("跑团回合结算发生异常，自动恢复等待态: %s", err_desc)
+                logger.exception("跑团回合结算发生异常，自动恢复原阶段(%s): %s", restore_phase.value, err_desc)
                 # 常规临时故障（如超时/网络抖动）：保留未消费低语便于直接重试
                 if not autonomous:
                     self._pending_whispers[group_umo] = {w.user_id: w for w in whispers}
                 hint = (
-                    "可发送 `/w <建议>` 指挥或 `/trpg 立即行动` 重试。"
-                    if autonomous
-                    else "已保留大家的脑内低语，可稍后发送 `/trpg 立即行动` 重试，或发送 `/w 撤回` / 补充新低语。"
+                    "当前跑团已保持暂停态，可随时发送 `/w <建议>` 或 `/trpg 继续` 唤醒续跑。"
+                    if scheduled_wake
+                    else (
+                        "可发送 `/w <建议>` 指挥或 `/trpg 立即行动` 重试。"
+                        if autonomous
+                        else "已保留大家的脑内低语，可稍后发送 `/trpg 立即行动` 重试，或发送 `/w 撤回` / 补充新低语。"
+                    )
                 )
                 await self._messenger.send(
                     group_umo,
@@ -1538,6 +1588,7 @@ class TurnMixin:
         ending_type: str = "",
         auto_scheduled: bool = False,
         auto_limit_hit: bool = False,
+        scheduled_wake: bool = False,
     ) -> ReplyPayload:
         """将场景播报拆分为结构清晰的多分段聊天记录载荷。"""
         ws = campaign.world_state
@@ -1618,11 +1669,23 @@ class TurnMixin:
             if self._config.whisper_capture_mode == "prefix_enabled"
             else ""
         )
-        if auto_limit_hit:
+        if scheduled_wake:
+            sched_time = self._format_workday_schedule_time()
+            action_lines.append(
+                f"\n☀️ 本回合为工作日 {sched_time} 自动触发的单次推进，当前团已回到休眠暂停态（不干扰日常 `@Bot` 聊天）。\n"
+                "随时发送 `/trpg 继续` 或直接 `/w 1~3`、`/w <自定义干预>` 即可唤醒续跑！"
+            )
+        elif auto_limit_hit:
+            workday_tip = (
+                f"\n☀️ 休眠期间每个工作日 {self._format_workday_schedule_time()} 将自动推进一次。"
+                if self._config.enable_workday_auto_advance
+                else ""
+            )
             action_lines.append(
                 f"\n💤 {character.name}已连续自主行动 {self._config.max_consecutive_auto_turns} 回合，"
                 "已自动扎营休眠存档（不干扰日常 `@Bot` 聊天）！\n"
                 "随时发送 `/trpg 继续` 或直接 `/w 1~3`、`/w <自定义干预>` 即可立刻唤醒续跑。"
+                f"{workday_tip}"
             )
         elif auto_scheduled:
             action_lines.append(

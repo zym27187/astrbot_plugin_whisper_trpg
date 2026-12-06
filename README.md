@@ -1,6 +1,6 @@
 # astrbot_plugin_whisper_trpg（Whisper 实况跑团）
 
-> 当前版本：`v0.3.15`
+> 当前版本：`v0.3.16`
 
 一款以 **Bot 为第一视角主角（POV）**、**独立 DM LLM 主持世界**、**指定群聊群友作为「脑内低语」集体指挥冒险** 的 AstrBot 跑团插件。
 
@@ -24,6 +24,7 @@
     - 若在 `idle_auto_advance_seconds`（默认 120 秒）内无人干预，主角将由 POV LLM 自行从预设行动中拍板推进，真正实现「实况连播」；
     - 一旦有群友发声，立刻切入 `whisper_collect_seconds`（默认 35 秒）短收集窗口，让其他群友补充或唱反调；
     - 内置 `max_consecutive_auto_turns`（默认 3 回合）熔断保护，达到上限后自动切入 **`PAUSED` 休眠存档**，防止半夜空转且不占坑日常聊天，随时发 `/w <指令>` 或 `/trpg 继续` 即刻唤醒续跑。
+    - **工作日 10:00 定时单次推进**：若已绑定群聊存在进行中且处于暂停状态（`PAUSED`）的跑团，每个工作日（周一至周五）上午 `10:00`（默认 `Asia/Shanghai` 时区，可在配置调整）自动触发一次主角自主推进，推完后保持休眠暂停，随时发 `/w` 或 `/trpg 继续` 即可接力互动。
 - **群友车卡入队当随行队友 NPC（v0.2）**
   - 群友可随时通过 `/trpg 我的卡 随机/定制 <描述>` 车自己的独立角色卡（带 Pillow 队友卡面），发 `/trpg 入队` 即可与 Bot 主角同行：
     - 开团前入队 → 序幕直接同行；
@@ -100,6 +101,7 @@
 - `whisper_collect_seconds`：首条低语后的收集倒计时（默认 35 秒）。
 - `idle_auto_advance_seconds`：无人干预时主视角 LLM 自动择一推进的超时时间（默认 120 秒，设为 `0` 关闭）。
 - `max_consecutive_auto_turns`：连续无人干预自动推进熔断上限（默认 3 回合，设为 `0` 不限制）。
+- `enable_workday_auto_advance` / `workday_auto_advance_time` / `workday_auto_advance_timezone`：控制暂停中跑团的工作日定时单次推进（默认开启，每个工作日 `10:00`，时区 `Asia/Shanghai`）。
 - `whisper_capture_mode`：`strict_command`（默认仅 `/w`、`/低语`、`/行动`，不抢 `@Bot` 主聊天）、`prefix_enabled`（额外允许 `>`/`！` 前缀）或 `command_and_at`（额外允许 `@Bot`）。
 - `enable_card_image` / `card_font_path`：控制 Pillow 角色卡图片渲染与自定义中文字体路径。
 - `restrict_sensitive_commands`：高风险团控防误触保护（默认 `true`，将 `/trpg 回溯`、`/trpg 暂停`、`/trpg 选团 取消` 限制为管理员，`/trpg 立即行动` 限制为管理员/在队队友/本回合已发言群友）。

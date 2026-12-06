@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,9 @@ from astrbot_plugin_whisper_trpg.llm import (
 from astrbot_plugin_whisper_trpg.orchestrator import (
     OrchestratorConfig,
     TrpgOrchestrator,
+    next_workday_trigger_time,
+    parse_clock_time,
+    resolve_schedule_timezone,
 )
 from astrbot_plugin_whisper_trpg.render.card_renderer import CharacterCardRenderer
 from astrbot_plugin_whisper_trpg.render.image_gen import (
@@ -2291,6 +2295,340 @@ async def test_natural_ending_generates_epilogue_before_report_and_handles_failu
         assert "后日谈超时后仍顺利生成的兜底战报" in ending_payload2.text
     finally:
         await orch2.shutdown()
+
+
+def test_workday_schedule_time_calculation() -> None:
+    """验证工作日 10:00 定时计算（含时区换算、跳过周末、边界时刻防重与非法输入兜底）。"""
+    assert parse_clock_time("10:00") == (10, 0)
+    assert parse_clock_time(" 9：30 ") == (9, 30)
+    assert parse_clock_time("25:99") == (10, 0)
+    assert parse_clock_time("invalid") == (10, 0)
+
+    sh_tz = resolve_schedule_timezone("Asia/Shanghai")
+    fallback_tz = resolve_schedule_timezone("Invalid/Nonexistent_TZ")
+    assert sh_tz is not None and fallback_tz is not None
+
+    # 2026-12-07 为周一
+    mon_before = datetime(2026, 12, 7, 9, 30, 0, tzinfo=sh_tz)
+    assert next_workday_trigger_time(mon_before, hour=10, minute=0, tz=sh_tz) == datetime(
+        2026, 12, 7, 10, 0, 0, tzinfo=sh_tz
+    )
+
+    # 恰好周一 10:00:00 -> 严格推至周二 10:00:00，避免同刻重复触发
+    mon_exact = datetime(2026, 12, 7, 10, 0, 0, tzinfo=sh_tz)
+    assert next_workday_trigger_time(mon_exact, hour=10, minute=0, tz=sh_tz) == datetime(
+        2026, 12, 8, 10, 0, 0, tzinfo=sh_tz
+    )
+
+    # 周五 09:59:59 -> 同日周五 10:00:00
+    fri_before = datetime(2026, 12, 11, 9, 59, 59, tzinfo=sh_tz)
+    assert next_workday_trigger_time(fri_before, hour=10, minute=0, tz=sh_tz) == datetime(
+        2026, 12, 11, 10, 0, 0, tzinfo=sh_tz
+    )
+
+    # 周五 10:00:00 / 周六 / 周日 -> 均跳至下周一 10:00:00
+    next_mon_10 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=sh_tz)
+    assert (
+        next_workday_trigger_time(datetime(2026, 12, 11, 10, 0, 0, tzinfo=sh_tz), tz=sh_tz)
+        == next_mon_10
+    )
+    assert (
+        next_workday_trigger_time(datetime(2026, 12, 12, 8, 0, 0, tzinfo=sh_tz), tz=sh_tz)
+        == next_mon_10
+    )
+    assert (
+        next_workday_trigger_time(datetime(2026, 12, 13, 23, 59, 59, tzinfo=sh_tz), tz=sh_tz)
+        == next_mon_10
+    )
+
+    # UTC 01:30（周一）等价北京时间 09:30 -> 命中当天北京时间 10:00
+    utc_mon = datetime(2026, 12, 7, 1, 30, 0, tzinfo=UTC)
+    assert next_workday_trigger_time(utc_mon, hour=10, minute=0, tz=sh_tz) == datetime(
+        2026, 12, 7, 10, 0, 0, tzinfo=sh_tz
+    )
+
+
+@pytest.mark.asyncio
+async def test_workday_scheduled_advance_only_paused_bound_groups_once(tmp_path: Path) -> None:
+    """验证工作日定时推进仅针对已绑定且暂停中的团单次推进，推完回 PAUSED、同日去重、可随时 /w 唤醒。"""
+    storage = TrpgStorage(tmp_path / "workday_sched.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 群 A/B/C/D 开团序幕 POV 预设（共 4 群）
+            *[
+                json.dumps(
+                    {
+                        "reaction": f"开场反应 {i}",
+                        "proposed_actions": ["行动一", "行动二", "行动三"],
+                    },
+                    ensure_ascii=False,
+                )
+                for i in range(4)
+            ],
+            # 群 D 结团战报
+            "群 D 已结团战报。",
+            # 第 1 个工作日：群 A 定时推进 1 回合（POV 自主抉择 -> DM 结算 -> 下轮 POV 预设）
+            json.dumps(
+                {"monologue": "工作日早上十点，我先自己探个路！", "action": "推开酒馆后门查看脚印"},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "晨雾散去，你在泥地里发现了一串通往风车磨坊的羊蹄印。",
+                    "state_patch": {"add_clues": ["通往磨坊的羊蹄印"], "scene_title": "酒馆后巷"},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "reaction": "线索有了，等群友们摸鱼回来一起商量。",
+                    "proposed_actions": ["追踪羊蹄印", "询问酒馆老板", "检查马厩"],
+                },
+                ensure_ascii=False,
+            ),
+            # 第 2 个工作日：群 A 再次定时推进 1 回合
+            json.dumps(
+                {"monologue": "又到了第二天早上十点，继续顺着脚印往前摸！", "action": "沿羊蹄印靠近磨坊"},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "磨坊木门虚掩着，门缝里传出阵阵愤怒的咩咩声。",
+                    "state_patch": {"scene_title": "风车磨坊外"},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "reaction": "里面动静不小！",
+                    "proposed_actions": ["踹门而入", "先从窗户偷看", "大喊一声打招呼"],
+                },
+                ensure_ascii=False,
+            ),
+            # 群友发 /w 唤醒续跑第 3 回合
+            json.dumps(
+                {"monologue": "群友醒了！听你的，从窗户偷看！", "action": "贴近磨坊窗台窥探内部情况"},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你透过窗缝看到一只戴着法师帽的绵羊正焦急地踱步。",
+                    "state_patch": {"add_clues": ["戴法师帽的绵羊"]},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "reaction": "好家伙，真是只会魔法的羊！",
+                    "proposed_actions": ["敲窗示意", "绕到正门", "准备法术"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
+            whisper_collect_seconds=1,
+            idle_auto_advance_seconds=1,
+            max_consecutive_auto_turns=3,
+            enable_workday_auto_advance=True,
+            workday_auto_advance_time="10:00",
+            workday_auto_advance_timezone="Asia/Shanghai",
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+
+    group_paused = "aiocqhttp:GroupMessage:88001"
+    group_running = "aiocqhttp:GroupMessage:88002"
+    group_unbound = "aiocqhttp:GroupMessage:88003"
+    group_ended = "aiocqhttp:GroupMessage:88004"
+
+    try:
+        for g in (group_paused, group_running, group_unbound, group_ended):
+            await orchestrator.bind_group(g, "admin")
+            await orchestrator.select_scenario(g, "狂野逐羊")
+            await orchestrator.create_random_character(g)
+            await orchestrator.confirm_character(g)
+            await orchestrator.start_campaign(g)
+
+        # 群 A：手动暂停（检查文案包含工作日 10:00 提示）
+        pause_res = await orchestrator.pause_campaign(group_paused)
+        assert "每个工作日 10:00" in pause_res.text
+        st_paused = await orchestrator.get_status_payload(group_paused)
+        assert "已暂停" in st_paused.text and "每个工作日 10:00" in st_paused.text
+
+        # 群 B：保持 WAITING_WHISPERS（取消掉 1 秒 idle 计时器以免干扰本用例断言）
+        orchestrator._cancel_all_timers(group_running)
+
+        # 群 C：暂停后解绑，定时任务不应触发已解绑群
+        await orchestrator.pause_campaign(group_unbound)
+        await orchestrator.unbind_group(group_unbound)
+
+        # 群 D：已结团
+        await orchestrator.end_campaign(group_ended)
+
+        # 第 1 个工作日触发：仅群 A 推进 1 回合，且推完回到 PAUSED
+        triggered_day1 = await orchestrator.run_workday_scheduled_advances(trigger_date="2026-12-07")
+        assert triggered_day1 == [group_paused]
+
+        camp_a = await storage.get_active_campaign(group_paused)
+        camp_b = await storage.get_active_campaign(group_running)
+        camp_c = await storage.get_active_campaign(group_unbound)
+        assert camp_a is not None and camp_a.turn_count == 1 and camp_a.phase == CampaignPhase.PAUSED
+        assert camp_b is not None and camp_b.turn_count == 0 and camp_b.phase == CampaignPhase.WAITING_WHISPERS
+        assert camp_c is not None and camp_c.turn_count == 0 and camp_c.phase == CampaignPhase.PAUSED
+
+        # 推送文案应明确标明工作日 10:00 定时推进与回到休眠暂停态
+        sent_a = [payload for g, payload in messenger.sent if g == group_paused]
+        assert len(sent_a) == 1
+        assert "工作日 10:00 定时推进" in sent_a[0].text
+        assert "已回到休眠暂停态" in sent_a[0].text
+
+        # 等待超过 idle_auto_advance_seconds（1 秒），确认不会连环自动推进第 2 轮
+        await asyncio.sleep(1.3)
+        camp_a_wait = await storage.get_active_campaign(group_paused)
+        assert camp_a_wait is not None and camp_a_wait.turn_count == 1
+        assert camp_a_wait.phase == CampaignPhase.PAUSED
+
+        # 同一工作日再次触发：防重跳过
+        dup_day1 = await orchestrator.run_workday_scheduled_advances(trigger_date="2026-12-07")
+        assert dup_day1 == []
+
+        # 下一个工作日再次触发：再推进 1 回合且保持 PAUSED
+        triggered_day2 = await orchestrator.run_workday_scheduled_advances(trigger_date="2026-12-08")
+        assert triggered_day2 == [group_paused]
+        camp_a_day2 = await storage.get_active_campaign(group_paused)
+        assert camp_a_day2 is not None and camp_a_day2.turn_count == 2
+        assert camp_a_day2.phase == CampaignPhase.PAUSED
+
+        # 群友发 /w 随时唤醒续跑第 3 回合
+        wake_reply = await orchestrator.submit_whisper(
+            group_paused, "u1", "阿明", "从窗户偷看里面", auto_resume_from_pause=True
+        )
+        assert wake_reply is not None and "唤醒" in wake_reply.text
+        await orchestrator.trigger_resolve_now(group_paused)
+        camp_a_day3 = await storage.get_active_campaign(group_paused)
+        assert camp_a_day3 is not None and camp_a_day3.turn_count == 3
+        assert camp_a_day3.phase == CampaignPhase.WAITING_WHISPERS
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_workday_scheduler_background_trigger_and_error_keeps_paused(tmp_path: Path) -> None:
+    """验证后台工作日定时任务到点自动触发推进，且 LLM 失败时安全回滚保持 PAUSED 状态。"""
+    sh_tz = resolve_schedule_timezone("Asia/Shanghai")
+    # 门控模拟时钟：建团与暂停完成前固定在周一 09:59:59.85，放行后约 0.15 秒到达 10:00:00
+    base_dt = datetime(2026, 12, 7, 9, 59, 59, 850_000, tzinfo=sh_tz)
+    clock_started_at: list[float | None] = [None]
+
+    def _fake_now(tz: tzinfo) -> datetime:
+        started = clock_started_at[0]
+        if started is None:
+            return base_dt.astimezone(tz)
+        elapsed = asyncio.get_running_loop().time() - started
+        return (base_dt + timedelta(seconds=elapsed)).astimezone(tz)
+
+    class FailOnAutonomousBackend(FakeLlmBackend):
+        def __init__(self, responses: list[str], *, fail_auto: bool = False) -> None:
+            super().__init__(responses)
+            self.fail_auto = fail_auto
+
+        async def complete(
+            self, *, role: str, umo: str, system_prompt: str, user_prompt: str
+        ) -> str:
+            if self.fail_auto and role == "pov":
+                raise TimeoutError("scheduled llm timeout")
+            return await super().complete(
+                role=role, umo=umo, system_prompt=system_prompt, user_prompt=user_prompt
+            )
+
+    # 1. 验证后台任务到点自动触发
+    storage = TrpgStorage(tmp_path / "bg_workday.db")
+    backend = FailOnAutonomousBackend(
+        responses=[
+            json.dumps(
+                {"reaction": "准备出发", "proposed_actions": ["观察四周", "向前推进", "检查装备"]},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {"monologue": "十点钟准时打卡推进！", "action": "推门进入前厅"},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "阳光透过高窗照亮了积灰的大厅。",
+                    "state_patch": {"scene_title": "阳光大厅"},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {"reaction": "先记下地形", "proposed_actions": ["查看壁炉", "上二楼", "检查地毯"]},
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_workday_auto_advance=True,
+            workday_auto_advance_time="10:00",
+            workday_auto_advance_timezone="Asia/Shanghai",
+            enable_card_image=False,
+        ),
+        now_provider=_fake_now,
+    )
+    umo = "aiocqhttp:GroupMessage:88101"
+    await orch.initialize()
+    try:
+        assert orch._workday_schedule_task is not None and not orch._workday_schedule_task.done()
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "狂野逐羊")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.start_campaign(umo)
+        await orch.pause_campaign(umo)
+
+        # 团已进入 PAUSED，放行模拟时钟越过周一 10:00:00 并等待后台任务完成自动推进
+        clock_started_at[0] = asyncio.get_running_loop().time()
+        await asyncio.sleep(0.5)
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None and camp.turn_count == 1
+        assert camp.phase == CampaignPhase.PAUSED
+        assert any("工作日 10:00 定时推进" in p.text for _, p in messenger.sent)
+
+        # 2. 验证定时推进过程中发生 LLM 异常时，团状态回滚保持 PAUSED（绝不误变为 WAITING_WHISPERS）
+        backend.fail_auto = True
+        await orch.run_workday_scheduled_advances(trigger_date="2026-12-08")
+        camp_err = await storage.get_active_campaign(umo)
+        assert camp_err is not None and camp_err.turn_count == 1
+        assert camp_err.phase == CampaignPhase.PAUSED
+        assert any("已保持暂停态" in p.text for _, p in messenger.sent)
+    finally:
+        await orch.shutdown()
+        assert orch._workday_schedule_task is None
+
 
 
 

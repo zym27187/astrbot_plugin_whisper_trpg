@@ -41,7 +41,7 @@ from .render.image_gen import (
     "astrbot_plugin_whisper_trpg",
     "zym27187",
     "以 Bot 为第一视角主角、DM LLM 主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
-    "0.3.15",
+    "0.3.16",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
@@ -106,6 +106,16 @@ class WhisperTrpgPlugin(Star):
             ),
             max_consecutive_auto_turns=max(
                 0, int(3 if raw_auto_limit is None else raw_auto_limit)
+            ),
+            enable_workday_auto_advance=bool(
+                config.get("enable_workday_auto_advance", True)
+            ),
+            workday_auto_advance_time=str(
+                config.get("workday_auto_advance_time", "10:00") or "10:00"
+            ),
+            workday_auto_advance_timezone=str(
+                config.get("workday_auto_advance_timezone", "Asia/Shanghai")
+                or "Asia/Shanghai"
             ),
             max_whispers_per_turn=max(
                 1, int(config.get("max_whispers_per_turn", 12) or 12)

@@ -51,6 +51,9 @@ class OrchestratorConfig:
     whisper_collect_seconds: int = 35
     idle_auto_advance_seconds: int = 120
     max_consecutive_auto_turns: int = 3
+    enable_workday_auto_advance: bool = True
+    workday_auto_advance_time: str = "10:00"
+    workday_auto_advance_timezone: str = "Asia/Shanghai"
     max_whispers_per_turn: int = 12
     whisper_capture_mode: str = "strict_command"
     suppress_default_chat: bool = True

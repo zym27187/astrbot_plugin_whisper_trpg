@@ -18,7 +18,18 @@ from ..core.models import (
     RuleSystem,
     WorldState,
 )
-from ..core.rules import apply_party_rest, apply_rest_growth, rule_system_label
+from ..core.rules import (
+    LONG_REST_COOLDOWN_TURNS,
+    LONG_REST_THREAT_PRESSURE,
+    SHORT_REST_MAX_BETWEEN_LONG,
+    SHORT_REST_THREAT_PRESSURE,
+    advance_threat_clock_if_needed,
+    apply_party_rest,
+    apply_rest_growth,
+    extract_threat_clock,
+    max_long_rests_for_scenario,
+    rule_system_label,
+)
 from ..llm import format_llm_error, pick_random_mutator
 from ..render.image_gen import evaluate_key_moment
 from .types import ForwardSegment, ReplyPayload
@@ -380,11 +391,16 @@ class CampaignMixin:
         else:
             wait_desc = ""
         collect_tip = f"，约 {collect_rem} 秒后结算" if collect_rem is not None else ""
+        paused_desc = (
+            f"已暂停（每个工作日 {self._format_workday_schedule_time()} 自动推进一次）"
+            if self._config.enable_workday_auto_advance
+            else "已暂停"
+        )
         phase_zh = {
             CampaignPhase.WAITING_WHISPERS: wait_desc,
             CampaignPhase.COLLECTING: f"低语收集中（已收到 {len(pending)} 位群友{collect_tip}）",
             CampaignPhase.RESOLVING: "DM 结算中",
-            CampaignPhase.PAUSED: "已暂停",
+            CampaignPhase.PAUSED: paused_desc,
         }.get(campaign.phase, campaign.phase.value)
 
         mutator_meta = (
@@ -398,13 +414,30 @@ class CampaignMixin:
                 f"\n本周目词缀：🌀 【{mutator_meta['name']}】"
                 f"（第 {mutator_meta.get('run_number', 1)} 周目，仅本局生效）"
             )
+        ws = campaign.world_state
+        max_long_rests = max_long_rests_for_scenario(campaign.scenario_secret)
+        rem_short = max(0, SHORT_REST_MAX_BETWEEN_LONG - ws.short_rests_since_long)
+        rem_long = max(0, max_long_rests - ws.long_rest_count)
+        long_cd_tip = ""
+        if ws.last_long_rest_turn >= 0 and rem_long > 0:
+            cd_left = LONG_REST_COOLDOWN_TURNS - (campaign.turn_count - ws.last_long_rest_turn)
+            if cd_left > 0:
+                long_cd_tip = f"（冷却中，还需 {cd_left} 回合）"
+        threat_clock = extract_threat_clock(campaign.scenario_secret)
+        clock_line = (
+            f"\n外界局势：⏳ 危机时钟第 {min(ws.threat_stage, len(threat_clock))}/{len(threat_clock)} 阶段"
+            if threat_clock
+            else ""
+        )
         segments: list[ForwardSegment] = [
             ForwardSegment(
                 sender=f"🎭 跑团进度 · 《{campaign.title}》",
                 text=(
                     f"回合：第 {campaign.turn_count} 回合\n"
                     f"阶段：{phase_zh}\n"
-                    f"当前场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）"
+                    f"当前场景：{ws.scene_title}（{ws.scene_location} · {ws.time_label}）"
+                    f"\n休整余量：🏕️ 短休 {rem_short}/{SHORT_REST_MAX_BETWEEN_LONG}｜长休 {rem_long}/{max_long_rests}{long_cd_tip}"
+                    f"{clock_line}"
                     f"{mutator_line}"
                 ),
             )
@@ -606,11 +639,16 @@ class CampaignMixin:
                         )
                     brief_text = "\n\n".join(fallback_parts)
 
+        paused_brief_label = (
+            f"已暂停（每个工作日 {self._format_workday_schedule_time()} 自动推进一次，发 `/w` 或 `/trpg 继续` 可随时唤醒）"
+            if self._config.enable_workday_auto_advance
+            else "已暂停（发 `/w` 或 `/trpg 继续` 可唤醒）"
+        )
         phase_label = {
             CampaignPhase.WAITING_WHISPERS: "等待干预中",
             CampaignPhase.COLLECTING: "低语收集中",
             CampaignPhase.RESOLVING: "DM 结算中",
-            CampaignPhase.PAUSED: "已暂停（发 `/w` 或 `/trpg 继续` 可唤醒）",
+            CampaignPhase.PAUSED: paused_brief_label,
         }.get(campaign.phase, campaign.phase.value)
 
         situation_lines = [
@@ -673,7 +711,14 @@ class CampaignMixin:
             self._cancel_all_timers(group_umo)
             campaign.phase = CampaignPhase.PAUSED
             await self._storage.save_campaign(campaign)
-            return ReplyPayload(text=f"⏸️ 已暂停《{campaign.title}》。发送 `/trpg 继续` 可随时恢复。")
+            workday_tip = (
+                f"\n☀️ 暂停期间每个工作日 {self._format_workday_schedule_time()} 将自动触发一次推进。"
+                if self._config.enable_workday_auto_advance
+                else ""
+            )
+            return ReplyPayload(
+                text=f"⏸️ 已暂停《{campaign.title}》。发送 `/trpg 继续` 可随时恢复。{workday_tip}"
+            )
 
     async def resume_campaign(self, group_umo: str) -> ReplyPayload:
         """恢复已暂停的跑团。"""
@@ -838,7 +883,8 @@ class CampaignMixin:
                 return ReplyPayload(text="⏳ 当前回合正在结算中，请稍候再休整。")
             if campaign.world_state.combat and campaign.world_state.combat.active:
                 return ReplyPayload(text="⚔️ 当前正处于战斗轮中，无法原地休整！请先击倒敌人或脱离战局。")
-            if campaign.world_state.last_rest_turn >= campaign.turn_count:
+            ws = campaign.world_state
+            if ws.last_rest_turn >= campaign.turn_count:
                 return ReplyPayload(
                     text="ℹ️ 本回合刚刚休整过，请至少推进 1 回合剧情后再再次扎营休整。"
                 )
@@ -856,6 +902,45 @@ class CampaignMixin:
                         text=f"⚠️ 为防误触刷血，仅管理员或在队队友可执行 `/trpg 休整`（{mode_label}）。"
                     )
 
+            max_long_rests = max_long_rests_for_scenario(campaign.scenario_secret)
+            if is_long:
+                if ws.long_rest_count >= max_long_rests:
+                    return ReplyPayload(
+                        text=(
+                            f"⏳ 本局【长休扎营】次数已用尽（{ws.long_rest_count}/{max_long_rests} 次）。\n"
+                            "局势已不容再次通宵扎营，请改用短休喘息、回复技能/道具或推进主线剧情。"
+                        )
+                    )
+                if ws.last_long_rest_turn >= 0:
+                    turns_passed = campaign.turn_count - ws.last_long_rest_turn
+                    if turns_passed < LONG_REST_COOLDOWN_TURNS:
+                        cd_left = LONG_REST_COOLDOWN_TURNS - turns_passed
+                        rem_short = max(0, SHORT_REST_MAX_BETWEEN_LONG - ws.short_rests_since_long)
+                        short_hint = (
+                            f"期间可先用 `/trpg 休整 短休`（剩余 {rem_short}/{SHORT_REST_MAX_BETWEEN_LONG} 次）。"
+                            if rem_short > 0
+                            else "请先推进剧情或使用技能/道具恢复。"
+                        )
+                        return ReplyPayload(
+                            text=(
+                                f"⏳ 距离上次长休扎营间隔不足（长休冷却 {LONG_REST_COOLDOWN_TURNS} 回合），"
+                                f"还需推进 {cd_left} 回合剧情才可再次长休。\n{short_hint}"
+                            )
+                        )
+            elif ws.short_rests_since_long >= SHORT_REST_MAX_BETWEEN_LONG:
+                rem_long = max(0, max_long_rests - ws.long_rest_count)
+                long_hint = (
+                    "请择机执行 `/trpg 休整 长休` 深度恢复（并重置短休额度）。"
+                    if rem_long > 0
+                    else "本局长休额度也已用尽，请借助治疗技能、道具或探索契机恢复。"
+                )
+                return ReplyPayload(
+                    text=(
+                        f"⏳ 距上次长休已连续短休 {ws.short_rests_since_long}/{SHORT_REST_MAX_BETWEEN_LONG} 次，"
+                        f"单纯短暂喘息已难以继续恢复体力。\n{long_hint}"
+                    )
+                )
+
             protag = await self._storage.get_character_by_id(campaign.character_id)
             if protag is None:
                 return ReplyPayload(text="ℹ️ 找不到当前主角档案。")
@@ -868,30 +953,55 @@ class CampaignMixin:
             )
             if is_long:
                 changes.extend(apply_rest_growth(protag, companions))
-            if protag.hp > 0 and campaign.world_state.protag_dying_turns > 0:
-                campaign.world_state.protag_dying_turns = 0
+            if protag.hp > 0 and ws.protag_dying_turns > 0:
+                ws.protag_dying_turns = 0
                 if "濒死" in protag.conditions:
                     protag.conditions.remove("濒死")
                 changes.append(f"💚 {protag.name} 在休整中脱离濒死状态！")
 
-            campaign.world_state.last_rest_turn = campaign.turn_count
+            ws.last_rest_turn = campaign.turn_count
             if is_long:
-                if "休整后" not in campaign.world_state.time_label:
-                    campaign.world_state.time_label = f"{campaign.world_state.time_label[:24]} · 休整后"
-                campaign.world_state.turns_since_time_change = 0
-                campaign.world_state.turns_since_threat_advance += 1
+                ws.last_long_rest_turn = campaign.turn_count
+                ws.long_rest_count += 1
+                ws.short_rests_since_long = 0
+                if "休整后" not in ws.time_label:
+                    ws.time_label = f"{ws.time_label[:24]} · 休整后"
+                ws.turns_since_time_change = 0
+                ws.turns_since_threat_advance += LONG_REST_THREAT_PRESSURE
+            else:
+                ws.short_rests_since_long += 1
+                ws.turns_since_threat_advance += SHORT_REST_THREAT_PRESSURE
+
+            clock_changes = advance_threat_clock_if_needed(
+                ws,
+                campaign.scenario_secret,
+                source="rest",
+            )
+            changes.extend(clock_changes)
 
             await self._storage.save_character(protag)
             for comp in companions:
                 await self._storage.save_character(comp)
             await self._storage.save_campaign(campaign)
 
+            rem_short = max(0, SHORT_REST_MAX_BETWEEN_LONG - ws.short_rests_since_long)
+            rem_long = max(0, max_long_rests - ws.long_rest_count)
+            threat_clock = extract_threat_clock(campaign.scenario_secret)
+            clock_footer = (
+                f"｜⏳ 危机时钟 {min(ws.threat_stage, len(threat_clock))}/{len(threat_clock)}"
+                if threat_clock
+                else ""
+            )
             summary_lines = [
                 f"🏕️ 【{mode_label}完成】《{campaign.title}》（第 {campaign.turn_count} 回合）",
                 *(f"• {c}" for c in (changes or ["全员状态已饱满，稍作整备后整装待发。"])),
                 "",
                 "👑 " + self._format_short_member_bar(protag),
                 *("🤝 " + self._format_short_member_bar(c) for c in companions),
+                "",
+                f"📊 休整余量：短休 {rem_short}/{SHORT_REST_MAX_BETWEEN_LONG}｜"
+                f"长休 {rem_long}/{max_long_rests}（长休冷却 {LONG_REST_COOLDOWN_TURNS} 回合）"
+                f"{clock_footer}",
             ]
             return ReplyPayload(
                 segments=[
