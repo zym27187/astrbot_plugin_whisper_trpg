@@ -11,6 +11,7 @@ from .abilities import (
     check_and_unlock_advanced_abilities,
     ensure_character_abilities,
     reset_ability_cooldowns,
+    resolve_canonical_occupation,
 )
 from .dice import dnd_ability_modifier, pick_random, roll_die, roll_ndm
 from .models import (
@@ -42,7 +43,7 @@ _COC_OCCUPATIONS: dict[str, tuple[list[str], list[str]]] = {
         ["旧怀表", "万能开锁铁丝", "强光手电筒", "笔记本与钢笔"],
     ),
     "民俗记者": (
-        ["侦查", "图书馆使用", "话术", "聆听", "神秘学", "摄影"],
+        ["侦查", "话术", "摄影", "图书馆使用", "聆听", "神秘学"],
         ["便携胶片相机", "录音笔", "旧地图册", "防风打火机"],
     ),
     "急诊医生": (
@@ -154,6 +155,23 @@ _DND_CLASSES: dict[str, tuple[int, int, list[str], list[str]]] = {
     "邪术师": (8, 13, ["奥秘", "欺瞒", "威吓", "调查"], ["古旧契约卷", "符文法杖", "轻皮甲", "黑蜡烛(x3)"]),
     "奇械师": (8, 14, ["奥秘", "调查", "巧手", "历史"], ["工匠工具箱", "附魔轻弩", "镶钉皮甲", "黄铜照明仪"]),
 }
+# D&D 5e 职业进阶档案：(mp_max, armor_type, 6维属性优先级)
+# armor_type: heavy(重甲稳固) | medium(中甲限敏) | barb(无甲吃体) | monk(无甲敏+感) | light(轻甲) | cloth(布甲)
+_DND_CLASS_PROFILES: dict[str, tuple[int, str, tuple[str, ...]]] = {
+    "战士": (6, "medium", ("STR", "CON", "DEX", "WIS", "CHA", "INT")),
+    "野蛮人": (6, "barb", ("STR", "CON", "DEX", "WIS", "CHA", "INT")),
+    "圣武士": (7, "heavy", ("STR", "CHA", "CON", "WIS", "DEX", "INT")),
+    "游荡者": (6, "light", ("DEX", "INT", "CHA", "CON", "WIS", "STR")),
+    "游侠": (7, "light", ("DEX", "WIS", "CON", "STR", "INT", "CHA")),
+    "武僧": (6, "monk", ("DEX", "WIS", "CON", "STR", "INT", "CHA")),
+    "法师": (8, "cloth", ("INT", "CON", "DEX", "WIS", "CHA", "STR")),
+    "奇械师": (7, "light", ("INT", "CON", "DEX", "WIS", "CHA", "STR")),
+    "牧师": (8, "medium", ("WIS", "CON", "CHA", "STR", "DEX", "INT")),
+    "德鲁伊": (8, "medium", ("WIS", "CON", "DEX", "INT", "CHA", "STR")),
+    "吟游诗人": (8, "light", ("CHA", "DEX", "CON", "WIS", "INT", "STR")),
+    "术士": (8, "cloth", ("CHA", "CON", "DEX", "WIS", "INT", "STR")),
+    "邪术师": (7, "light", ("CHA", "CON", "DEX", "INT", "WIS", "STR")),
+}
 _DND_CLASS_ALIASES: dict[str, str] = {
     "盗贼": "游荡者",
     "刺客": "游荡者",
@@ -234,6 +252,18 @@ _FREEFORM_ARCHETYPES: dict[str, tuple[list[str], list[str], list[str]]] = {
     ),
 }
 
+# Freeform 各模板专属 4 维属性（总和均为 +3，贴合人设与职业主动技检定项）
+_FREEFORM_ATTRIBUTES: dict[str, dict[str, int]] = {
+    "倒霉夜班便利店员": {"体魄": 1, "机敏": 1, "洞察": 1, "口才": 0},
+    "废土拾荒技师": {"体魄": 1, "机敏": 0, "洞察": 2, "口才": 0},
+    "半吊子除灵学徒": {"体魄": 0, "机敏": 1, "洞察": 2, "口才": 0},
+    "落魄魔术师": {"体魄": 0, "机敏": 2, "洞察": 0, "口才": 1},
+    "古旧书店店主": {"体魄": 0, "机敏": 0, "洞察": 2, "口才": 1},
+    "怪谈电台主播": {"体魄": 0, "机敏": 0, "洞察": 1, "口才": 2},
+    "流浪厨师": {"体魄": 1, "机敏": 0, "洞察": 1, "口才": 1},
+    "失忆赏金猎人": {"体魄": 1, "机敏": 2, "洞察": 0, "口才": 0},
+}
+
 _PERSONALITIES = (
     "嘴硬心软的吐槽役，嘴上喊着要跑路，腿却总往前迈",
     "细节控兼轻度强迫症，总爱盯着常人忽略的蛛丝马迹",
@@ -272,6 +302,39 @@ def rule_system_label(rule_system: RuleSystem) -> str:
         RuleSystem.FREEFORM: "通用叙事轻规则 (2d6)",
     }
     return labels[rule_system]
+
+
+def _compute_dnd_vitals(
+    cls_key: str | None,
+    attrs: dict[str, int],
+) -> tuple[int, int, int]:
+    """根据 D&D 职业档案与 6 维属性计算合理的 (hp_max, ac, mp_max)。"""
+    con_mod = dnd_ability_modifier(attrs.get("CON", 10))
+    dex_mod = dnd_ability_modifier(attrs.get("DEX", 10))
+    wis_mod = dnd_ability_modifier(attrs.get("WIS", 10))
+
+    if cls_key and cls_key in _DND_CLASSES:
+        hit_die, base_ac, _, _ = _DND_CLASSES[cls_key]
+        mp_max, armor_type, _ = _DND_CLASS_PROFILES.get(
+            cls_key, (7, "light", ("STR", "DEX", "CON", "INT", "WIS", "CHA"))
+        )
+    else:
+        hit_die, base_ac, mp_max, armor_type = 8, 13, 7, "light"
+
+    hp_max = max(8, hit_die + con_mod + 4)
+    if armor_type == "heavy":
+        ac = max(16, min(18, base_ac + 1))
+    elif armor_type == "barb":
+        ac = max(13, min(17, base_ac + max(0, min(2, con_mod))))
+    elif armor_type == "monk":
+        ac = max(14, min(17, 11 + max(1, dex_mod) + max(1, wis_mod)))
+    elif armor_type == "medium":
+        ac = max(13, min(17, base_ac + max(-1, min(1, dex_mod))))
+    elif armor_type == "cloth":
+        ac = max(11, min(15, base_ac + max(-1, min(2, dex_mod))))
+    else:  # light
+        ac = max(12, min(17, base_ac + max(-1, min(2, dex_mod))))
+    return hp_max, ac, mp_max
 
 
 def generate_random_character(
@@ -315,17 +378,22 @@ def generate_random_character(
         occ_key = occupation_hint.strip()
         occ_key = _COC_OCCUPATION_ALIASES.get(occ_key, occ_key)
         if occ_key not in _COC_OCCUPATIONS:
-            occ_key = pick_random(list(_COC_OCCUPATIONS.keys()))
+            canonical = resolve_canonical_occupation(RuleSystem.COC7_LITE, occ_key)
+            occ_key = (
+                canonical
+                if canonical in _COC_OCCUPATIONS
+                else pick_random(list(_COC_OCCUPATIONS.keys()))
+            )
         fav_skills, items = _COC_OCCUPATIONS[occ_key]
 
         skills = dict(_COC_BASE_SKILLS)
         skills["闪避"] = max(20, attrs["DEX"] // 2)
-        # 按经典快速分配档位给职业技能加点（上限 75）
-        boosts = [45, 40, 35, 30, 25, 20]
+        # 按 COC 7e 经典快速档位给职业技能赋值，避免基础值低的专业技能偏弱
+        tiers = [70, 65, 60, 55, 50, 45]
         for idx, sk in enumerate(fav_skills):
             base = skills.get(sk, 15)
-            add = boosts[idx] if idx < len(boosts) else 20
-            skills[sk] = min(75, base + add)
+            target_tier = tiers[idx] if idx < len(tiers) else 45
+            skills[sk] = min(75, max(base, target_tier))
 
         sheet = CharacterSheet(
             group_umo=group_umo,
@@ -356,28 +424,29 @@ def generate_random_character(
         return sheet
 
     if rule_system == RuleSystem.DND5E_LITE:
-        # 4d6 drop lowest 生成 6 维属性
+        # 4d6 drop lowest 生成 6 维属性，并按职业主/副属性优先级合理分配
         def _roll_stat() -> int:
             r = sorted(roll_ndm(4, 6))
             return sum(r[1:])
 
-        attrs = {
-            "STR": _roll_stat(),
-            "DEX": _roll_stat(),
-            "CON": _roll_stat(),
-            "INT": _roll_stat(),
-            "WIS": _roll_stat(),
-            "CHA": _roll_stat(),
-        }
         cls_key = occupation_hint.strip()
         cls_key = _DND_CLASS_ALIASES.get(cls_key, cls_key)
         if cls_key not in _DND_CLASSES:
-            cls_key = pick_random(list(_DND_CLASSES.keys()))
-        hit_die, base_ac, prof_skills, items = _DND_CLASSES[cls_key]
-        con_mod = dnd_ability_modifier(attrs["CON"])
-        dex_mod = dnd_ability_modifier(attrs["DEX"])
-        hp_max = max(8, hit_die + con_mod + 4)
-        ac = max(10, base_ac + min(2, dex_mod))
+            canonical = resolve_canonical_occupation(RuleSystem.DND5E_LITE, cls_key)
+            cls_key = canonical if canonical in _DND_CLASSES else pick_random(list(_DND_CLASSES.keys()))
+        _, _, prof_skills, items = _DND_CLASSES[cls_key]
+        _, _, priority = _DND_CLASS_PROFILES[cls_key]
+
+        rolled_pool = sorted((_roll_stat() for _ in range(6)), reverse=True)
+        # 保底核心主属性不低于 13，避免极端黑手随出核心属性为负的废卡
+        if rolled_pool[0] < 13:
+            rolled_pool[0] = 13
+        attrs_by_priority = dict(zip(priority, rolled_pool, strict=True))
+        attrs = {
+            k: attrs_by_priority[k]
+            for k in ("STR", "DEX", "CON", "INT", "WIS", "CHA")
+        }
+        hp_max, ac, mp_max = _compute_dnd_vitals(cls_key, attrs)
 
         skills = {
             sk: dnd_ability_modifier(attrs[_DND_SKILL_ATTR_MAP.get(sk, "INT")]) + 2
@@ -398,8 +467,8 @@ def generate_random_character(
             hp_max=hp_max,
             san=10,
             san_max=10,
-            mp=6,
-            mp_max=6,
+            mp=mp_max,
+            mp_max=mp_max,
             luck=10,
             ac=ac,
             attributes=attrs,
@@ -415,8 +484,19 @@ def generate_random_character(
     # Freeform (2d6)
     arch_key = occupation_hint.strip()
     if arch_key not in _FREEFORM_ARCHETYPES:
-        arch_key = pick_random(list(_FREEFORM_ARCHETYPES.keys()))
+        canonical = resolve_canonical_occupation(RuleSystem.FREEFORM, arch_key)
+        arch_key = (
+            canonical
+            if canonical in _FREEFORM_ARCHETYPES
+            else pick_random(list(_FREEFORM_ARCHETYPES.keys()))
+        )
     traits, flaws, items = _FREEFORM_ARCHETYPES[arch_key]
+    free_attrs = dict(
+        _FREEFORM_ATTRIBUTES.get(
+            arch_key,
+            {"体魄": 1, "机敏": 1, "洞察": 1, "口才": 0},
+        )
+    )
     sheet = CharacterSheet(
         group_umo=group_umo,
         rule_system=RuleSystem.FREEFORM,
@@ -435,7 +515,7 @@ def generate_random_character(
         mp_max=3,
         luck=3,
         ac=10,
-        attributes={"体魄": 1, "机敏": 1, "洞察": 1, "口才": 0},
+        attributes=free_attrs,
         skills=dict.fromkeys(traits, 2),
         traits=list(traits),
         flaws=list(flaws),
@@ -537,6 +617,8 @@ def sanitize_custom_character(
 
         if isinstance(raw_skills, dict) and raw_skills:
             cleaned: dict[str, int] = dict(_COC_BASE_SKILLS)
+            cleaned["闪避"] = max(20, base.attributes["DEX"] // 2)
+            custom_added = 0
             for k, v in raw_skills.items():
                 sk_name = str(k).strip()[:16]
                 if not sk_name:
@@ -545,9 +627,15 @@ def sanitize_custom_character(
                     sk_val = int(v)
                 except (TypeError, ValueError):
                     continue
-                cleaned[sk_name] = max(10, min(75, sk_val))
-            # 限制自定义技能数量与高值溢出
-            base.skills = dict(list(cleaned.items())[:14])
+                clamped = max(10, min(75, sk_val))
+                if sk_name in cleaned:
+                    cleaned[sk_name] = clamped
+                elif custom_added < 6:
+                    cleaned[sk_name] = clamped
+                    custom_added += 1
+            base.skills = cleaned
+        else:
+            base.skills["闪避"] = max(20, base.attributes["DEX"] // 2)
 
     elif rule_system == RuleSystem.DND5E_LITE:
         if isinstance(raw_attrs, dict):
@@ -562,11 +650,15 @@ def sanitize_custom_character(
                 scale = 78 / sum(base.attributes.values())
                 for key in base.attributes:
                     base.attributes[key] = max(8, int(base.attributes[key] * scale))
-        con_mod = dnd_ability_modifier(base.attributes["CON"])
-        dex_mod = dnd_ability_modifier(base.attributes["DEX"])
-        base.hp_max = max(8, 12 + con_mod)
-        base.hp = base.hp_max
-        base.ac = max(11, min(18, 13 + dex_mod))
+        matched_cls = _DND_CLASS_ALIASES.get(base.occupation, base.occupation)
+        if matched_cls not in _DND_CLASSES:
+            matched_cls = resolve_canonical_occupation(RuleSystem.DND5E_LITE, base.occupation)
+        hp_max, ac, mp_max = _compute_dnd_vitals(matched_cls, base.attributes)
+        base.hp_max = hp_max
+        base.hp = hp_max
+        base.ac = ac
+        base.mp_max = mp_max
+        base.mp = mp_max
         if isinstance(raw_skills, dict) and raw_skills:
             cleaned_dnd: dict[str, int] = {}
             for k, v in list(raw_skills.items())[:8]:

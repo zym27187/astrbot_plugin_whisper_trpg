@@ -531,7 +531,7 @@ class TurnMixin:
                             else:
                                 targets = [caster]
                         sub_notes: list[str] = []
-                        if ab.kind == "heal":
+                        if ab.kind == "heal" or (ab.kind == "defend" and ab.damage_expr):
                             heal_amt, heal_detail = roll_damage(
                                 ab.damage_expr,
                                 rule_system=campaign.rule_system,

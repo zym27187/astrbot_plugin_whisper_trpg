@@ -33,10 +33,20 @@ _STAT_ALIASES: dict[str, tuple[str, ...]] = {
     "APP": ("外貌", "魅力", "app", "appearance"),
     "EDU": ("教育", "知识", "edu", "education"),
     "SIZ": ("体型", "siz", "size"),
-    "WIS": ("感知", "wis", "wisdom"),
+    "WIS": ("感知", "洞察", "wis", "wisdom"),
     "CHA": ("魅力", "cha", "charisma"),
     "SAN": ("理智", "san", "sanity"),
     "LUCK": ("幸运", "luck"),
+}
+
+# 常用技能同义词归一化（避免“斗殴/格斗”“洞察/洞悉”等轻微叫法差异导致退回保底值）
+_SKILL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "斗殴": ("格斗",),
+    "肉搏": ("格斗",),
+    "拳击": ("格斗",),
+    "枪械": ("射击",),
+    "开枪": ("射击",),
+    "洞察": ("洞悉",),
 }
 
 
@@ -113,6 +123,9 @@ def _resolve_character_value(character: CharacterSheet, key: str) -> tuple[str, 
 
     if raw in character.skills:
         return raw, character.skills[raw]
+    for alias in _SKILL_SYNONYMS.get(raw, ()):
+        if alias in character.skills:
+            return alias, character.skills[alias]
     for skill_name, val in character.skills.items():
         if skill_name.lower() == lowered or lowered in skill_name.lower() or skill_name.lower() in lowered:
             return skill_name, val
@@ -174,6 +187,15 @@ _BUFF_CONDITION_KEYWORDS: tuple[str, ...] = (
     "狂热",
     "灵感爆发",
 )
+# 三类细分战斗增益：护佑(受击减伤)、加速(攻击增伤)、专注(精准命中修正)
+_WARD_BUFF_KEYWORDS: tuple[str, ...] = ("护佑", "神佑")
+_HASTE_BUFF_KEYWORDS: tuple[str, ...] = ("加速", "狂热")
+_FOCUS_BUFF_KEYWORDS: tuple[str, ...] = ("专注",)
+
+
+def _has_condition_keyword(conditions: Sequence[str], keywords: tuple[str, ...]) -> bool:
+    """判断状态列表中是否命中指定关键词。"""
+    return any(any(kw in str(c) for kw in keywords) for c in conditions)
 
 
 def evaluate_condition_modifier(
@@ -214,9 +236,16 @@ def perform_check(character: CharacterSheet, request: CheckRequest) -> DiceResul
     cond_shift, debuffs, buffs = evaluate_condition_modifier(character.conditions)
     assist_shift = 1 if request.assist_by.strip() else 0
     total_shift = cond_shift + assist_shift
+    has_focus = _has_condition_keyword(character.conditions, _FOCUS_BUFF_KEYWORDS)
+    focus_mod = 0
+    if has_focus:
+        if character.rule_system == RuleSystem.COC7_LITE:
+            focus_mod = 10
+        elif character.rule_system == RuleSystem.DND5E_LITE:
+            focus_mod = 1
 
     effective_req = request
-    if total_shift != 0:
+    if total_shift != 0 or focus_mod != 0:
         if character.rule_system == RuleSystem.FREEFORM:
             effective_req = CheckRequest(
                 skill_or_stat=request.skill_or_stat,
@@ -233,7 +262,7 @@ def perform_check(character: CharacterSheet, request: CheckRequest) -> DiceResul
                 skill_or_stat=request.skill_or_stat,
                 difficulty=request.difficulty,
                 dc=request.dc,
-                modifier=request.modifier,
+                modifier=request.modifier + focus_mod,
                 bonus_penalty=max(-2, min(2, request.bonus_penalty + total_shift)),
                 reason=request.reason,
                 actor_name=request.actor_name,
@@ -248,12 +277,13 @@ def perform_check(character: CharacterSheet, request: CheckRequest) -> DiceResul
         result = _perform_freeform_check(character, effective_req)
 
     if debuffs or buffs:
+        focus_tip = f"/专注精准+{focus_mod}" if focus_mod > 0 else ""
         if cond_shift < 0:
             note = f"（⚠️受[{'/'.join(debuffs[:2])}]影响：惩罚/劣势）"
         elif cond_shift > 0:
-            note = f"（✨受[{'/'.join(buffs[:2])}]增益：奖励/优势）"
+            note = f"（✨受[{'/'.join(buffs[:2])}]增益：奖励/优势{focus_tip}）"
         else:
-            note = f"（⚖️[{buffs[0]}]与[{debuffs[0]}]状态效果抵消）"
+            note = f"（⚖️[{buffs[0]}]与[{debuffs[0]}]状态效果抵消{focus_tip}）"
         result.detail = f"{result.detail} {note}"
     return result
 
@@ -501,7 +531,7 @@ def _default_damage_expr(rule_system: RuleSystem, *, is_heal: bool = False) -> s
             return "1d3+1"
         return "1d6+2"
     if rule_system == RuleSystem.DND5E_LITE:
-        return "1d8+2"
+        return "1d6+2"
     if rule_system == RuleSystem.COC7_LITE:
         return "1d6+1"
     return "1d3"
@@ -721,19 +751,25 @@ def _roll_enemy_attack(
     if rule_system == RuleSystem.COC7_LITE:
         skill = enemy.attack_bonus if enemy.attack_bonus >= 15 else 45
         skill = max(20, min(80, skill))
+        dodge_val = int(
+            target.skills.get("闪避", target.attributes.get("DEX", 50) // 2)
+        )
+        dodge_penalty = min(15, max(0, (dodge_val - 30) // 2))
+        eff_skill = max(20, skill - dodge_penalty)
         ones = _RNG.randint(0, 9)
         tens_pool = [_RNG.randint(0, 9) for _ in range(2 if disadvantage else 1)]
         chosen_tens = max(tens_pool) if disadvantage else tens_pool[0]
         roll_val = 100 if (chosen_tens == 0 and ones == 0) else chosen_tens * 10 + ones
         crit = roll_val <= 5
-        hit = roll_val <= skill
+        hit = roll_val <= eff_skill
         tag = (
             "(目标防御/受控·惩罚骰)"
             if (target_defending and enemy_debuffed)
             else ("(目标防御·惩罚骰)" if target_defending else ("(受控·惩罚骰)" if enemy_debuffed else ""))
         )
+        dodge_note = f"(闪避-{dodge_penalty})" if dodge_penalty > 0 else ""
         verdict = "💥极难/暴击命中" if crit else ("命中" if hit else "被闪避/落空")
-        return hit, crit, f"1d100{tag} = {roll_val} / ≤{skill} → {verdict}"
+        return hit, crit, f"1d100{tag} = {roll_val} / ≤{eff_skill}{dodge_note} → {verdict}"
 
     # FREEFORM 2d6
     mod = max(-1, min(2, enemy.attack_bonus if enemy.attack_bonus <= 3 else 1))
@@ -843,6 +879,23 @@ def resolve_combat_round(
             if matched_a.name not in ally_specs:
                 ally_specs[matched_a.name] = spec
 
+    def _ability_prof_bonus(
+        actor: CharacterSheet,
+        is_ability: bool,
+        skill_key: str,
+    ) -> int:
+        """D&D 5e 职业主动技若使用裸属性检定（非已含+2熟练的技能表），自动补齐 +2 职业熟练加值。"""
+        if rule_system != RuleSystem.DND5E_LITE or not is_ability or not skill_key:
+            return 0
+        resolved_lbl, _ = _resolve_character_value(actor, skill_key)
+        return 0 if resolved_lbl in actor.skills else 2
+
+    def _haste_damage_bonus(actor: CharacterSheet) -> int:
+        """拥有[加速/狂热]增益的角色命中时附带额外伤害（D&D/COC +2，Freeform +1）。"""
+        if not _has_condition_keyword(actor.conditions, _HASTE_BUFF_KEYWORDS):
+            return 0
+        return 1 if rule_system == RuleSystem.FREEFORM else 2
+
     # 若 DM 未给任何我方角色规划动作，默认主角发起一次常规攻击
     if not ally_specs and combat.alive_enemies:
         ally_specs[character.name] = CombatActionSpec(
@@ -850,7 +903,7 @@ def resolve_combat_round(
             side="ally",
             action_type="attack",
             target_name=combat.alive_enemies[0].name,
-            skill_or_stat="力量" if rule_system == RuleSystem.DND5E_LITE else ("斗殴" if rule_system == RuleSystem.COC7_LITE else "体魄"),
+            skill_or_stat="力量" if rule_system == RuleSystem.DND5E_LITE else ("格斗" if rule_system == RuleSystem.COC7_LITE else "体魄"),
             reason="迎战眼前敌人",
         )
 
@@ -972,15 +1025,18 @@ def resolve_combat_round(
                     )
                     continue
                 aoe_results: list[str] = []
+                eff_skill_key = eff_skill or ("力量" if rule_system == RuleSystem.DND5E_LITE else "格斗")
+                prof_mod = _ability_prof_bonus(actor, active_ability is not None and res_ok, eff_skill_key)
+                haste_bonus = _haste_damage_bonus(actor)
                 for target_enemy in living_enemies:
                     eff_dc = spec.dc
                     if rule_system == RuleSystem.DND5E_LITE and eff_dc is None:
                         eff_dc = target_enemy.ac
                     req = CheckRequest(
-                        skill_or_stat=eff_skill or ("力量" if rule_system == RuleSystem.DND5E_LITE else "斗殴"),
+                        skill_or_stat=eff_skill_key,
                         difficulty=spec.difficulty,
                         dc=eff_dc,
-                        modifier=spec.modifier,
+                        modifier=spec.modifier + prof_mod,
                         bonus_penalty=spec.bonus_penalty,
                         reason=spec.reason or f"范围打击 {target_enemy.name}",
                         actor_name=actor.name,
@@ -997,6 +1053,7 @@ def resolve_combat_round(
                             critical=res.outcome == CheckOutcome.CRITICAL_SUCCESS,
                             partial=(res.outcome == CheckOutcome.PARTIAL_SUCCESS or not res_ok),
                         )
+                        dmg += haste_bonus
                         old_hp = target_enemy.hp
                         target_enemy.hp = max(0, target_enemy.hp - dmg)
                         cond_note = ""
@@ -1004,8 +1061,9 @@ def resolve_combat_round(
                             cond_note = f"+{eff_cond}"
                         ko_tag = "💀击倒" if target_enemy.hp <= 0 else f"剩{target_enemy.hp}"
                         crit_tag = "💥" if res.outcome == CheckOutcome.CRITICAL_SUCCESS else ""
+                        haste_tag = f"⚡+{haste_bonus}" if haste_bonus > 0 else ""
                         aoe_results.append(
-                            f"{target_enemy.name}({crit_tag}-{dmg}{cond_note}→{ko_tag})"
+                            f"{target_enemy.name}({crit_tag}-{dmg}{haste_tag}{cond_note}→{ko_tag})"
                         )
                         outcome.changes.append(
                             f"⚔️ {target_enemy.name} -{dmg}HP"
@@ -1030,11 +1088,14 @@ def resolve_combat_round(
                 eff_dc = spec.dc
                 if rule_system == RuleSystem.DND5E_LITE and eff_dc is None:
                     eff_dc = target_enemy.ac
+                eff_skill_key = eff_skill or ("力量" if rule_system == RuleSystem.DND5E_LITE else "格斗")
+                prof_mod = _ability_prof_bonus(actor, active_ability is not None and res_ok, eff_skill_key)
+                haste_bonus = _haste_damage_bonus(actor)
                 req = CheckRequest(
-                    skill_or_stat=eff_skill or ("力量" if rule_system == RuleSystem.DND5E_LITE else "斗殴"),
+                    skill_or_stat=eff_skill_key,
                     difficulty=spec.difficulty,
                     dc=eff_dc,
-                    modifier=spec.modifier,
+                    modifier=spec.modifier + prof_mod,
                     bonus_penalty=spec.bonus_penalty,
                     reason=spec.reason or f"攻击 {target_enemy.name}",
                     actor_name=actor.name,
@@ -1052,6 +1113,9 @@ def resolve_combat_round(
                         critical=res.outcome == CheckOutcome.CRITICAL_SUCCESS,
                         partial=(res.outcome == CheckOutcome.PARTIAL_SUCCESS or not res_ok),
                     )
+                    if haste_bonus > 0:
+                        dmg += haste_bonus
+                        dmg_detail = f"{dmg_detail}（⚡加速+{haste_bonus}={dmg}）"
                     old_hp = target_enemy.hp
                     target_enemy.hp = max(0, target_enemy.hp - dmg)
                     cond_note = ""
@@ -1222,15 +1286,18 @@ def resolve_combat_round(
                 )
                 debuff_cond = eff_cond or "虚弱"
                 debuff_parts: list[str] = []
+                eff_skill_key = eff_skill or ("察觉" if rule_system == RuleSystem.DND5E_LITE else "心理学")
+                prof_mod = _ability_prof_bonus(actor, active_ability is not None and res_ok, eff_skill_key)
+                haste_bonus = _haste_damage_bonus(actor)
                 for target_enemy in debuff_targets:
                     eff_dc = spec.dc
                     if rule_system == RuleSystem.DND5E_LITE and eff_dc is None:
                         eff_dc = max(10, target_enemy.ac - 1)
                     req = CheckRequest(
-                        skill_or_stat=eff_skill or ("察觉" if rule_system == RuleSystem.DND5E_LITE else "心理学"),
+                        skill_or_stat=eff_skill_key,
                         difficulty=spec.difficulty,
                         dc=eff_dc,
-                        modifier=spec.modifier,
+                        modifier=spec.modifier + prof_mod,
                         bonus_penalty=spec.bonus_penalty,
                         reason=spec.reason or f"压制控制 {target_enemy.name}",
                         actor_name=actor.name,
@@ -1249,6 +1316,7 @@ def resolve_combat_round(
                                 critical=res.outcome == CheckOutcome.CRITICAL_SUCCESS,
                                 partial=res.outcome == CheckOutcome.PARTIAL_SUCCESS,
                             )
+                            dmg += haste_bonus
                             target_enemy.hp = max(0, target_enemy.hp - dmg)
                             sub_notes.append(f"-{dmg}HP")
                             outcome.changes.append(
@@ -1281,11 +1349,26 @@ def resolve_combat_round(
                         protected = _match_ally(spec.target_name, allies)
                         if protected is not None and protected not in protected_list:
                             protected_list.append(protected)
+                defend_heal_amt = 0
+                defend_heal_detail = ""
+                if active_ability is not None and res_ok and eff_damage_expr:
+                    defend_heal_amt, defend_heal_detail = roll_damage(
+                        eff_damage_expr,
+                        rule_system=rule_system,
+                        is_heal=True,
+                    )
                 for p_ally in protected_list:
                     defending_allies.add(p_ally.name)
+                    prefix = f"[{p_ally.name}] " if p_ally.name != character.name else ""
                     if eff_cond and _apply_condition_to_ally(p_ally, eff_cond):
-                        prefix = f"[{p_ally.name}] " if p_ally.name != character.name else ""
                         outcome.changes.append(f"{prefix}✨ 获得护持：{eff_cond}")
+                    if defend_heal_amt > 0 and p_ally.hp < p_ally.hp_max:
+                        old_hp = p_ally.hp
+                        p_ally.hp = min(p_ally.hp_max, p_ally.hp + defend_heal_amt)
+                        if p_ally.hp > old_hp:
+                            outcome.changes.append(
+                                f"{prefix}💚 HP {old_hp}→{p_ally.hp} (+{p_ally.hp - old_hp})"
+                            )
                 if skill_prefix or eff_scope == "all_allies":
                     scope_desc = (
                         "全队防御掩护"
@@ -1294,8 +1377,9 @@ def resolve_combat_round(
                     )
                     label_txt = f"{skill_prefix} " if skill_prefix else ""
                     cond_tip = f"并附加[{eff_cond}]" if eff_cond else ""
+                    heal_tip = f"｜全员回血 {defend_heal_detail}" if defend_heal_amt > 0 else ""
                     outcome.log_lines.append(
-                        f"{step_no}. [先攻 {init_val}] 🔰 {actor.name}{res_tag if res_ok else ''} {label_txt}展开{scope_desc}{cond_tip}（本轮受击附加敌方劣势/减伤）"
+                        f"{step_no}. [先攻 {init_val}] 🔰 {actor.name}{res_tag if res_ok else ''} {label_txt}展开{scope_desc}{cond_tip}{heal_tip}（本轮受击附加敌方劣势/减伤）"
                     )
                 else:
                     outcome.log_lines.append(
@@ -1402,6 +1486,8 @@ def resolve_combat_round(
                         raw_dmg, _ = roll_damage(aoe_expr, rule_system=rule_system, critical=crit)
                         if is_def:
                             raw_dmg = max(1, raw_dmg - 2)
+                        if _has_condition_keyword(target_ally.conditions, _WARD_BUFF_KEYWORDS):
+                            raw_dmg = max(1, raw_dmg - 1)
                         dmg = min(max_enemy_dmg, raw_dmg)
                         old_hp = target_ally.hp
                         target_ally.hp = max(0, target_ally.hp - dmg)
@@ -1451,8 +1537,11 @@ def resolve_combat_round(
                     rule_system=rule_system,
                     critical=crit,
                 )
+                has_ward = _has_condition_keyword(target_ally.conditions, _WARD_BUFF_KEYWORDS)
                 if is_def:
                     raw_dmg = max(1, raw_dmg - 2)
+                if has_ward:
+                    raw_dmg = max(1, raw_dmg - 1)
                 dmg = min(max_enemy_dmg, raw_dmg)
                 old_hp = target_ally.hp
                 target_ally.hp = max(0, target_ally.hp - dmg)
@@ -1461,7 +1550,12 @@ def resolve_combat_round(
                     if "濒死" not in target_ally.conditions:
                         target_ally.conditions.append("濒死")
                     dying_tag = " → 🩸重伤濒死！"
-                def_note = "（防御减伤）" if is_def else ""
+                mitigate_parts: list[str] = []
+                if is_def:
+                    mitigate_parts.append("防御减伤")
+                if has_ward:
+                    mitigate_parts.append("护佑减伤")
+                def_note = f"（{'/'.join(mitigate_parts)}）" if mitigate_parts else ""
                 outcome.log_lines.append(
                     f"{step_no}. [先攻 {init_val}] 👹 {enemy.name} 袭击【{target_ally.name}】｜{atk_detail}｜伤害 {dmg_detail}{def_note}｜HP {old_hp}→{target_ally.hp}{dying_tag}"
                 )

@@ -465,3 +465,156 @@ def test_prompt_slim_and_combat_guardrails(tmp_path: Path, monkeypatch) -> None:
         await orch.shutdown()
 
     asyncio.run(_run())
+
+
+def test_occupation_stats_balance_custom_sanitization_and_buff_differentiation(
+    monkeypatch,
+) -> None:
+    """全面验证三套规则职业面板、定制车卡防截断、技能熟练命中、COC闪避及Buff差异化。"""
+    from astrbot_plugin_whisper_trpg.core.dice import perform_check
+    from astrbot_plugin_whisper_trpg.core.models import CheckRequest
+    from astrbot_plugin_whisper_trpg.core.rules import sanitize_custom_character
+
+    # 1) D&D 随机车卡：主属性最高且 >=13，MP 分层，重甲稳定
+    mage = generate_random_character("g_bal", RuleSystem.DND5E_LITE, occupation_hint="法师")
+    warrior = generate_random_character("g_bal", RuleSystem.DND5E_LITE, occupation_hint="战士")
+    paladin = generate_random_character("g_bal", RuleSystem.DND5E_LITE, occupation_hint="圣武士")
+    monk = generate_random_character("g_bal", RuleSystem.DND5E_LITE, occupation_hint="武僧")
+    assert mage.attributes["INT"] == max(mage.attributes.values()) and mage.attributes["INT"] >= 13
+    assert warrior.attributes["STR"] == max(warrior.attributes.values()) and warrior.attributes["STR"] >= 13
+    assert mage.mp_max == 8 and paladin.mp_max == 7 and warrior.mp_max == 6
+    assert paladin.ac == 17
+    # 武僧高阶技检定项修复为有效技能“洞悉”
+    monk_adv = find_character_ability(monk, "真气震爆")
+    assert monk_adv is not None and monk_adv.skill_or_stat == "洞悉"
+
+    # 2) D&D 定制车卡：按职业区分 HP/AC/MP，不再一刀切
+    custom_barb = sanitize_custom_character(
+        "g_bal",
+        RuleSystem.DND5E_LITE,
+        {
+            "name": "铁斧",
+            "occupation": "狂战士",
+            "attributes": {"STR": 16, "DEX": 12, "CON": 14, "INT": 8, "WIS": 10, "CHA": 10},
+        },
+    )
+    custom_mage = sanitize_custom_character(
+        "g_bal",
+        RuleSystem.DND5E_LITE,
+        {
+            "name": "星语",
+            "occupation": "星语学徒",
+            "attributes": {"STR": 8, "DEX": 12, "CON": 14, "INT": 16, "WIS": 10, "CHA": 10},
+        },
+    )
+    assert custom_barb.hp_max > custom_mage.hp_max
+    assert custom_barb.mp_max == 6 and custom_mage.mp_max == 8
+
+    # 3) COC 随机档位与定制车卡防截断：专业技能均达 70，民俗记者摄影 >=60，后半段技能不丢失
+    arch = generate_random_character("g_bal", RuleSystem.COC7_LITE, occupation_hint="考古学家")
+    reporter = generate_random_character("g_bal", RuleSystem.COC7_LITE, occupation_hint="民俗记者")
+    assert arch.skills["考古学"] == 70
+    assert reporter.skills["摄影"] >= 60
+
+    custom_coc = sanitize_custom_character(
+        "g_bal",
+        RuleSystem.COC7_LITE,
+        {
+            "name": "顾明",
+            "occupation": "考古学家",
+            "attributes": {"STR": 50, "CON": 55, "DEX": 70, "APP": 50, "POW": 60, "SIZ": 60, "INT": 70, "EDU": 75},
+            "skills": {"考古学": 72, "精神分析": 65, "摄影": 60, "古拉丁语": 55},
+        },
+    )
+    assert custom_coc.skills["考古学"] == 72
+    assert custom_coc.skills["精神分析"] == 65
+    assert custom_coc.skills["摄影"] == 60
+    assert custom_coc.skills["古拉丁语"] == 55
+
+    # 4) Freeform 模板差异化 4 维属性（总和=3，匹配职业定位与检定项）
+    host = generate_random_character("g_bal", RuleSystem.FREEFORM, occupation_hint="怪谈电台主播")
+    shop = generate_random_character("g_bal", RuleSystem.FREEFORM, occupation_hint="古旧书店店主")
+    assert sum(host.attributes.values()) == 3 and host.attributes["口才"] == 2
+    assert sum(shop.attributes.values()) == 3 and shop.attributes["洞察"] == 2 and shop.attributes["体魄"] == 0
+    shop_sig = find_character_ability(shop, "精装大典砸击")
+    assert shop_sig is not None and shop_sig.skill_or_stat == "洞察"
+
+    # 5) Buff 差异化（加速增伤、护佑减伤、专注精准）、D&D 裸属性技能 +2 熟练、守护光环回血
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: 12 if sides == 20 else 3)
+    paladin.name = "圣骑亚瑟"
+    paladin.attributes["STR"] = 14  # +2 修正，加职业熟练 +2 = +4；d20=12 -> 16 必中 AC 15
+    paladin.hp = 10
+    paladin.hp_max = 18
+    paladin.mp = paladin.mp_max = 7
+    paladin.conditions = ["加速"]
+    combat = initialize_combat_state(
+        {
+            "summary": "竞技场校准",
+            "enemies": [
+                {"name": "铁甲偶", "hp": 30, "ac": 15, "attack_bonus": 10, "damage_expr": "1d6+2"}
+            ],
+        },
+        rule_system=RuleSystem.DND5E_LITE,
+        character=paladin,
+    )
+    assert combat is not None
+    combat.initiative_order = [
+        {"name": "圣骑亚瑟", "side": "ally", "initiative": 20},
+        {"name": "铁甲偶", "side": "enemy", "initiative": 5},
+    ]
+    # 圣武士放 1MP 至圣斩：2d6+3 (3+3+3=9) + 加速+2 = 11 伤害
+    r_smite = resolve_combat_round(
+        rule_system=RuleSystem.DND5E_LITE,
+        combat=combat,
+        character=paladin,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(actor_name="圣骑亚瑟", side="ally", action_type="attack", ability_name="至圣斩", target_name="铁甲偶")
+        ],
+    )
+    assert combat.enemies[0].hp == 19
+    assert paladin.mp == 6
+    assert any("加速+2" in line for line in r_smite.log_lines)
+
+    # 解锁圣武士高阶技【守护光环】：提供全队防御 + 护佑 + 圣光回血，且护佑叠加减伤
+    aura = find_character_ability(paladin, "守护光环")
+    assert aura is not None
+    aura.unlocked = True
+    paladin.conditions = []
+    paladin.hp = 10
+    paladin.ac = 10
+    r_aura = resolve_combat_round(
+        rule_system=RuleSystem.DND5E_LITE,
+        combat=combat,
+        character=paladin,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(actor_name="圣骑亚瑟", side="ally", action_type="defend", ability_name="守护光环")
+        ],
+    )
+    assert "护佑" in paladin.conditions
+    assert any("全员回血" in line for line in r_aura.log_lines)
+    assert any("护佑减伤" in line for line in r_aura.log_lines)
+
+    # 专注精准 + COC 斗殴->格斗别名 & 闪避减敌人命中
+    coc_vet = generate_random_character("g_bal", RuleSystem.COC7_LITE, occupation_hint="退伍军人")
+    coc_vet.skills["格斗"] = 65
+    coc_vet.skills["闪避"] = 60
+    coc_vet.conditions = ["专注"]
+    res_brawl = perform_check(coc_vet, CheckRequest(skill_or_stat="斗殴"))
+    assert res_brawl.skill_or_stat == "格斗"
+    assert res_brawl.target == 75  # 65 + 专注精准 +10
+    assert "专注精准+10" in res_brawl.detail
+
+    # COC 敌方攻击接入目标闪避修正（闪避 60 -> 降低敌方命中 15%）
+    from astrbot_plugin_whisper_trpg.core.dice import _roll_enemy_attack
+    from astrbot_plugin_whisper_trpg.core.models import CombatEnemy
+
+    _, _, coc_atk_detail = _roll_enemy_attack(
+        CombatEnemy(name="焦影", hp=10, hp_max=10, attack_bonus=55),
+        coc_vet,
+        rule_system=RuleSystem.COC7_LITE,
+        target_defending=False,
+    )
+    assert "≤40(闪避-15)" in coc_atk_detail
+

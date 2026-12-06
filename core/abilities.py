@@ -126,19 +126,19 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="奥秘",
-            damage_expr="1d8+3",
+            damage_expr="1d8+4",
             target_scope="enemy",
-            description="凝结三枚追踪奥术光弹精准轰击目标。",
+            description="凝结三枚追踪奥术光弹精准轰击目标，输出稳定。",
         ),
         _ab(
             "奥术护盾",
-            kind="buff",
+            kind="defend",
             mp_cost=1,
             cooldown=2,
             skill_or_stat="奥秘",
             apply_condition="护佑",
             target_scope="ally",
-            description="为一名队友或自己编织力场护盾，赋予护佑增益（检定优势）。",
+            description="为一名队友或自己编织力场护盾，本轮受击掩护减伤并赋予护佑。",
         ),
         _ab(
             "炽炎火球",
@@ -147,7 +147,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=3,
             cooldown=3,
             skill_or_stat="奥秘",
-            damage_expr="2d8+2",
+            damage_expr="2d8+3",
             apply_condition="灼烧",
             target_scope="all_enemies",
             description="高阶塑能法术，在敌群中心引爆烈焰并令存活者持续灼烧。",
@@ -159,7 +159,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             kind="attack",
             mp_cost=1,
             cooldown=1,
-            skill_or_stat="宗教",
+            skill_or_stat="感知",
             damage_expr="1d8+2",
             apply_condition="致盲",
             target_scope="enemy",
@@ -229,7 +229,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="表演",
-            damage_expr="1d6+1",
+            damage_expr="1d6+2",
             apply_condition="虚弱",
             target_scope="enemy",
             description="用附魔毒舌动摇敌人心神，造成心灵伤害并使其虚弱。",
@@ -263,7 +263,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             kind="debuff",
             mp_cost=1,
             cooldown=2,
-            skill_or_stat="自然",
+            skill_or_stat="感知",
             damage_expr="1d6+2",
             apply_condition="束缚",
             target_scope="enemy",
@@ -271,13 +271,14 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
         ),
         _ab(
             "自然再生",
-            kind="buff",
+            kind="heal",
             mp_cost=1,
             cooldown=2,
-            skill_or_stat="自然",
+            skill_or_stat="感知",
+            damage_expr="1d6+1",
             apply_condition="再生",
             target_scope="ally",
-            description="引导林间生机萦绕队友，赋予每回合持续回血的再生状态。",
+            description="引导林间生机立即抚平创伤，并赋予每回合持续回血的再生状态。",
         ),
         _ab(
             "月华天降",
@@ -285,7 +286,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             tier="advanced",
             mp_cost=3,
             cooldown=3,
-            skill_or_stat="自然",
+            skill_or_stat="感知",
             damage_expr="2d8+2",
             apply_condition="灼烧",
             target_scope="all_enemies",
@@ -320,7 +321,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             tier="advanced",
             mp_cost=2,
             cooldown=3,
-            skill_or_stat="洞察",
+            skill_or_stat="洞悉",
             damage_expr="2d6+3",
             apply_condition="倒地",
             target_scope="all_enemies",
@@ -331,12 +332,13 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
         _ab(
             "至圣斩",
             kind="attack",
-            mp_cost=2,
+            mp_cost=1,
             cooldown=2,
             skill_or_stat="力量",
-            damage_expr="2d8+2",
+            damage_expr="2d6+3",
+            apply_condition="致盲",
             target_scope="enemy",
-            description="将圣光誓言灌注刃锋劈落，对强敌造成高额光耀爆发。",
+            description="将圣光誓言灌注刃锋劈落，造成高额光耀爆发并炫目致盲目标。",
         ),
         _ab(
             "圣手疗伤",
@@ -344,7 +346,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=2,
             skill_or_stat="魅力",
-            damage_expr="1d8+2",
+            damage_expr="1d8+3",
             target_scope="ally",
             description="以神圣掌力温暖战友创口，迅速回复生命或抢救濒死。",
         ),
@@ -355,9 +357,10 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=2,
             cooldown=3,
             skill_or_stat="魅力",
+            damage_expr="1d4+2",
             apply_condition="护佑",
             target_scope="all_allies",
-            description="张开金色誓言结界庇护全队，本轮全员获得强力减伤与护佑。",
+            description="张开金色誓言结界庇护全队，本轮全员获得强力减伤、护佑并沐浴圣光回血。",
         ),
     ),
     "游侠": (
@@ -367,7 +370,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="敏捷",
-            damage_expr="1d8+3",
+            damage_expr="1d8+4",
             target_scope="enemy",
             description="锁定猎物破绽射出穿心疾箭，精准且稳定。",
         ),
@@ -377,10 +380,10 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=2,
             skill_or_stat="生存",
-            damage_expr="1d4+1",
+            damage_expr="1d6+2",
             apply_condition="束缚",
             target_scope="enemy",
-            description="瞬发布置绳索铁夹困住敌方主力，削弱其攻势。",
+            description="瞬发布置绳索铁夹困住敌方主力，造成穿刺伤害并削弱其攻势。",
         ),
         _ab(
             "箭雨齐射",
@@ -389,7 +392,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=2,
             cooldown=3,
             skill_or_stat="敏捷",
-            damage_expr="2d6+2",
+            damage_expr="2d6+3",
             apply_condition="流血",
             target_scope="all_enemies",
             description="搭箭连珠如骤雨倾盆，覆盖打击全部敌人并造成流血。",
@@ -402,7 +405,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="魅力",
-            damage_expr="1d10+2",
+            damage_expr="1d10+3",
             target_scope="enemy",
             description="释放体内沸腾的原生元素魔力，凝聚高爆发魔法箭。",
         ),
@@ -414,7 +417,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             skill_or_stat="奥秘",
             apply_condition="加速",
             target_scope="ally",
-            description="以超魔技法为队友注入疾风魔力，赋予加速增益（检定优势）。",
+            description="以超魔技法为队友注入疾风魔力，赋予加速增益（检定优势且攻击附带额外伤害）。",
         ),
         _ab(
             "超魔星陨",
@@ -436,7 +439,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="魅力",
-            damage_expr="1d10+2",
+            damage_expr="1d10+3",
             target_scope="enemy",
             description="呼唤契约之力轰出苍白裂解射线，威力强劲。",
         ),
@@ -446,10 +449,10 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=2,
             skill_or_stat="威吓",
-            damage_expr="1d4+1",
+            damage_expr="1d6+1",
             apply_condition="虚弱",
             target_scope="enemy",
-            description="在敌人身上刻下宗主厄印，令其虚弱并削弱攻击准度。",
+            description="在敌人身上刻下宗主厄印，造成暗影侵蚀并削弱其攻击准度。",
         ),
         _ab(
             "深渊裂隙",
@@ -457,7 +460,7 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             tier="advanced",
             mp_cost=3,
             cooldown=3,
-            skill_or_stat="奥秘",
+            skill_or_stat="魅力",
             damage_expr="2d8+3",
             apply_condition="恐惧",
             target_scope="all_enemies",
@@ -471,20 +474,20 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=2,
             skill_or_stat="奥秘",
-            damage_expr="1d6+2",
+            damage_expr="1d6+1",
             apply_condition="灼烧",
             target_scope="all_enemies",
             description="投掷自制炼金燃烧弹覆盖敌阵，引燃持续灼烧。",
         ),
         _ab(
             "魔导护甲",
-            kind="buff",
+            kind="defend",
             mp_cost=1,
             cooldown=2,
             skill_or_stat="巧手",
             apply_condition="护佑",
             target_scope="ally",
-            description="快速激活便携符文力场装置，为队友附加护佑防护。",
+            description="快速激活便携符文力场装置，本轮掩护减伤并为队友附加护佑防护。",
         ),
         _ab(
             "过载魔导炮",
@@ -493,10 +496,10 @@ _DND_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=3,
             cooldown=3,
             skill_or_stat="智力",
-            damage_expr="2d10+2",
-            apply_condition="眩晕",
+            damage_expr="2d8+2",
+            apply_condition="致盲",
             target_scope="all_enemies",
-            description="将魔导核心推至过载轰出震荡光束，重创并震晕敌群。",
+            description="将魔导核心推至过载轰出强光震荡束，重创并致盲敌群。",
         ),
     ),
 }
@@ -547,9 +550,10 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=2,
             skill_or_stat="摄影",
+            damage_expr="1d4+1",
             apply_condition="致盲",
             target_scope="enemy",
-            description="近距离引爆镁光闪光灯晃瞎敌人，致其短暂致盲。",
+            description="近距离引爆镁光闪光灯灼目逼退敌人，造成轻创并致其短暂致盲。",
         ),
         _ab(
             "现场安抚",
@@ -740,13 +744,13 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             "禁忌真言震慑",
             kind="aoe",
             tier="advanced",
-            mp_cost=4,
+            mp_cost=3,
             cooldown=3,
             skill_or_stat="神秘学",
-            damage_expr="2d8+2",
-            apply_condition="眩晕",
+            damage_expr="2d6+3",
+            apply_condition="恐惧",
             target_scope="all_enemies",
-            description="低吟晦涩异界音节震荡全场，重创全部敌人并致其眩晕。",
+            description="低吟晦涩异界音节震荡全场，重创全部敌人并令其陷入恐惧。",
         ),
     ),
     "图书管理员": (
@@ -756,9 +760,10 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=2,
             skill_or_stat="图书馆使用",
+            damage_expr="1d4+1",
             apply_condition="虚弱",
             target_scope="enemy",
-            description="迅速回忆典籍记载点破敌人忌讳，使其陷入虚弱破绽。",
+            description="迅速回忆典籍记载点破敌人忌讳并趁机击打要害，使其陷入虚弱破绽。",
         ),
         _ab(
             "静心朗诵",
@@ -791,9 +796,10 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="心理学",
+            damage_expr="1d4+1",
             apply_condition="恐惧",
             target_scope="enemy",
-            description="精准戳击对手心理防线，令其心绪动摇陷入恐惧。",
+            description="精准戳击对手心理防线并扰乱其攻势，造成精神震荡与恐惧。",
         ),
         _ab(
             "深度精神分析",
@@ -860,9 +866,10 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=2,
             skill_or_stat="话术",
+            damage_expr="1d4+1",
             apply_condition="倒地",
             target_scope="enemy",
-            description="抛出一连串真假难辨的虚张声势，诱使对手踏空失衡。",
+            description="抛出一连串虚张声势诱使对手踏空撞伤，顺势令其失衡倒地。",
         ),
         _ab(
             "冷静复盘",
@@ -970,12 +977,12 @@ _FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             "电弧扳手重击",
             kind="attack",
             mp_cost=1,
-            cooldown=1,
+            cooldown=2,
             skill_or_stat="体魄",
-            damage_expr="1d4+1",
+            damage_expr="1d3+1",
             apply_condition="眩晕",
             target_scope="enemy",
-            description="通电大扳手迎头痛击，命中可电晕目标。",
+            description="通电大扳手迎头痛击，命中可短暂电晕目标。",
         ),
         _ab(
             "临时铁板加固",
@@ -994,10 +1001,10 @@ _FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=2,
             cooldown=3,
             skill_or_stat="洞察",
-            damage_expr="1d4+2",
-            apply_condition="眩晕",
+            damage_expr="1d4+1",
+            apply_condition="致盲",
             target_scope="all_enemies",
-            description="引爆改装电容核心，电击并震晕周围全部敌人。",
+            description="引爆改装电容核心释放强光与电弧，灼伤并致盲周围全部敌人。",
         ),
     ),
     "半吊子除灵学徒": (
@@ -1075,11 +1082,11 @@ _FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             kind="attack",
             mp_cost=1,
             cooldown=1,
-            skill_or_stat="体魄",
+            skill_or_stat="洞察",
             damage_expr="1d4+1",
             apply_condition="倒地",
             target_scope="enemy",
-            description="拎起沉甸甸的精装辞典当头一砸，把知识拍进敌人脑壳。",
+            description="看准破绽拎起精装辞典巧劲一砸，把知识拍进敌人脑壳并令其失衡。",
         ),
         _ab(
             "旧闻掌故提点",
@@ -1159,7 +1166,7 @@ _FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=2,
             skill_or_stat="洞察",
-            damage_expr="1d3+2",
+            damage_expr="1d3+1",
             apply_condition="再生",
             target_scope="ally",
             description="递出一碗香气扑鼻的暖胃热汤，立刻回血并持续再生。",
@@ -1184,7 +1191,7 @@ _FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="机敏",
-            damage_expr="1d4+2",
+            damage_expr="1d4+1",
             target_scope="enemy",
             description="身体先于记忆拔枪连射，火力精准犀利。",
         ),
@@ -1205,10 +1212,10 @@ _FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=2,
             cooldown=3,
             skill_or_stat="机敏",
-            damage_expr="2d4+2",
+            damage_expr="1d6+2",
             apply_condition="流血",
             target_scope="enemy",
-            description="尘封的顶尖杀手直觉瞬间苏醒，发动必杀重创并附加流血。",
+            description="尘封的顶尖杀手直觉瞬间苏醒，发动精准重创并附加流血。",
         ),
     ),
 }
@@ -1350,7 +1357,7 @@ _COC_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("图书", "档案", "学者", "教授", "教师", "研究员"), "图书管理员"),
     (("退伍", "军人", "雇佣兵", "保镖", "猎手", "水手"), "退伍军人"),
     (("作家", "小说", "诗人", "编剧"), "悬疑作家"),
-    (("摄影", "画师", "画家", "记者"), "摄影师"),
+    (("摄影", "画师", "画家", "暗房", "胶片"), "摄影师"),
 )
 
 _FREEFORM_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -1365,32 +1372,49 @@ _FREEFORM_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
+def resolve_canonical_occupation(
+    rule_system: RuleSystem,
+    occupation: str,
+) -> str | None:
+    """将自定义或本土化职业雅称归一化为内置标准职业名；未命中返回 None。"""
+    occ = occupation.strip()
+    if not occ:
+        return None
+    lowered = occ.lower()
+
+    if rule_system == RuleSystem.DND5E_LITE:
+        if occ in _DND_ABILITY_POOLS:
+            return occ
+        for keywords, canonical in _DND_OCC_KEYWORDS:
+            if any(kw in lowered for kw in keywords):
+                return canonical
+    elif rule_system == RuleSystem.COC7_LITE:
+        if occ in _COC_ABILITY_POOLS:
+            return occ
+        for keywords, canonical in _COC_OCC_KEYWORDS:
+            if any(kw in lowered for kw in keywords):
+                return canonical
+    else:
+        if occ in _FREEFORM_ABILITY_POOLS:
+            return occ
+        for keywords, canonical in _FREEFORM_OCC_KEYWORDS:
+            if any(kw in lowered for kw in keywords):
+                return canonical
+    return None
+
+
 def resolve_class_ability_pool(
     rule_system: RuleSystem,
     occupation: str,
 ) -> list[CharacterAbility]:
     """根据规则体系与职业名解析并深拷贝一套专属招牌技能 + 高阶觉醒技能。"""
-    occ = occupation.strip()
-    lowered = occ.lower()
-
-    if rule_system == RuleSystem.DND5E_LITE:
-        if occ in _DND_ABILITY_POOLS:
-            return [copy.deepcopy(a) for a in _DND_ABILITY_POOLS[occ]]
-        for keywords, canonical in _DND_OCC_KEYWORDS:
-            if any(kw in lowered for kw in keywords):
-                return [copy.deepcopy(a) for a in _DND_ABILITY_POOLS[canonical]]
-    elif rule_system == RuleSystem.COC7_LITE:
-        if occ in _COC_ABILITY_POOLS:
-            return [copy.deepcopy(a) for a in _COC_ABILITY_POOLS[occ]]
-        for keywords, canonical in _COC_OCC_KEYWORDS:
-            if any(kw in lowered for kw in keywords):
-                return [copy.deepcopy(a) for a in _COC_ABILITY_POOLS[canonical]]
-    else:
-        if occ in _FREEFORM_ABILITY_POOLS:
-            return [copy.deepcopy(a) for a in _FREEFORM_ABILITY_POOLS[occ]]
-        for keywords, canonical in _FREEFORM_OCC_KEYWORDS:
-            if any(kw in lowered for kw in keywords):
-                return [copy.deepcopy(a) for a in _FREEFORM_ABILITY_POOLS[canonical]]
+    canonical = resolve_canonical_occupation(rule_system, occupation)
+    if canonical is not None:
+        if rule_system == RuleSystem.DND5E_LITE:
+            return [copy.deepcopy(a) for a in _DND_ABILITY_POOLS[canonical]]
+        if rule_system == RuleSystem.COC7_LITE:
+            return [copy.deepcopy(a) for a in _COC_ABILITY_POOLS[canonical]]
+        return [copy.deepcopy(a) for a in _FREEFORM_ABILITY_POOLS[canonical]]
 
     return [copy.deepcopy(a) for a in _FALLBACK_POOLS[rule_system]]
 
@@ -1677,7 +1701,9 @@ def _format_single_ability_lines(ab: CharacterAbility, current_mp: int) -> list[
 
     effect_parts: list[str] = [ab.kind_label_zh, scope_label]
     if ab.damage_expr:
-        effect_parts.append(f"{'治疗' if ab.kind == 'heal' else '骰子'} {ab.damage_expr}")
+        effect_parts.append(
+            f"{'治疗' if ab.kind in ('heal', 'defend') else '骰子'} {ab.damage_expr}"
+        )
     if ab.apply_condition:
         effect_parts.append(f"附加[{ab.apply_condition}]")
     if ab.san_restore > 0:
