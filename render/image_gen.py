@@ -225,37 +225,25 @@ def save_validated_png(raw_bytes: bytes, dest_path: Path) -> Path | None:
 DEFAULT_IMAGE_STYLE_PRESET = "granblue_painterly"
 
 _RULE_LIGHTING_MOOD: dict[RuleSystem, str] = {
-    RuleSystem.DND5E_LITE: "柔和温润的暖象牙与淡灰青色温，哑光古铜金与典雅古典奇幻绘本氛围（严禁刺眼逆光与过曝强光）",
-    RuleSystem.COC7_LITE: "克制清雅的灰蓝月色与柔和暖褐暗影色温，保持手绘水粉通透洁净感（严禁泥泞脏暗）",
-    RuleSystem.FREEFORM: "柔和自然的淡雅漫射光与温润灰紫阴影过渡，画面轻盈通透、低反差耐看",
+    RuleSystem.DND5E_LITE: "柔和典雅的暖金奇幻光影",
+    RuleSystem.COC7_LITE: "清冷月色与柔和微光的古典悬疑光影",
+    RuleSystem.FREEFORM: "柔和通透的自然奇幻光影",
 }
 
 IMAGE_STYLE_PRESETS: dict[str, str] = {
     "granblue_painterly": (
-        "正统古典日系奇幻手游手绘立绘风格（Classic Japanese fantasy RPG hand-inked watercolor & gouache character illustration）："
-        "富有笔压粗细变化的深褐色/深赭色蘸水钢笔手绘墨线稿（organic hand-drawn dark sepia dip-pen ink lineart with varied line weight，"
-        "外轮廓线条略粗灵动、内部发丝与荷叶边衣褶线条极细密），"
-        "在衣褶暗部、发丝交叠处与轮廓阴面带有清晰细腻的手绘斜线排线阴影（visible delicate hand-drawn ink hatching in shadows）；"
-        "柔和哑光的透明水彩与水粉晕染上色（soft matte translucent watercolor & gouache wash painting），"
-        "发尾与飘逸衣摆边缘带轻盈半透明水彩羽化质感；"
-        "典雅柔和、略带灰度的高级古典奇幻配色（象牙白、灰青蓝、灰紫、暖棕褐、温润哑光古铜金），"
-        "阴影采用柔和灰紫与暖褐半透明过渡而非死黑，整体低反差温润耐看；"
-        "柔和温润的日系古典童话奇幻美型五官（柔美微圆的清秀脸型、清澈柔和的温润水彩虹膜眼眸、纤细柔美眉眼、极简点状鼻尖与淡雅唇色）；"
-        "严禁现代塑料感光滑赛璐璐平涂（no glossy modern anime cel-shading）、"
-        "严禁刺眼强逆光白边过曝（no harsh rim-light bloom or glowing glare）、"
-        "严禁高对比锐利宝石眼、严禁半写实人脸、严禁脏旧泛黄粗噪点纸纹"
+        "日系古典幻想 RPG 手游高清数字立绘风格（Japanese high-fantasy RPG digital illustration），"
+        "精致细腻的深棕色细线稿搭配柔和数字厚涂上色，色彩典雅柔和、过渡顺滑通透，"
+        "暗部带有轻柔细腻的笔触与微弱排线质感，人物五官柔美精致、服饰层次华丽清晰"
     ),
     "classic_ln": (
-        "日系高质感二次元轻小说厚涂插画风格，精致细腻的五官刻画与服装材质层次，"
-        "柔和电影级光影与通透色彩表现"
+        "日系高质感二次元轻小说厚涂插画风格，精致细腻的五官刻画与服装材质层次，柔和电影级光影"
     ),
     "cel_anime": (
-        "日系剧场版动画清透赛璐璐插画风格，干净利落的纤细二次元线稿，明快通透的平涂与柔和渐变光影，"
-        "层次清晰的空气透视与精致人物神态"
+        "日系剧场版动画清透赛璐璐插画风格，干净利落的纤细线稿，明快通透的平涂与柔和渐变光影"
     ),
     "dark_gothic": (
-        "日系暗黑哥特厚涂油画插画风格，极具戏剧性的明暗对照与古典华丽雕花质感，"
-        "细腻丝绒、旧金属与神秘微光细节，沉静深邃的油画笔触肌理"
+        "日系暗黑哥特厚涂油画插画风格，鲜明明暗对比与古典雕花质感，深邃华丽的材质刻画"
     ),
 }
 
@@ -266,20 +254,20 @@ def resolve_image_style_prompt(
     style_preset: str = DEFAULT_IMAGE_STYLE_PRESET,
     custom_style_prompt: str = "",
 ) -> str:
-    """根据画风预设、规则冷暖氛围与自定义补充词拼装统一画风描述。"""
+    """根据画风预设、规则光影氛围与自定义补充词拼装简洁统一的画风描述。"""
     preset_key = (style_preset or DEFAULT_IMAGE_STYLE_PRESET).strip().lower()
     custom_clean = (custom_style_prompt or "").strip()
     lighting = _RULE_LIGHTING_MOOD[rule_system]
 
     if preset_key == "custom" and custom_clean:
-        return f"{custom_clean}；光影色调：{lighting}"
+        return f"{custom_clean}，{lighting}"
 
     base_style = IMAGE_STYLE_PRESETS.get(
         preset_key, IMAGE_STYLE_PRESETS[DEFAULT_IMAGE_STYLE_PRESET]
     )
     if custom_clean:
-        return f"{base_style}；额外画风强调：{custom_clean}；光影色调：{lighting}"
-    return f"{base_style}；光影色调：{lighting}"
+        return f"{base_style}，{custom_clean}，{lighting}"
+    return f"{base_style}，{lighting}"
 
 
 def build_portrait_prompt(
@@ -291,59 +279,36 @@ def build_portrait_prompt(
     style_preset: str = DEFAULT_IMAGE_STYLE_PRESET,
     custom_style_prompt: str = "",
 ) -> str:
-    """构造统一画风的角色立绘生图提示词。"""
+    """构造简洁高完成度的角色立绘生图提示词。"""
     style_desc = resolve_image_style_prompt(
         character.rule_system,
         style_preset=style_preset,
         custom_style_prompt=custom_style_prompt,
     )
-    ref_lines: list[str] = []
+    ref_rule = ""
     if has_style_reference and has_reference:
-        ref_lines.append(
-            "【参考图职责严格区分】参考图 1 仅作为画风锚点（只学习其手绘墨线粗细、水粉水彩笔触、排线阴影与柔和低反差色调，"
-            "100% 禁止照搬参考图 1 中的任何人物长相、角、耳型、服装、道具或姿势）；"
-            "参考图 2 为目标角色本人，请保持参考图 2 的脸型、发色、瞳色与核心特征，并以参考图 1 及下方画风重新绘制。\n"
+        ref_rule = (
+            "参考图 1 仅作画风锚点（只学习笔触与色调，不复制其人物与服饰）；"
+            "参考图 2 为目标角色，请保持其长相与发色并按参考图 1 的画风重绘。\n"
         )
     elif has_style_reference:
-        ref_lines.append(
-            "【参考图 1 仅作画风锚点】请只学习参考图 1 的手绘蘸水笔墨线质感、哑光水彩水粉晕染、阴影排线与柔和低反差配色；"
-            "100% 禁止复制参考图 1 中的人物长相、发型、发色、角/耳型、玩偶、服装或姿势，严格按下方角色设定绘制全新角色。\n"
+        ref_rule = (
+            "参考图 1 仅作画风锚点（只学习线稿、上色与色调，不要复制其中的人物、服饰或姿势），请按下方设定绘制新角色。\n"
         )
     elif has_reference:
-        ref_lines.append(
-            "请严格保持参考图人物的脸型、发色、瞳色与核心气质，并完全统一转化为下方指定手绘立绘画风重绘。\n"
-        )
-    ref_rule = "".join(ref_lines)
+        ref_rule = "请保持参考图人物的脸型、发色、瞳色与气质，按下方画风重绘。\n"
 
-    preset_key = (style_preset or DEFAULT_IMAGE_STYLE_PRESET).strip().lower()
-    if preset_key == "granblue_painterly":
-        composition_rule = (
-            "构图与背景要求：正统日系奇幻手游立绘（四分之三身至全身动态站姿立绘，3/4 body to full-body dynamic standing character art），"
-            "人物完整舒展、长发与衣摆自然飘逸展开，周围可点缀极少量轻盈悬浮的淡彩魔法光片或星屑饰件；"
-            "服装材质、配饰与道具须严格契合当前规则世界观风格（避免混入违和的现代服饰）；"
-            "背景保持简洁柔和、不抢人物主体（可使用淡雅水彩晕染留白、柔和天空微光或极简虚化氛围底景，避免杂乱喧宾夺主的复杂建筑）；"
-            "画面中绝对不要出现任何文字、UI 边框、属性条或水印。\n"
-        )
-    else:
-        composition_rule = (
-            "构图与背景要求：标准 JRPG 角色立绘（半身至四分之三身动态姿态，发丝与衣摆微扬），人物居中为主体；"
-            "服装材质、配饰与道具须严格契合当前规则世界观风格（避免混入违和的现代服饰）；"
-            "背景保持简洁柔和、突出人物主体（淡雅留白或轻柔氛围底景，避免杂乱建筑背景）；"
-            "画面中绝对不要出现任何文字、UI 边框、属性条或水印。\n"
-        )
-
-    items_text = "、".join(character.inventory[:3]) if character.inventory else "贴合身份的随身小道具"
+    items_text = "、".join(character.inventory[:3]) if character.inventory else "贴合身份的随身道具"
     appearance = character.appearance or f"{character.race}{character.occupation}，神态生动有辨识度"
     extra_line = f"\n额外造型要求：{extra_hint.strip()}" if extra_hint.strip() else ""
     return (
         f"{ref_rule}"
-        f"画风要求：{style_desc}。\n"
-        f"{composition_rule}"
-        f"角色姓名：{character.name}\n"
-        f"种族与职业：{character.race} · {character.occupation}（约 {character.age} 岁）\n"
+        f"画风：{style_desc}。\n"
+        "构图：日系角色立绘（半身至大半身舒展动态姿态，人物清晰突出），服装道具契合当前世界观，简洁柔和的氛围背景，画面无文字无水印。\n"
+        f"角色：{character.name}（{character.race} · {character.occupation}，约 {character.age} 岁）\n"
         f"外貌与着装：{appearance}\n"
         f"神态与性格：{character.personality}\n"
-        f"手持或随身特征元素：{items_text}"
+        f"随身元素：{items_text}"
         f"{extra_line}"
     )
 
@@ -362,7 +327,7 @@ def build_scene_cg_prompt(
     style_preset: str = DEFAULT_IMAGE_STYLE_PRESET,
     custom_style_prompt: str = "",
 ) -> str:
-    """构造以场景环境与剧情氛围为主体的实况 CG 提示词（立绘仅作轻度角色辨识参考）。"""
+    """构造简洁且以场景环境为主体的实况 CG 提示词。"""
     style_desc = resolve_image_style_prompt(
         campaign.rule_system,
         style_preset=style_preset,
@@ -370,24 +335,21 @@ def build_scene_cg_prompt(
     )
     ws = campaign.world_state
 
-    hint_line = f"镜头构图重点：{cg_hint.strip()}\n" if cg_hint.strip() else ""
-    extra_line = f"群友指定视角补充：{extra_hint.strip()}\n" if extra_hint.strip() else ""
+    hint_line = f"镜头重点：{cg_hint.strip()}\n" if cg_hint.strip() else ""
+    extra_line = f"视角补充：{extra_hint.strip()}\n" if extra_hint.strip() else ""
 
     party_desc_lines = [
-        f"- 主角 {character.name}（{character.race}{character.occupation}）：{(character.appearance or character.personality)[:90]}"
+        f"- 主角 {character.name}（{character.race}{character.occupation}）：{(character.appearance or character.personality)[:80]}"
     ]
     for comp in companions[:3]:
         party_desc_lines.append(
-            f"- 随行队友 {comp.name}（{comp.race}{comp.occupation}）：{(comp.appearance or comp.personality)[:80]}"
+            f"- 队友 {comp.name}（{comp.race}{comp.occupation}）：{(comp.appearance or comp.personality)[:70]}"
         )
 
     ref_blocks: list[str] = []
     start_idx = 1
     if has_style_reference:
-        ref_blocks.append(
-            "- 参考图 1（全局画风锚点）：仅学习其深褐手绘蘸水笔墨线、哑光水粉水彩晕染、斜线排线阴影与柔和低反差色调，"
-            "严禁将参考图 1 中的角色或物品画入本场景。"
-        )
+        ref_blocks.append("- 参考图 1（画风锚点）：仅学习画风与色调，不要把图 1 角色画入场景。")
         start_idx = 2
     if ref_labels:
         for idx, label in enumerate(ref_labels, start=start_idx):
@@ -396,27 +358,22 @@ def build_scene_cg_prompt(
     ref_section = ""
     if ref_blocks:
         ref_section = (
-            "\n\n【附带参考图说明（仅作画风与轻度角色辨识对齐，切勿喧宾夺主）】\n"
+            "\n\n【附带参考图说明】\n"
             + "\n".join(ref_blocks)
-            + "\n仅在自然的中远景场景构图下，参考对应角色立绘的发色、主要服装配色与轮廓特征以保持辨识度；"
-            "绝不要为了看清五官或“锁脸”而放大人物、拉近景怼脸特写或把人物画成排排站海报。"
+            + "\n（在自然中远景下保持角色发色与服饰辨识度即可，不要为了露脸而拉近景大头特写。）"
         )
 
     return (
-        "【核心构图原则：以场景环境与氛围叙事为主体（Wide-angle environmental CG）】\n"
-        "采用横屏广角或中远景电影感构图，让场景空间、建筑地貌、空气透视、光影纵深与环境细节占据画面 65%~80% 的绝对视觉主体；"
-        "在场角色仅以自然比例融入场景中行动（侧影、背影、远景/中景动态互动皆可，完全服从剧情空间关系），"
-        "严禁画成大头特写、半身怼脸照或背景虚化的人物立绘拼贴，画面中严禁出现任何文字、对话框、UI 或水印。\n\n"
-        f"【场景与剧情画面（首要视觉重点）】\n"
-        f"剧本与节点：《{campaign.title}》 — {trigger_reason}\n"
-        f"地点与时间：{ws.scene_location}（{ws.time_label}）｜场景：{ws.scene_title}\n"
+        "【核心构图：以场景环境为主体】\n"
+        "横屏广角或中远景电影感场景 CG，场景建筑、空间纵深与氛围占画面主体，人物以自然比例融入场景之中（严禁画成大头特写），无文字无 UI 无水印。\n\n"
+        f"【场景与剧情画面】\n"
+        f"剧本：《{campaign.title}》 — {trigger_reason}\n"
+        f"地点与时间：{ws.scene_location}（{ws.time_label}）｜{ws.scene_title}\n"
         f"{hint_line}"
         f"{extra_line}"
-        f"画面内容：{narration[:460]}\n\n"
-        f"【统一画风要求】\n{style_desc}。"
-        "保持与角色立绘完全同源的深褐蘸水笔手绘墨线、哑光水粉水彩晕染质感、精细斜线排线阴影与典雅低反差色调，"
-        "视觉重心聚焦于宏大细腻的绘本奇幻场景氛围与空间层次（避免光滑塑料赛璐璐与刺眼过曝逆光）。\n\n"
-        f"【场景中自然融入的角色（配角式环境比例）】\n"
+        f"剧情：{narration[:420]}\n\n"
+        f"【画风】{style_desc}。\n\n"
+        "【在场角色】\n"
         + "\n".join(party_desc_lines)
         + ref_section
     )
