@@ -42,8 +42,10 @@ from astrbot_plugin_whisper_trpg.orchestrator import (
     TrpgOrchestrator,
 )
 from astrbot_plugin_whisper_trpg.rules import (
+    add_inventory_item,
     apply_state_patch,
     apply_turn_condition_effects,
+    consume_inventory_item,
     generate_random_character,
     parse_rule_system,
     sanitize_custom_character,
@@ -2676,3 +2678,345 @@ def test_condition_mechanics_dot_hot_and_coc_madness(monkeypatch: pytest.MonkeyP
     mad_check = perform_check(coc_char, CheckRequest(skill_or_stat="侦查"))
     assert "惩罚骰" in mad_check.expression
     assert "临时疯狂" in mad_check.detail
+
+
+@pytest.mark.asyncio
+async def test_inventory_stacking_mp_cost_aoe_and_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证背包计数合并/消耗、战斗 MP 与道具扣减、敌方 AOE 群攻与短休/长休防连刷。"""
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.dice.roll_die", lambda sides: min(sides, 15))
+
+    # 1. 背包同类自动合并与消耗
+    inv = ["短剑", "治疗药水"]
+    ok, _ = add_inventory_item(inv, "治疗药水 x2")
+    assert ok and "治疗药水 x3" in inv
+    ok2, label = consume_inventory_item(inv, "治疗药水")
+    assert ok2 and "剩余 x2" in label and "治疗药水 x2" in inv
+
+    # 2. 战斗中 MP 扣除、道具消耗与敌方 AOE 群攻
+    protag = generate_random_character("g_aoe", RuleSystem.DND5E_LITE, name_hint="沈知遥")
+    protag.hp, protag.hp_max = 20, 20
+    protag.mp, protag.mp_max = 6, 6
+    protag.ac = 10
+    protag.inventory = ["法杖", "治疗药水 x2"]
+
+    mate = generate_random_character("g_aoe", RuleSystem.DND5E_LITE, name_hint="林野")
+    mate.hp, mate.hp_max = 18, 18
+    mate.ac = 10
+
+    combat = initialize_combat_state(
+        {
+            "summary": "冰霜幼龙遭遇战",
+            "enemies": [
+                {
+                    "name": "冰霜幼龙",
+                    "hp": 30,
+                    "ac": 8,
+                    "attack_bonus": 6,
+                    "damage_expr": "1d6+1",
+                    "aoe_name": "寒霜吐息",
+                    "aoe_damage_expr": "1d4+1",
+                }
+            ],
+        },
+        rule_system=RuleSystem.DND5E_LITE,
+        character=protag,
+        companions=[mate],
+    )
+    assert combat is not None
+    combat.initiative_order = [
+        {"name": "沈知遥", "side": "ally", "initiative": 20},
+        {"name": "冰霜幼龙", "side": "enemy", "initiative": 15},
+    ]
+    out = resolve_combat_round(
+        rule_system=RuleSystem.DND5E_LITE,
+        combat=combat,
+        character=protag,
+        companions=[mate],
+        planned_actions=[
+            CombatActionSpec(
+                actor_name="沈知遥",
+                side="ally",
+                action_type="attack",
+                target_name="冰霜幼龙",
+                skill_or_stat="智力",
+                dc=5,
+                damage_expr="2d6",
+                mp_cost=2,
+                consume_item="治疗药水",
+                reason="催动药剂施放奥术飞弹",
+            ),
+            CombatActionSpec(
+                actor_name="冰霜幼龙",
+                side="enemy",
+                action_type="attack",
+                aoe=True,
+                damage_expr="1d4+1",
+                reason="寒霜吐息",
+            ),
+        ],
+    )
+    joined = "\n".join(out.log_lines)
+    assert protag.mp == 4
+    assert "治疗药水" in protag.inventory and "治疗药水 x2" not in protag.inventory
+    assert "🌪️ 冰霜幼龙 发动范围技【寒霜吐息】" in joined
+    assert protag.hp < 20 and mate.hp < 18
+
+    # 3. 端到端休整（短休回血清流血 + 同回合防连刷 + 战斗中禁休）
+    storage = TrpgStorage(tmp_path / "rest.db")
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(FakeLlmBackend([])),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:89001"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "星夜庭")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.start_campaign(umo)
+
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        p = await storage.get_character_by_id(camp.character_id)
+        assert p is not None
+        p.hp = 4
+        p.mp = 1
+        p.conditions = ["流血"]
+        await storage.save_character(p)
+
+        rest_res = await orch.rest_party(umo, "short", operator_id="admin", is_admin=True)
+        assert "短休喘息完成" in rest_res.text
+        p_after = await storage.get_character_by_id(camp.character_id)
+        assert p_after is not None and p_after.hp > 4 and "流血" not in p_after.conditions
+
+        # 同回合不能重复刷休整
+        rest_again = await orch.rest_party(umo, "long", operator_id="admin", is_admin=True)
+        assert "本回合刚刚休整过" in rest_again.text
+    finally:
+        await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_multi_check_exploration_combat_cg_and_force_end_combat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证非战斗多角色并发检定、遇敌自动触发高优先级 CG 与管理员强制退战纠偏。"""
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.dice.roll_die", lambda sides: min(sides, 14))
+    storage = TrpgStorage(tmp_path / "multi_check.db")
+    backend = FakeLlmBackend(
+        [
+            # u1 随机队友卡
+            json.dumps(
+                {
+                    "name": "夜枭",
+                    "occupation": "游荡者",
+                    "appearance": "深色斗篷。",
+                    "personality": "机敏",
+                    "background": "潜行斥候。",
+                    "traits": ["开锁能手"],
+                    "flaws": ["好奇"],
+                    "inventory": ["盗贼工具"],
+                },
+                ensure_ascii=False,
+            ),
+            # R1 阶段 1：非战斗多角色并发检定 check_requests (2 条)
+            json.dumps(
+                {
+                    "need_check": True,
+                    "check_requests": [
+                        {
+                            "actor_name": "",
+                            "skill_or_stat": "察觉",
+                            "dc": 10,
+                            "reason": "警戒走廊动静",
+                        },
+                        {
+                            "actor_name": "夜枭",
+                            "skill_or_stat": "巧手",
+                            "dc": 10,
+                            "reason": "撬开铜锁暗门",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            # R1 阶段 2：推开暗门触发遇敌（应触发遇敌高优先级 CG）
+            json.dumps(
+                {
+                    "narration": "暗门刚一打开，两尊守门石像骤然苏醒拦住去路！",
+                    "state_patch": {
+                        "start_combat": {
+                            "summary": "暗门石像苏醒",
+                            "enemies": [
+                                {"name": "石像守卫", "hp": 18, "ac": 13, "attack_bonus": 4, "damage_expr": "1d6+2"}
+                            ],
+                        },
+                        "suggested_actions": ["迎战", "闪避", "撤退"],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    img_backend = FakeImageBackend(available=True)
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            whisper_collect_seconds=60,
+            enable_card_image=False,
+            enable_gpt_image=True,
+            cg_cooldown_turns=5,
+        ),
+        image_backend=img_backend,
+        media_dir=tmp_path / "media",
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:89002"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "星夜庭")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.create_user_random_character(umo, "u1", "潜行者")
+        await orch.join_party(umo, "u1", "潜行者")
+        await orch.start_campaign(umo)
+
+        # 验证遇敌决策可直接穿透冷却触发高优先级 CG
+        camp0 = await storage.get_active_campaign(umo)
+        assert camp0 is not None
+        p0 = await storage.get_character_by_id(camp0.character_id)
+        assert p0 is not None
+        decision = evaluate_key_moment(
+            campaign=camp0,
+            character=p0,
+            combat_started=True,
+            combat_summary="石像苏醒",
+            cooldown_turns=99,
+        )
+        assert decision.should_draw and decision.high_priority and "遭遇战爆发" in decision.reason
+
+        # 触发探索多角色并发检定并进入战斗
+        await orch.submit_whisper(umo, "u1", "潜行者", "我撬锁，主角负责望风")
+        await orch.resolve_turn(umo)
+
+        senders = [seg.sender for seg in messenger.sent[-1][1].segments]
+        assert any("并发检定骰点（2 人）" in s for s in senders)
+        camp1 = await storage.get_active_campaign(umo)
+        assert camp1 is not None and camp1.world_state.combat is not None and camp1.world_state.combat.active
+
+        # 管理员强制纠偏结束战斗
+        end_res = await orch.force_end_combat(umo)
+        assert "已手动结束" in end_res.text
+        camp2 = await storage.get_active_campaign(umo)
+        assert camp2 is not None and camp2.world_state.combat is not None and not camp2.world_state.combat.active
+    finally:
+        await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_companion_tweak_and_archive_report_history(tmp_path: Path) -> None:
+    """验证队友卡微调、历代归档角色卡翻看与历届跑团战报目录/按序号回看。"""
+    storage = TrpgStorage(tmp_path / "archive.db")
+    backend = FakeLlmBackend(
+        [
+            # u1 随机队友卡
+            json.dumps(
+                {
+                    "name": "云雀",
+                    "occupation": "吟游诗人",
+                    "appearance": "穿翠绿斗篷。",
+                    "personality": "嘴甜机灵",
+                    "background": "流浪乐师。",
+                    "traits": ["妙语连珠"],
+                    "flaws": ["爱凑热闹"],
+                    "inventory": ["鲁特琴"],
+                },
+                ensure_ascii=False,
+            ),
+            # 队友卡微调
+            json.dumps(
+                {
+                    "occupation": "雪地吟游诗人",
+                    "appearance": "换上了雪白狼皮大衣，肩背鎏金鲁特琴，腰间挂着铜提灯。",
+                    "background": "为寻觅星夜庭失传古谣而结伴北上的流浪乐师。",
+                    "bonus_item": "防风铜提灯",
+                    "adaptation_note": "换上雪地狼皮大衣并补充铜提灯",
+                },
+                ensure_ascii=False,
+            ),
+            # 结团战报
+            "星夜庭首局精彩战报！",
+            # 按序号重温战报
+            "按序号导出的星夜庭战报！",
+        ]
+    )
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:89003"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "星夜庭")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.create_user_random_character(umo, "u1", "小雀")
+
+        # 1. 队友卡微调：改外貌与职业，保留原名字和属性
+        tw = await orch.tweak_user_character(umo, "u1", "小雀", "换上雪白狼皮大衣并挂铜提灯")
+        assert "雪地吟游诗人" in tw.text and "狼皮大衣" in tw.text
+        comp = await storage.get_latest_character(
+            umo,
+            CharacterStatus.ACTIVE,
+            role_type=generate_random_character(umo, RuleSystem.DND5E_LITE).role_type.__class__.COMPANION,
+            owner_user_id="u1",
+        )
+        assert comp is not None and comp.name == "云雀" and "防风铜提灯" in comp.inventory
+
+        await orch.join_party(umo, "u1", "小雀")
+        await orch.start_campaign(umo)
+        await orch.end_campaign(umo)
+
+        # 2. 结团后查历代归档角色卡目录 + 按序号查看卡面
+        arch_list = await orch.get_archive_payload(umo)
+        assert "历史归档角色卡" in arch_list.text and "云雀" in arch_list.text
+        arch_one = await orch.get_archive_payload(umo, "1")
+        assert "历史归档角色卡 #1" in arch_one.text
+
+        # 3. 查历届跑团战报目录 + 按序号重温战报
+        rep_list = await orch.generate_report_payload(umo, "列表")
+        assert "历届跑团记录" in rep_list.text and "星夜庭" in rep_list.text
+        rep_one = await orch.generate_report_payload(umo, "1")
+        assert "按序号导出的星夜庭战报" in rep_one.text
+    finally:
+        await orch.shutdown()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 from .dice import dnd_ability_modifier, pick_random, roll_die, roll_ndm
@@ -581,6 +583,172 @@ def sanitize_custom_character(
     return base
 
 
+_INV_QTY_RE = re.compile(r"^(.*?)\s*[x×\*]\s*(\d+)\s*$", re.IGNORECASE)
+_SHORT_REST_CLEAR_KEYWORDS: tuple[str, ...] = (
+    "流血",
+    "出血",
+    "疲惫",
+    "疲劳",
+    "冻伤",
+    "灼烧",
+    "燃烧",
+    "晕眩",
+    "倒地",
+)
+
+
+def parse_inventory_entry(entry: str) -> tuple[str, int]:
+    """解析背包条目中的名称与数量（如 '治疗药水 x2' -> ('治疗药水', 2)）。"""
+    cleaned = entry.strip()
+    match = _INV_QTY_RE.match(cleaned)
+    if match:
+        base = match.group(1).strip()
+        qty = max(1, min(99, int(match.group(2))))
+        if base:
+            return base, qty
+    return cleaned, 1
+
+
+def format_inventory_entry(name: str, qty: int) -> str:
+    """格式化背包条目字符串（数量 > 1 时附带 ' xN'）。"""
+    return f"{name} x{qty}" if qty > 1 else name
+
+
+def add_inventory_item(
+    inventory: list[str],
+    item_text: str,
+    *,
+    max_slots: int = 16,
+) -> tuple[bool, str]:
+    """向背包添加物品（同名物品自动合并数量，保持旧列表结构完全兼容）。"""
+    base_name, add_qty = parse_inventory_entry(item_text)
+    if not base_name:
+        return False, ""
+    for idx, existing in enumerate(inventory):
+        ex_name, ex_qty = parse_inventory_entry(existing)
+        if ex_name == base_name:
+            new_qty = min(99, ex_qty + add_qty)
+            if new_qty == ex_qty:
+                return False, ""
+            inventory[idx] = format_inventory_entry(ex_name, new_qty)
+            return True, format_inventory_entry(ex_name, add_qty)
+    if len(inventory) >= max_slots:
+        return False, ""
+    formatted = format_inventory_entry(base_name, add_qty)
+    inventory.append(formatted)
+    return True, formatted
+
+
+def consume_inventory_item(
+    inventory: list[str],
+    item_query: str,
+    *,
+    count: int = 1,
+) -> tuple[bool, str]:
+    """从背包消耗指定物品（精确优先，次选子串匹配；自动递减数量或移除）。"""
+    query_name, parsed_cnt = parse_inventory_entry(item_query)
+    if not query_name:
+        return False, ""
+    need = max(1, parsed_cnt if count == 1 and parsed_cnt > 1 else count)
+
+    matched_idx: int | None = None
+    for idx, existing in enumerate(inventory):
+        ex_name, _ = parse_inventory_entry(existing)
+        if ex_name == query_name:
+            matched_idx = idx
+            break
+    if matched_idx is None:
+        for idx, existing in enumerate(inventory):
+            ex_name, _ = parse_inventory_entry(existing)
+            if query_name in ex_name or ex_name in query_name:
+                matched_idx = idx
+                break
+    if matched_idx is None:
+        return False, ""
+
+    ex_name, ex_qty = parse_inventory_entry(inventory[matched_idx])
+    left = ex_qty - need
+    if left > 0:
+        inventory[matched_idx] = format_inventory_entry(ex_name, left)
+        return True, f"{ex_name}（剩余 x{left}）"
+    inventory.pop(matched_idx)
+    return True, ex_name
+
+
+def apply_party_rest(
+    character: CharacterSheet,
+    companions: list[CharacterSheet] | None = None,
+    *,
+    mode: str = "short",
+) -> list[str]:
+    """执行全队短休/长休扎营恢复（回血、回蓝、COC 长休微回 SAN 与清理轻度异常状态）。"""
+    is_long = mode.lower().strip() in ("long", "长休", "长", "扎营过夜", "过夜")
+    targets: list[tuple[CharacterSheet, str]] = [(character, "")]
+    for comp in companions or []:
+        targets.append((comp, f"[{comp.name}] "))
+
+    changes: list[str] = []
+    for ch, tag in targets:
+        item_notes: list[str] = []
+        if is_long:
+            hp_gain = ch.hp_max - ch.hp
+            mp_gain = ch.mp_max - ch.mp
+            ch.hp = ch.hp_max
+            ch.mp = ch.mp_max
+            if hp_gain > 0:
+                item_notes.append(f"❤️ HP +{hp_gain}({ch.hp}/{ch.hp_max})")
+            if mp_gain > 0:
+                item_notes.append(f"✨ MP +{mp_gain}({ch.mp}/{ch.mp_max})")
+            if ch.rule_system == RuleSystem.COC7_LITE and ch.san < ch.san_max:
+                san_gain = min(ch.san_max - ch.san, roll_die(4))
+                ch.san += san_gain
+                if san_gain > 0:
+                    item_notes.append(f"🧠 SAN +{san_gain}({ch.san}/{ch.san_max})")
+            kept: list[str] = []
+            cleared: list[str] = []
+            for cond in ch.conditions:
+                if "永久" in cond:
+                    kept.append(cond)
+                else:
+                    cleared.append(cond)
+            ch.conditions = kept
+            if cleared:
+                item_notes.append(f"💚 解除：{'、'.join(cleared)}")
+        else:
+            if ch.hp > 0:
+                step_hp = (
+                    2
+                    if ch.rule_system == RuleSystem.FREEFORM
+                    else max(3, math.ceil(ch.hp_max * 0.35))
+                )
+                old_hp = ch.hp
+                ch.hp = min(ch.hp_max, ch.hp + step_hp)
+                if ch.hp > old_hp:
+                    item_notes.append(f"❤️ HP +{ch.hp - old_hp}({ch.hp}/{ch.hp_max})")
+            if ch.mp_max > 0 and ch.mp < ch.mp_max:
+                step_mp = max(1, math.ceil(ch.mp_max * 0.4))
+                old_mp = ch.mp
+                ch.mp = min(ch.mp_max, ch.mp + step_mp)
+                if ch.mp > old_mp:
+                    item_notes.append(f"✨ MP +{ch.mp - old_mp}({ch.mp}/{ch.mp_max})")
+            kept = []
+            cleared = []
+            for cond in ch.conditions:
+                if any(kw in cond for kw in _SHORT_REST_CLEAR_KEYWORDS):
+                    cleared.append(cond)
+                else:
+                    kept.append(cond)
+            ch.conditions = kept
+            if cleared:
+                item_notes.append(f"💚 解除：{'、'.join(cleared)}")
+
+        ch.updated_at = utc_now_iso()
+        if item_notes:
+            changes.append(f"{tag}{'｜'.join(item_notes)}")
+
+    return changes
+
+
 def _apply_character_deltas(
     target: CharacterSheet,
     patch: StatePatch,
@@ -640,14 +808,14 @@ def _apply_character_deltas(
             changes.append(f"{tag}✨ MP {old_mp} → {target.mp} ({actual:+d})")
 
     for item in patch.add_items:
-        if item not in target.inventory and len(target.inventory) < 16:
-            target.inventory.append(item)
-            changes.append(f"{tag}🎒 获得：{item}")
+        added, display = add_inventory_item(target.inventory, item, max_slots=16)
+        if added:
+            changes.append(f"{tag}🎒 获得：{display}")
 
     for item in patch.remove_items:
-        if item in target.inventory:
-            target.inventory.remove(item)
-            changes.append(f"{tag}🗑️ 失去：{item}")
+        removed, display = consume_inventory_item(target.inventory, item)
+        if removed:
+            changes.append(f"{tag}🗑️ 消耗/失去：{display}")
 
     for cond in patch.add_conditions:
         if cond not in target.conditions and len(target.conditions) < 8:

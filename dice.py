@@ -757,6 +757,26 @@ def resolve_combat_round(
     combat.round_no += 1
     outcome = CombatRoundOutcome(round_no=combat.round_no)
 
+    from .rules import consume_inventory_item
+
+    def _consume_ally_resources(actor: CharacterSheet, spec: CombatActionSpec) -> tuple[bool, str]:
+        """扣除动作消耗的 MP 与背包消耗品；若蓝量不足返回 (False, 提示)。"""
+        notes: list[str] = []
+        if spec.mp_cost > 0:
+            if actor.mp < spec.mp_cost:
+                return False, f"✨MP不足({actor.mp}/{spec.mp_cost})"
+            actor.mp = max(0, actor.mp - spec.mp_cost)
+            notes.append(f"✨MP-{spec.mp_cost}")
+            prefix = f"[{actor.name}] " if actor.name != character.name else ""
+            outcome.changes.append(f"{prefix}✨ MP -{spec.mp_cost}({actor.mp}/{actor.mp_max})")
+        if spec.consume_item:
+            ok, consumed_label = consume_inventory_item(actor.inventory, spec.consume_item)
+            if ok:
+                notes.append(f"🎒消耗{consumed_label}")
+                prefix = f"[{actor.name}] " if actor.name != character.name else ""
+                outcome.changes.append(f"{prefix}🎒 消耗：{consumed_label}")
+        return True, (f"（{'，'.join(notes)}）" if notes else "")
+
     # 索引本轮规划动作（我方按角色名索引；敌方按敌人名索引）
     ally_specs: dict[str, CombatActionSpec] = {}
     enemy_specs: dict[str, CombatActionSpec] = {}
@@ -805,6 +825,11 @@ def resolve_combat_round(
                 continue
 
             step_no += 1
+            res_ok, res_tag = _consume_ally_resources(actor, spec)
+            if not res_ok:
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} 施法受阻（{res_tag}），改以普通动作试探"
+                )
             if spec.action_type == "attack":
                 target_enemy = _match_enemy(spec.target_name, combat.enemies, alive_only=True)
                 if target_enemy is None:
@@ -831,23 +856,23 @@ def resolve_combat_round(
                 assist_tag = f"（🤝{spec.assist_by}协助）" if spec.assist_by else ""
                 if _is_hit_outcome(res.outcome):
                     dmg, dmg_detail = roll_damage(
-                        spec.damage_expr,
+                        spec.damage_expr if res_ok else "",
                         rule_system=rule_system,
                         critical=res.outcome == CheckOutcome.CRITICAL_SUCCESS,
-                        partial=res.outcome == CheckOutcome.PARTIAL_SUCCESS,
+                        partial=(res.outcome == CheckOutcome.PARTIAL_SUCCESS or not res_ok),
                     )
                     old_hp = target_enemy.hp
                     target_enemy.hp = max(0, target_enemy.hp - dmg)
                     ko_tag = " → 💀击倒！" if target_enemy.hp <= 0 else f"（剩 {target_enemy.hp}/{target_enemy.hp_max}）"
                     outcome.log_lines.append(
-                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name}{assist_tag} 攻击【{target_enemy.name}】｜{res.detail}｜伤害 {dmg_detail}｜敌HP {old_hp}→{target_enemy.hp}{ko_tag}"
+                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name}{assist_tag}{res_tag if res_ok else ''} 攻击【{target_enemy.name}】｜{res.detail}｜伤害 {dmg_detail}｜敌HP {old_hp}→{target_enemy.hp}{ko_tag}"
                     )
                     outcome.changes.append(
                         f"⚔️ {target_enemy.name} -{dmg}HP" + ("(击倒)" if target_enemy.hp <= 0 else "")
                     )
                 else:
                     outcome.log_lines.append(
-                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name}{assist_tag} 攻击【{target_enemy.name}】｜{res.detail}｜未能破防"
+                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name}{assist_tag}{res_tag if res_ok else ''} 攻击【{target_enemy.name}】｜{res.detail}｜未能破防"
                     )
 
             elif spec.action_type == "heal":
@@ -871,10 +896,10 @@ def resolve_combat_round(
                     outcome.primary_dice_result = res
                 if _is_hit_outcome(res.outcome):
                     heal_amt, heal_detail = roll_damage(
-                        spec.damage_expr,
+                        spec.damage_expr if res_ok else "",
                         rule_system=rule_system,
                         critical=res.outcome == CheckOutcome.CRITICAL_SUCCESS,
-                        partial=res.outcome == CheckOutcome.PARTIAL_SUCCESS,
+                        partial=(res.outcome == CheckOutcome.PARTIAL_SUCCESS or not res_ok),
                         is_heal=True,
                     )
                     old_hp = target_ally.hp
@@ -884,12 +909,12 @@ def resolve_combat_round(
                     if was_dying and target_ally.hp > 0 and "濒死" in target_ally.conditions:
                         target_ally.conditions.remove("濒死")
                     outcome.log_lines.append(
-                        f"{step_no}. [先攻 {init_val}] 💚 {actor.name} 治疗【{target_ally.name}】｜{res.detail}｜回复 {heal_detail}｜HP {old_hp}→{target_ally.hp}{revive_tag}"
+                        f"{step_no}. [先攻 {init_val}] 💚 {actor.name}{res_tag if res_ok else ''} 治疗【{target_ally.name}】｜{res.detail}｜回复 {heal_detail}｜HP {old_hp}→{target_ally.hp}{revive_tag}"
                     )
                     outcome.changes.append(f"💚 {target_ally.name} HP {old_hp}→{target_ally.hp}")
                 else:
                     outcome.log_lines.append(
-                        f"{step_no}. [先攻 {init_val}] 🩺 {actor.name} 尝试治疗【{target_ally.name}】｜{res.detail}｜未能止血"
+                        f"{step_no}. [先攻 {init_val}] 🩺 {actor.name}{res_tag if res_ok else ''} 尝试治疗【{target_ally.name}】｜{res.detail}｜未能止血"
                     )
 
             elif spec.action_type == "defend":
@@ -942,6 +967,48 @@ def resolve_combat_round(
                 continue
 
             spec = enemy_specs.get(enemy.name)
+            is_aoe = bool(spec and spec.aoe)
+            if is_aoe:
+                aoe_label = (spec.reason if spec and spec.reason else enemy.aoe_name) or "范围横扫"
+                aoe_expr = (
+                    (spec.damage_expr if spec and spec.damage_expr else "")
+                    or enemy.aoe_damage_expr
+                    or enemy.damage_expr
+                )
+                hit_summaries: list[str] = []
+                for target_ally in living_allies:
+                    is_def = target_ally.name in defending_allies
+                    hit, crit, _ = _roll_enemy_attack(
+                        enemy,
+                        target_ally,
+                        rule_system=rule_system,
+                        target_defending=is_def,
+                    )
+                    if hit:
+                        raw_dmg, _ = roll_damage(aoe_expr, rule_system=rule_system, critical=crit)
+                        if is_def:
+                            raw_dmg = max(1, raw_dmg - 2)
+                        dmg = min(max_enemy_dmg, raw_dmg)
+                        old_hp = target_ally.hp
+                        target_ally.hp = max(0, target_ally.hp - dmg)
+                        dying_mark = ""
+                        if target_ally.hp <= 0:
+                            if "濒死" not in target_ally.conditions:
+                                target_ally.conditions.append("濒死")
+                            dying_mark = "🩸濒死"
+                        hit_summaries.append(
+                            f"{target_ally.name}(-{dmg}→{target_ally.hp}{dying_mark})"
+                        )
+                        prefix = f"[{target_ally.name}] " if target_ally.name != character.name else ""
+                        outcome.changes.append(f"{prefix}❤️ HP {old_hp}→{target_ally.hp} (-{dmg})")
+                    else:
+                        hit_summaries.append(f"{target_ally.name}(闪避)")
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] 🌪️ {enemy.name} 发动范围技【{aoe_label}】({aoe_expr})｜"
+                    + "、".join(hit_summaries)
+                )
+                continue
+
             target_ally = (
                 _match_ally(spec.target_name, living_allies)
                 if spec and spec.target_name

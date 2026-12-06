@@ -10,6 +10,7 @@ from .llm_client import format_llm_error, pick_random_mutator
 from .models import (
     CampaignPhase,
     CampaignState,
+    CharacterRole,
     CharacterSheet,
     CharacterStatus,
     PartyMember,
@@ -17,7 +18,7 @@ from .models import (
     WorldState,
 )
 from .orchestrator_types import ForwardSegment, ReplyPayload
-from .rules import rule_system_label
+from .rules import apply_party_rest, rule_system_label
 
 try:
     from astrbot.api import logger
@@ -810,9 +811,192 @@ class CampaignMixin:
                 )
             )
 
-    async def generate_report_payload(self, group_umo: str) -> ReplyPayload:
-        """导出最近一局团的战报总结。"""
-        campaign = await self._storage.get_latest_campaign(group_umo)
+    async def rest_party(
+        self,
+        group_umo: str,
+        mode: str = "short",
+        *,
+        operator_id: str = "",
+        is_admin: bool = True,
+    ) -> ReplyPayload:
+        """在非战斗状态下扎营休整（短休 / 长休），按规则回血、回蓝并清理轻度异常状态。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="ℹ️ 本群尚未绑定跑团，发送 `/trpg 绑定` 即可启用。")
+
+        is_long = mode.lower().strip() in ("long", "长休", "长", "扎营过夜", "过夜")
+        mode_label = "长休扎营" if is_long else "短休喘息"
+
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前没有进行中的跑团，无法休整。")
+            if campaign.phase == CampaignPhase.RESOLVING:
+                return ReplyPayload(text="⏳ 当前回合正在结算中，请稍候再休整。")
+            if campaign.world_state.combat and campaign.world_state.combat.active:
+                return ReplyPayload(text="⚔️ 当前正处于战斗轮中，无法原地休整！请先击倒敌人或脱离战局。")
+            if campaign.world_state.last_rest_turn >= campaign.turn_count:
+                return ReplyPayload(
+                    text="ℹ️ 本回合刚刚休整过，请至少推进 1 回合剧情后再再次扎营休整。"
+                )
+
+            party_members = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=int(campaign.id or 0),
+                statuses=(PartyMemberStatus.ACTIVE,),
+                with_characters=True,
+            )
+            if self._config.restrict_sensitive_commands and operator_id and not is_admin:
+                is_party_member = any(m.owner_user_id == operator_id for m in party_members)
+                if not is_party_member:
+                    return ReplyPayload(
+                        text=f"⚠️ 为防误触刷血，仅管理员或在队队友可执行 `/trpg 休整`（{mode_label}）。"
+                    )
+
+            protag = await self._storage.get_character_by_id(campaign.character_id)
+            if protag is None:
+                return ReplyPayload(text="ℹ️ 找不到当前主角档案。")
+            companions = [m.character for m in party_members if m.character is not None]
+
+            changes = apply_party_rest(
+                protag,
+                companions,
+                mode="long" if is_long else "short",
+            )
+            if protag.hp > 0 and campaign.world_state.protag_dying_turns > 0:
+                campaign.world_state.protag_dying_turns = 0
+                if "濒死" in protag.conditions:
+                    protag.conditions.remove("濒死")
+                changes.append(f"💚 {protag.name} 在休整中脱离濒死状态！")
+
+            campaign.world_state.last_rest_turn = campaign.turn_count
+            if is_long and "休整后" not in campaign.world_state.time_label:
+                campaign.world_state.time_label = f"{campaign.world_state.time_label[:24]} · 休整后"
+
+            await self._storage.save_character(protag)
+            for comp in companions:
+                await self._storage.save_character(comp)
+            await self._storage.save_campaign(campaign)
+
+            summary_lines = [
+                f"🏕️ 【{mode_label}完成】《{campaign.title}》（第 {campaign.turn_count} 回合）",
+                *(f"• {c}" for c in (changes or ["全员状态已饱满，稍作整备后整装待发。"])),
+                "",
+                "👑 " + self._format_short_member_bar(protag),
+                *("🤝 " + self._format_short_member_bar(c) for c in companions),
+            ]
+            return ReplyPayload(
+                segments=[
+                    ForwardSegment(
+                        sender=f"🏕️ 小队{mode_label}",
+                        text="\n".join(summary_lines),
+                    )
+                ]
+            )
+
+    async def force_end_combat(self, group_umo: str) -> ReplyPayload:
+        """管理员纠偏指令：强制结束当前战斗轮状态并保留全部角色卡进度。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前没有进行中的跑团。")
+            if campaign.phase == CampaignPhase.RESOLVING:
+                return ReplyPayload(text="⏳ 当前回合正在结算中，请稍候再试。")
+            if not (campaign.world_state.combat and campaign.world_state.combat.active):
+                return ReplyPayload(text="ℹ️ 当前并未处于战斗轮状态。")
+            campaign.world_state.combat.active = False
+            await self._storage.save_campaign(campaign)
+            return ReplyPayload(
+                text=(
+                    f"🏳️ 已手动结束《{campaign.title}》的当前战斗轮（已保留当前全员血量与场景状态）。\n"
+                    "后续可继续发 `/w <行动>` 探索或 `/trpg 休整` 恢复状态。"
+                )
+            )
+
+    async def get_archive_payload(self, group_umo: str, query: str = "") -> ReplyPayload:
+        """查看本群已归档/阵亡的历史角色卡列表，或按序号查看指定历史卡面。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="ℹ️ 本群尚未绑定跑团，发送 `/trpg 绑定` 即可启用。")
+
+        archived = await self._storage.list_archived_characters(group_umo, limit=10)
+        if not archived:
+            return ReplyPayload(
+                text="ℹ️ 本群暂无已归档的历史角色卡（结团或重选模组时会自动封存历代角色卡留念）。"
+            )
+
+        q = query.strip().lstrip("#")
+        if q.isdigit():
+            idx = int(q)
+            chosen: CharacterSheet | None = None
+            if 1 <= idx <= len(archived):
+                chosen = archived[idx - 1]
+            else:
+                chosen = next((c for c in archived if c.id == idx), None)
+            if chosen is None:
+                return ReplyPayload(
+                    text=f"⚠️ 未找到编号为 `{q}` 的归档角色卡，请发 `/trpg 档案` 查看可用序号（1~{len(archived)}）。"
+                )
+            img = self._render_card_if_enabled(chosen)
+            role_txt = (
+                f"群友队友（操控者：{chosen.owner_name or chosen.owner_user_id}）"
+                if chosen.role_type == CharacterRole.COMPANION
+                else "第一视角主角"
+            )
+            st_txt = "💀 阵亡留念" if chosen.status == CharacterStatus.DEAD else "📦 已归档"
+            header = (
+                f"🏛️ 历史归档角色卡 #{idx}｜{st_txt}｜{role_txt}\n"
+                f"{chosen.name}（{chosen.race} {chosen.occupation}｜{rule_system_label(chosen.rule_system)}）"
+            )
+            return self._build_card_payload(header, chosen, img)
+
+        lines = ["🏛️ 【本群历史归档角色卡（最近 10 张）】"]
+        for i, ch in enumerate(archived, 1):
+            role_icon = "🛡️" if ch.role_type == CharacterRole.COMPANION else "👑"
+            st_tag = "💀阵亡" if ch.status == CharacterStatus.DEAD else "📦归档"
+            owner_tip = f"｜操控者:{ch.owner_name}" if ch.role_type == CharacterRole.COMPANION and ch.owner_name else ""
+            lines.append(
+                f"{i}. {role_icon} {ch.name}（{ch.occupation}｜{rule_system_label(ch.rule_system)}｜{st_tag}{owner_tip}）"
+            )
+        lines.append("\n💡 发送 `/trpg 档案 <序号>`（如 `/trpg 档案 1`）即可查看对应历史角色卡完整卡面！")
+        return ReplyPayload(
+            segments=[ForwardSegment(sender="🏛️ 历代角色档案馆", text="\n".join(lines))]
+        )
+
+    async def generate_report_payload(
+        self, group_umo: str, query: str = ""
+    ) -> ReplyPayload:
+        """导出最近一局、指定序号历史局战报，或查看历届跑团战报目录。"""
+        q = query.strip().lstrip("#").lower()
+        if q in ("列表", "目录", "历史", "历届", "list", "all"):
+            past = await self._storage.list_past_campaigns(group_umo, limit=10)
+            if not past:
+                return ReplyPayload(text="ℹ️ 本群尚未有过跑团记录。")
+            lines = ["📚 【本群历届跑团记录（最近 10 局）】"]
+            for i, c in enumerate(past, 1):
+                st = "🏁已结团" if c.phase == CampaignPhase.ENDED else "🔥进行中"
+                date_tag = (c.created_at or "")[:10]
+                lines.append(
+                    f"{i}. 《{c.title}》（{rule_system_label(c.rule_system)}｜{c.turn_count} 回合｜{st}｜{date_tag}）"
+                )
+            lines.append("\n💡 发送 `/trpg 战报 <序号>`（如 `/trpg 战报 2`）即可重温该局精彩战报！")
+            return ReplyPayload(
+                segments=[ForwardSegment(sender="📚 历届跑团战报目录", text="\n".join(lines))]
+            )
+
+        campaign: CampaignState | None = None
+        if q.isdigit():
+            past = await self._storage.list_past_campaigns(group_umo, limit=10)
+            idx = int(q)
+            if 1 <= idx <= len(past):
+                campaign = past[idx - 1]
+            else:
+                campaign = next((c for c in past if c.id == idx), None)
+            if campaign is None:
+                return ReplyPayload(
+                    text=f"⚠️ 未找到编号为 `{q}` 的跑团记录，请发 `/trpg 战报 列表` 查看可用序号。"
+                )
+        else:
+            campaign = await self._storage.get_latest_campaign(group_umo)
+
         if campaign is None:
             return ReplyPayload(text="ℹ️ 本群尚未有过跑团记录。")
         char = await self._storage.get_character_by_id(campaign.character_id)

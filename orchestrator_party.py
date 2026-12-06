@@ -436,6 +436,114 @@ class PartyMixin:
             )
             return self._build_card_payload(header, char, img)
 
+    async def tweak_user_character(
+        self,
+        group_umo: str,
+        user_id: str,
+        user_name: str,
+        instruction: str,
+        operator_name: str = "",
+    ) -> ReplyPayload:
+        """微调群友队友卡的外貌装扮、性格细节或背景设定（不改动属性、技能、名字与立绘）。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        cleaned_inst = instruction.strip()
+        if not cleaned_inst:
+            return ReplyPayload(
+                text="请附上微调描述，例如：`/trpg 队友卡 [@群友] 微调 换上雪地狼皮大衣，腰间多挂一盏铜提灯`"
+            )
+
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is not None and campaign.phase == CampaignPhase.RESOLVING:
+                return ReplyPayload(
+                    text="⏳ 当前回合正在 DM 结算中，请等本回合结算完成后再微调队友卡。"
+                )
+
+            char: CharacterSheet | None = None
+            if campaign is not None:
+                active_party = await self._storage.list_party_members(
+                    group_umo,
+                    campaign_id=int(campaign.id or 0),
+                    statuses=(
+                        PartyMemberStatus.ACTIVE,
+                        PartyMemberStatus.PENDING_JOIN,
+                        PartyMemberStatus.PENDING_LEAVE,
+                    ),
+                    with_characters=True,
+                )
+                matched = next(
+                    (
+                        m
+                        for m in active_party
+                        if m.owner_user_id == user_id and m.character is not None
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    char = matched.character
+            if char is None:
+                char = await self._storage.get_latest_character(
+                    group_umo,
+                    CharacterStatus.ACTIVE,
+                    role_type=CharacterRole.COMPANION,
+                    owner_user_id=user_id,
+                )
+            if char is None:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ [{user_name}] 还没有队友卡，无法微调。\n"
+                        "请先发送 `/trpg 队友卡 [@TA] 随机` 或 `/trpg 队友卡 [@TA] 定制 <设定描述>` 车卡。"
+                    )
+                )
+
+            ctx = await self._resolve_companion_context(group_umo)
+            scenario_title = ctx[1] if ctx else "自由冒险"
+            scenario_summary = ctx[2] if ctx else ""
+
+            try:
+                adapted = await self._llm.adapt_character_to_scenario(
+                    umo=group_umo,
+                    character=char,
+                    scenario_title=scenario_title,
+                    scenario_summary=scenario_summary,
+                    user_instruction=(
+                        f"（注意：这是独立随行队友，不要写主角专属的脑内低语）{cleaned_inst}"
+                    ),
+                )
+                if not adapted:
+                    raise ValueError("模型未返回有效微调 JSON")
+            except Exception as exc:
+                err_desc = format_llm_error(exc)
+                logger.warning("队友卡微调 LLM 调用失败（%s）", err_desc)
+                return ReplyPayload(
+                    text=f"⚠️ 队友卡微调失败：{err_desc}\n当前队友卡未改动，请稍后重试。"
+                )
+
+            if adapted.get("occupation"):
+                char.occupation = str(adapted["occupation"]).strip()[:20]
+            if adapted.get("appearance"):
+                char.appearance = str(adapted["appearance"]).strip()[:180]
+            if adapted.get("background"):
+                char.background = str(adapted["background"]).strip()[:240]
+            bonus_item = str(adapted.get("bonus_item", "")).strip()[:24]
+            if bonus_item and bonus_item not in char.inventory and len(char.inventory) < 16:
+                char.inventory.append(bonus_item)
+            note = str(adapted.get("adaptation_note", "")).strip()[:100]
+
+            char = await self._storage.save_character(char)
+            self._progress_brief_cache.pop(group_umo, None)
+            img = self._render_card_if_enabled(char)
+            is_proxy = bool(operator_name and operator_name != (char.owner_name or user_name))
+            who_prefix = (
+                f"[{operator_name}] 已帮 [{char.owner_name or user_name}] 微调队友【{char.name}】"
+                if is_proxy
+                else f"已完成队友【{char.name}】设定微调"
+            )
+            note_line = f"\n调整摘要：{note}" if note else ""
+            header = f"🎨 {who_prefix}（{char.occupation}）！{note_line}"
+            return self._build_card_payload(header, char, img)
+
     async def join_party(
         self,
         group_umo: str,

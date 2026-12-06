@@ -403,6 +403,8 @@ class TurnMixin:
                 dice_res: DiceResult | None = None
                 combat_changes: list[str] = []
                 combat_ended_notice = ""
+                combat_started_this_turn = False
+                combat_started_summary = ""
 
                 # 若 DM 在阶段 1 宣布遇敌（如玩家先手开打），立刻初始化结构化战斗并掷全员先攻
                 if (
@@ -417,6 +419,8 @@ class TurnMixin:
                     )
                     if new_combat is not None:
                         campaign.world_state.combat = new_combat
+                        combat_started_this_turn = True
+                        combat_started_summary = new_combat.summary
                         combat_changes.append("⚔️ 遭遇战斗！已掷出全员先攻顺位")
 
                 in_active_combat = bool(
@@ -462,6 +466,54 @@ class TurnMixin:
                     elif combat_outcome.escaped:
                         campaign.world_state.combat.active = False
                         combat_ended_notice = "🏃 撤退成功！小队顺利脱离战局。"
+                elif adj.need_check and len(adj.check_requests) >= 2:
+                    # 非战斗探索多角色并发检定
+                    multi_lines: list[str] = ["🎲 小队协同并发检定结算"]
+                    prompt_lines: list[str] = ["【本回合小队多名成员并发真随机检定结果（不可更改）】"]
+                    for idx, req_item in enumerate(adj.check_requests, 1):
+                        actor_char = character
+                        if req_item.actor_name:
+                            matched_actor = next(
+                                (
+                                    c
+                                    for c in active_companions
+                                    if c.name == req_item.actor_name
+                                    or req_item.actor_name in c.name
+                                    or (c.owner_name and c.owner_name == req_item.actor_name)
+                                ),
+                                None,
+                            )
+                            if matched_actor is not None:
+                                actor_char = matched_actor
+                        res_item = perform_check(actor_char, req_item)
+                        if dice_res is None or actor_char.name == character.name:
+                            check_req = req_item
+                            dice_res = res_item
+                        assist_tag = f"（🤝{req_item.assist_by}协助）" if req_item.assist_by else ""
+                        reason_tag = f"·{req_item.reason}" if req_item.reason else ""
+                        line = f"{idx}. {actor_char.name}{assist_tag}{reason_tag}｜{res_item.detail}"
+                        multi_lines.append(line)
+                        prompt_lines.append(f"- {line}")
+                    turn_segments.append(
+                        ForwardSegment(
+                            sender=f"🎲 并发检定骰点（{len(adj.check_requests)} 人）",
+                            text="\n".join(multi_lines),
+                        )
+                    )
+                    resolved = await self._llm.dm_resolve_checked_action(
+                        umo=group_umo,
+                        character=character,
+                        campaign=campaign,
+                        bot_action=bot_decision,
+                        dice_result=dice_res,
+                        recent_turns=recent_turns,
+                        companions=active_companions,
+                        pending_join=pending_join_chars,
+                        pending_leave=pending_leave_chars,
+                        multi_check_summary="\n".join(prompt_lines),
+                    )
+                    dm_narration = resolved.narration
+                    state_patch = resolved.state_patch
                 elif adj.need_check and adj.check_request is not None:
                     check_req = adj.check_request
                     actor_char = character
@@ -541,6 +593,8 @@ class TurnMixin:
                     )
                     if new_combat is not None:
                         campaign.world_state.combat = new_combat
+                        combat_started_this_turn = True
+                        combat_started_summary = new_combat.summary
                         changes.append("⚔️ 遭遇战斗！已掷出全员先攻顺位")
 
                 # 若因环境补丁导致敌人全灭，自动结束战斗
@@ -643,6 +697,8 @@ class TurnMixin:
                     dice_result=dice_res,
                     previous_location=previous_location,
                     joined_names=joined_names,
+                    combat_started=combat_started_this_turn,
+                    combat_summary=combat_started_summary,
                     ended=ended,
                     cooldown_turns=self._config.cg_cooldown_turns,
                     max_auto_cg=self._config.max_auto_cg_per_campaign,

@@ -433,6 +433,37 @@ class TrpgStorage:
         data["id"] = row["id"]
         return CharacterSheet.from_dict(data)
 
+    async def list_archived_characters(
+        self,
+        group_umo: str,
+        *,
+        owner_user_id: str | None = None,
+        limit: int = 10,
+    ) -> list[CharacterSheet]:
+        """按时间倒序列出本群已归档或阵亡的历史角色卡（含主角与队友）。"""
+        sql = (
+            "SELECT id, sheet_json FROM characters "
+            "WHERE group_umo = ? AND status IN (?, ?)"
+        )
+        params: list[Any] = [
+            group_umo,
+            CharacterStatus.ARCHIVED.value,
+            CharacterStatus.DEAD.value,
+        ]
+        if owner_user_id is not None:
+            sql += " AND owner_user_id = ?"
+            params.append(owner_user_id)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(30, limit)))
+        cursor = await self.conn.execute(sql, tuple(params))
+        rows = await cursor.fetchall()
+        result: list[CharacterSheet] = []
+        for row in rows:
+            data = json.loads(row["sheet_json"])
+            data["id"] = int(row["id"])
+            result.append(CharacterSheet.from_dict(data))
+        return result
+
     async def get_latest_character(
         self,
         group_umo: str,
@@ -593,6 +624,26 @@ class TrpgStorage:
         cursor = await self.conn.execute(
             "SELECT * FROM campaigns WHERE group_umo = ? ORDER BY id DESC LIMIT 1",
             (group_umo,),
+        )
+        row = await cursor.fetchone()
+        return self._row_to_campaign(row) if row is not None else None
+
+    async def list_past_campaigns(
+        self, group_umo: str, *, limit: int = 10
+    ) -> list[CampaignState]:
+        """按时间倒序列出本群历届跑团记录（用于历届战报目录与回看）。"""
+        cursor = await self.conn.execute(
+            "SELECT * FROM campaigns WHERE group_umo = ? ORDER BY id DESC LIMIT ?",
+            (group_umo, max(1, min(30, limit))),
+        )
+        rows = await cursor.fetchall()
+        return [self._row_to_campaign(row) for row in rows]
+
+    async def get_campaign_by_id(self, campaign_id: int) -> CampaignState | None:
+        """按 ID 读取指定跑团记录。"""
+        cursor = await self.conn.execute(
+            "SELECT * FROM campaigns WHERE id = ?",
+            (campaign_id,),
         )
         row = await cursor.fetchone()
         return self._row_to_campaign(row) if row is not None else None

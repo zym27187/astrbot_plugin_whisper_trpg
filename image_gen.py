@@ -327,6 +327,8 @@ def evaluate_key_moment(
     dice_result: DiceResult | None = None,
     previous_location: str = "",
     joined_names: list[str] | None = None,
+    combat_started: bool = False,
+    combat_summary: str = "",
     is_opening: bool = False,
     ended: bool = False,
     cooldown_turns: int = 2,
@@ -361,6 +363,9 @@ def evaluate_key_moment(
         high_priority = True
     elif joined_names:
         reason = f"新队友合流（{'、'.join(joined_names)}）"
+        high_priority = True
+    elif combat_started:
+        reason = f"遭遇战爆发（{combat_summary[:24]}）" if combat_summary.strip() else "遭遇强敌开战"
         high_priority = True
     elif dice_result is not None and dice_result.outcome == CheckOutcome.CRITICAL_SUCCESS:
         reason = f"大成功高光（{dice_result.skill_or_stat}）"

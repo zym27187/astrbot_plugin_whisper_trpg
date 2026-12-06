@@ -332,6 +332,8 @@ class CombatEnemy:
     initiative: int = 10
     conditions: list[str] = field(default_factory=list)
     intent: str = ""
+    aoe_name: str = ""
+    aoe_damage_expr: str = ""
 
     @property
     def is_alive(self) -> bool:
@@ -350,6 +352,8 @@ class CombatEnemy:
             "initiative": self.initiative,
             "conditions": list(self.conditions),
             "intent": self.intent,
+            "aoe_name": self.aoe_name,
+            "aoe_damage_expr": self.aoe_damage_expr,
         }
 
     @classmethod
@@ -383,6 +387,8 @@ class CombatEnemy:
             initiative=init_val,
             conditions=conditions,
             intent=str(data.get("intent", "")).strip()[:40],
+            aoe_name=str(data.get("aoe_name", "")).strip()[:24],
+            aoe_damage_expr=str(data.get("aoe_damage_expr", "")).strip()[:16],
         )
 
 
@@ -402,6 +408,9 @@ class CombatActionSpec:
     assist_by: str = ""
     damage_expr: str = ""
     reason: str = ""
+    mp_cost: int = 0
+    consume_item: str = ""
+    aoe: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -418,6 +427,9 @@ class CombatActionSpec:
             "assist_by": self.assist_by,
             "damage_expr": self.damage_expr,
             "reason": self.reason,
+            "mp_cost": self.mp_cost,
+            "consume_item": self.consume_item,
+            "aoe": self.aoe,
         }
 
     @classmethod
@@ -466,6 +478,9 @@ class CombatActionSpec:
             assist_by=str(data.get("assist_by", "")).strip()[:24],
             damage_expr=str(data.get("damage_expr", "")).strip()[:16],
             reason=str(data.get("reason", "")).strip()[:60],
+            mp_cost=max(0, min(10, _int_val(data.get("mp_cost", 0)))),
+            consume_item=str(data.get("consume_item", "")).strip()[:24],
+            aoe=bool(data.get("aoe", False)),
         )
 
 
@@ -718,6 +733,7 @@ class WorldState:
     last_cg_turn: int = -99
     combat: CombatState | None = None
     protag_dying_turns: int = 0
+    last_rest_turn: int = -99
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -735,6 +751,7 @@ class WorldState:
             "last_cg_turn": self.last_cg_turn,
             "combat": self.combat.to_dict() if self.combat is not None else None,
             "protag_dying_turns": self.protag_dying_turns,
+            "last_rest_turn": self.last_rest_turn,
         }
 
     @classmethod
@@ -756,6 +773,7 @@ class WorldState:
             last_cg_turn=int(data.get("last_cg_turn", -99)),
             combat=CombatState.from_dict(data.get("combat")),
             protag_dying_turns=max(0, int(data.get("protag_dying_turns", 0))),
+            last_rest_turn=int(data.get("last_rest_turn", -99)),
         )
 
 

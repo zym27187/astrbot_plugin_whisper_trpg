@@ -558,6 +558,7 @@ class WhisperTrpgPlugin(Star):
                         "• `/trpg 队友卡 [@群友] 随机 [职业]`（别名 `/trpg 我的卡`，自动锁定本局规则）\n"
                         "• `/trpg 队友卡 [@群友] 定制 <设定描述>` — 按本局模组定制队友卡\n"
                         "• `/trpg 队友卡 [@群友] 改名 <新名字>`（别名 `/trpg 队友改名`）— 修改队友角色名，保留属性与立绘\n"
+                        "• `/trpg 队友卡 [@群友] 微调 <描述>` — 微调队友外貌、装扮或背景设定\n"
                         "• `/trpg 队友卡 [@群友]` — 查看自己或对方队友卡面\n"
                         "• `/trpg 队友立绘 [@群友] [补充描述]` / `/trpg 设立绘 [@群友]` + 附带图片 — 绘制或上传队友立绘\n"
                         "• `/trpg 入队 [@群友]` — 开团前直接集结；开团中登记候补，下回合由 DM 剧情合流\n"
@@ -579,8 +580,9 @@ class WhisperTrpgPlugin(Star):
                         "【日系实况 CG 与团务管理】\n"
                         "• `/trpg 画图 [视角补充]` — 随时手动为当前场景补画一张日系剧场 CG\n"
                         "• `/trpg 梗概`（别名 `进度` / `前情提要`）— 一分钟零剧透前情提要与跟团指引\n"
-                        "• `/trpg 状态` / `/trpg 模组` / `/trpg 战报` / `/trpg 回溯`（撤回上回合，默认限管理员）\n"
-                        "• `/trpg 暂停`（默认限管理员）/ `/trpg 继续` / `/trpg 结束`（管理员）/ `/trpg 解绑`（管理员）\n"
+                        "• `/trpg 休整 [短休/长休]` — 非战斗扎营回血回蓝与清理轻度异常状态\n"
+                        "• `/trpg 状态` / `/trpg 模组` / `/trpg 档案 [序号]` / `/trpg 战报 [列表/序号]`\n"
+                        "• `/trpg 回溯`（限管理员）/ `/trpg 结束战斗`（管理员纠偏）/ `/trpg 暂停` / `/trpg 继续` / `/trpg 结束`（管理员）\n"
                         "• 随时发 `/trpg 使用说明` 或 `/跑团说明` 呼出本手册"
                     ),
                 ),
@@ -810,8 +812,27 @@ class WhisperTrpgPlugin(Star):
                 return ReplyPayload(text="⚠️ 为防大群误触撤销剧情，仅管理员可执行 `/trpg 回溯`。")
             return await self.orchestrator.rollback_last_turn(umo)
 
+        if sub in ("休整", "扎营", "休息", "rest"):
+            return await self.orchestrator.rest_party(
+                umo,
+                mode=rest or "short",
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
+            )
+
+        if sub in ("结束战斗", "脱离战斗", "强制离战", "end_combat"):
+            if not self._is_manager(event):
+                return ReplyPayload(text="⚠️ 仅管理员可执行 `/trpg 结束战斗` 强制纠偏。")
+            return await self.orchestrator.force_end_combat(umo)
+
+        if sub in ("档案", "归档", "历史卡", "档案馆", "archive"):
+            return await self.orchestrator.get_archive_payload(umo, query=rest)
+
+        if sub in ("历届战报", "历史战报"):
+            return await self.orchestrator.generate_report_payload(umo, query="列表")
+
         if sub in ("战报", "report", "recap"):
-            return await self.orchestrator.generate_report_payload(umo)
+            return await self.orchestrator.generate_report_payload(umo, query=rest)
 
         if sub in ("结束", "结团", "end", "stop"):
             if not self._is_manager(event):
@@ -982,6 +1003,15 @@ class WhisperTrpgPlugin(Star):
                 user_id=user_id,
                 user_name=user_name,
                 new_name=body,
+                operator_name=operator_name,
+            )
+
+        if action in ("微调", "tweak", "adapt"):
+            return await self.orchestrator.tweak_user_character(
+                group_umo,
+                user_id=user_id,
+                user_name=user_name,
+                instruction=body,
                 operator_name=operator_name,
             )
 
