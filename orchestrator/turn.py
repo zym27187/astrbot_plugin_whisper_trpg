@@ -27,7 +27,7 @@ from ..core.models import (
     TurnRecord,
     WhisperMessage,
 )
-from ..core.rules import apply_state_patch, apply_turn_condition_effects
+from ..core.rules import apply_state_patch, apply_turn_condition_effects, record_check_growth
 from ..core.storage import build_snapshot
 from ..llm import format_llm_error
 from ..render.image_gen import evaluate_key_moment
@@ -463,6 +463,9 @@ class TurnMixin:
                     if combat_outcome.all_enemies_defeated:
                         campaign.world_state.combat.active = False
                         combat_ended_notice = "🏆 战斗胜利！全部敌方目标已被击倒，退出战斗轮。"
+                        for member_ch in (character, *active_companions):
+                            if member_ch.hp > 0:
+                                member_ch.growth_points += 1
                     elif combat_outcome.escaped:
                         campaign.world_state.combat.active = False
                         combat_ended_notice = "🏃 撤退成功！小队顺利脱离战局。"
@@ -486,6 +489,9 @@ class TurnMixin:
                             if matched_actor is not None:
                                 actor_char = matched_actor
                         res_item = perform_check(actor_char, req_item)
+                        mark_note = record_check_growth(actor_char, res_item)
+                        if mark_note:
+                            combat_changes.append(mark_note)
                         if dice_res is None or actor_char.name == character.name:
                             check_req = req_item
                             dice_res = res_item
@@ -531,6 +537,9 @@ class TurnMixin:
                         if matched_actor is not None:
                             actor_char = matched_actor
                     dice_res = perform_check(actor_char, check_req)
+                    mark_note = record_check_growth(actor_char, dice_res)
+                    if mark_note:
+                        combat_changes.append(mark_note)
                     turn_segments.append(
                         ForwardSegment(
                             sender=f"🎲 检定骰点 · {actor_char.name}",

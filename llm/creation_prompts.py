@@ -401,10 +401,12 @@ class CreationLlmMixin:
             "- suggested_actions: 3条可供参考的行动方向短句（列表）\n"
             "- secret_outline: 对象，仅DM可见，包含：\n"
             "    - core_truth: 核心真相与幕后反转\n"
+            "    - acts: 3幕剧情推进脉络列表（如 第一幕/第二幕/第三幕）\n"
             "    - key_npcs: 2~3个关键NPC及其隐藏动机字典\n"
             "    - key_clues: 3~4条推进主线的关键线索列表\n"
+            "    - preset_enemies: 1~2个预设敌方/Boss数据对象列表（含 name/hp/ac/attack_bonus/damage_expr/aoe_name/aoe_damage_expr/intent，供半战术战斗直接调用）\n"
             "    - threat_clock: 危机升级的3个阶段描述\n"
-            "    - ending_conditions: 达成好结局/坏结局的条件"
+            "    - ending_conditions: 达成好结局/普通结局/坏结局的条件"
         )
         user_prompt = (
             f"剧本主题：{theme}\n"

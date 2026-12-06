@@ -11,6 +11,8 @@ from .models import (
     CharacterRole,
     CharacterSheet,
     CharacterStatus,
+    CheckOutcome,
+    DiceResult,
     RuleSystem,
     StatePatch,
     WorldState,
@@ -745,6 +747,84 @@ def apply_party_rest(
         ch.updated_at = utc_now_iso()
         if item_notes:
             changes.append(f"{tag}{'｜'.join(item_notes)}")
+
+    return changes
+
+
+def record_check_growth(character: CharacterSheet, dice_result: DiceResult | None) -> str:
+    """在检定取得大成功（或 COC 极难成功）时记录技能成长印记，待休整时结算成长。"""
+    if dice_result is None:
+        return ""
+    qualifies = dice_result.outcome == CheckOutcome.CRITICAL_SUCCESS or (
+        character.rule_system == RuleSystem.COC7_LITE
+        and dice_result.outcome == CheckOutcome.EXTREME_SUCCESS
+    )
+    if not qualifies:
+        return ""
+    skill = dice_result.skill_or_stat.strip()
+    if not skill or skill not in character.skills:
+        return ""
+    if skill not in character.marked_skills and len(character.marked_skills) < 8:
+        character.marked_skills.append(skill)
+        return f"⭐ [{character.name}] 技能「{skill}」获得成长印记（长休时结算提升）"
+    return ""
+
+
+def apply_rest_growth(
+    character: CharacterSheet,
+    companions: list[CharacterSheet] | None = None,
+) -> list[str]:
+    """长休幕间轻量成长结算：COC 成长检定 1d10；D&D/Freeform 凭战绩点与印记小幅提升。"""
+    changes: list[str] = []
+    targets: list[tuple[CharacterSheet, str]] = [(character, "")]
+    for comp in companions or []:
+        targets.append((comp, f"[{comp.name}] "))
+
+    for ch, tag in targets:
+        if ch.hp <= 0:
+            continue
+        if ch.rule_system == RuleSystem.COC7_LITE:
+            if not ch.marked_skills:
+                continue
+            for sk in list(ch.marked_skills):
+                cur = ch.skills.get(sk)
+                if cur is None or cur >= 90:
+                    continue
+                check_roll = roll_die(100)
+                if check_roll > cur:
+                    gain = roll_die(10)
+                    new_val = min(90, cur + gain)
+                    ch.skills[sk] = new_val
+                    changes.append(
+                        f"{tag}🌟 技能成长：「{sk}」{cur}→{new_val} (+{new_val - cur}，成长骰 {check_roll}>{cur})"
+                    )
+            ch.marked_skills.clear()
+            ch.updated_at = utc_now_iso()
+        else:
+            grew = False
+            if ch.marked_skills:
+                cap = 3 if ch.rule_system == RuleSystem.FREEFORM else 8
+                for sk in list(ch.marked_skills)[:2]:
+                    cur = ch.skills.get(sk)
+                    if cur is not None and cur < cap:
+                        ch.skills[sk] = cur + 1
+                        changes.append(f"{tag}🌟 技能领悟：「{sk}」+{cur}→+{cur + 1}")
+                        grew = True
+                ch.marked_skills.clear()
+            if ch.growth_points >= 2:
+                ch.growth_points -= 2
+                hp_step = 1 if ch.rule_system == RuleSystem.FREEFORM else 2
+                max_cap = 12 if ch.rule_system == RuleSystem.FREEFORM else 36
+                if ch.hp_max < max_cap:
+                    old_max = ch.hp_max
+                    ch.hp_max = min(max_cap, ch.hp_max + hp_step)
+                    ch.hp = min(ch.hp_max, ch.hp + hp_step)
+                    changes.append(
+                        f"{tag}🌟 历练突破：生命上限 {old_max}→{ch.hp_max} (+{ch.hp_max - old_max})"
+                    )
+                    grew = True
+            if grew:
+                ch.updated_at = utc_now_iso()
 
     return changes
 

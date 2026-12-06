@@ -395,3 +395,30 @@ class MediaMixin:
                 )
             )
         return ReplyPayload(segments=segments)
+
+    def cleanup_stale_media(self, *, max_cards: int = 60, max_cgs: int = 80) -> int:
+        """清理超额的历史角色卡渲染图与场景 CG 缓存（保留立绘与指令速查图）。"""
+        removed = 0
+
+        def _prune(directory: Path, pattern: str, keep: int) -> int:
+            if keep < 0 or not directory.is_dir():
+                return 0
+            files = sorted(
+                (p for p in directory.glob(pattern) if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            cnt = 0
+            for old in files[keep:]:
+                try:
+                    old.unlink()
+                    cnt += 1
+                except OSError:
+                    continue
+            return cnt
+
+        render_dir = getattr(self._renderer, "_output_dir", None)
+        if isinstance(render_dir, Path):
+            removed += _prune(render_dir, "card_*.png", max_cards)
+        removed += _prune(self._media_dir / "cg", "cg_*.png", max_cgs)
+        return removed

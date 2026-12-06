@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import logging
 
-from ..core.dice import format_combat_panel
+from ..core.dice import format_combat_panel, format_dice_broadcast, perform_check, roll_expression
 from ..core.models import (
     CampaignPhase,
     CampaignState,
     CharacterRole,
     CharacterSheet,
     CharacterStatus,
+    CheckRequest,
     PartyMember,
     PartyMemberStatus,
+    RuleSystem,
     WorldState,
 )
-from ..core.rules import apply_party_rest, rule_system_label
+from ..core.rules import apply_party_rest, apply_rest_growth, rule_system_label
 from ..llm import format_llm_error, pick_random_mutator
 from ..render.image_gen import evaluate_key_moment
 from .types import ForwardSegment, ReplyPayload
@@ -862,6 +864,8 @@ class CampaignMixin:
                 companions,
                 mode="long" if is_long else "short",
             )
+            if is_long:
+                changes.extend(apply_rest_growth(protag, companions))
             if protag.hp > 0 and campaign.world_state.protag_dying_turns > 0:
                 campaign.world_state.protag_dying_turns = 0
                 if "濒死" in protag.conditions:
@@ -1024,3 +1028,89 @@ class CampaignMixin:
                 )
             ]
         )
+
+    async def free_roll_payload(
+        self,
+        group_umo: str,
+        user_id: str,
+        user_name: str,
+        query: str = "",
+    ) -> ReplyPayload:
+        """自由掷骰或自主技能检定（不修改剧情状态，支持 XdY+Z 表达式与角色技能名）。"""
+        raw = query.strip()
+
+        # 1. 空参数：按当前团/筹备规则掷默认主骰
+        if not raw:
+            camp = await self._storage.get_active_campaign(group_umo)
+            prep = await self._storage.get_preparation(group_umo)
+            rs = (
+                camp.rule_system
+                if camp is not None
+                else (prep.rule_system if prep is not None else self._config.default_rule_system)
+            )
+            default_expr = (
+                "1d100"
+                if rs == RuleSystem.COC7_LITE
+                else ("2d6" if rs == RuleSystem.FREEFORM else "1d20")
+            )
+            rolls, mod, total = roll_expression(default_expr)
+            rolls_str = "+".join(str(r) for r in rolls)
+            return ReplyPayload(
+                text=f"🎲 [{user_name}] 自由掷骰 `{default_expr}` = ({rolls_str}) = **{total}**"
+            )
+
+        # 2. 尝试解析标准骰子表达式（如 1d100、2d6+3、3d8-1），做安全上限防 DoS
+        expr_candidate = raw.split()[0]
+        try:
+            # 先粗检骰数与面数上限，避免超大表达式卡死
+            parts = expr_candidate.lower().split("d", 1)
+            if len(parts) == 2 and parts[0].strip().isdigit():
+                cnt = int(parts[0].strip())
+                sides_part = parts[1].split("+")[0].split("-")[0].strip()
+                if sides_part.isdigit():
+                    sides = int(sides_part)
+                    if cnt > 20 or sides > 1000:
+                        return ReplyPayload(text="⚠️ 自由掷骰上限为 20 颗骰子、1000 面以内。")
+            rolls, mod, total = roll_expression(expr_candidate)
+            rolls_str = "+".join(str(r) for r in rolls)
+            mod_str = f"{mod:+d}" if mod != 0 else ""
+            reason = raw[len(expr_candidate) :].strip()
+            reason_tip = f"（{reason}）" if reason else ""
+            return ReplyPayload(
+                text=(
+                    f"🎲 [{user_name}] 自由掷骰{reason_tip}：`{expr_candidate}` = "
+                    f"({rolls_str}){mod_str} = **{total}**"
+                )
+            )
+        except ValueError:
+            pass
+
+        # 3. 非骰子表达式：当作技能/属性名，优先使用群友自己的队友卡，其次使用本群主角卡
+        target_char = await self._storage.get_latest_character(
+            group_umo,
+            CharacterStatus.ACTIVE,
+            role_type=CharacterRole.COMPANION,
+            owner_user_id=user_id,
+        )
+        if target_char is None:
+            camp = await self._storage.get_active_campaign(group_umo)
+            if camp is not None:
+                target_char = await self._storage.get_character_by_id(camp.character_id)
+            else:
+                target_char = await self._storage.get_latest_character(
+                    group_umo, CharacterStatus.ACTIVE, role_type=CharacterRole.PROTAGONIST
+                )
+        if target_char is None:
+            return ReplyPayload(
+                text=(
+                    f"⚠️ 未识别为骰子表达式 `{raw}`，且本群尚无可用角色卡。\n"
+                    "可发送 `/trpg 掷骰 1d100`、`/trpg 掷骰 2d6+3` 或车卡后发 `/trpg 检定 侦查`。"
+                )
+            )
+
+        res = perform_check(
+            target_char,
+            CheckRequest(skill_or_stat=raw, reason=f"{user_name} 发起的自由娱乐检定"),
+        )
+        text = format_dice_broadcast(res, reason="自由娱乐检定（不计入剧情状态）", actor_name=target_char.name)
+        return ReplyPayload(text=text)

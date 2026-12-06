@@ -132,6 +132,8 @@ class CharacterSheet:
     inventory: list[str] = field(default_factory=list)
     conditions: list[str] = field(default_factory=list)
     reroll_count: int = 0
+    marked_skills: list[str] = field(default_factory=list)
+    growth_points: int = 0
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -171,6 +173,8 @@ class CharacterSheet:
             "inventory": list(self.inventory),
             "conditions": list(self.conditions),
             "reroll_count": self.reroll_count,
+            "marked_skills": list(self.marked_skills),
+            "growth_points": self.growth_points,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -214,6 +218,8 @@ class CharacterSheet:
             inventory=[str(x) for x in list(data.get("inventory", []))],
             conditions=[str(x) for x in list(data.get("conditions", []))],
             reroll_count=int(data.get("reroll_count", 0)),
+            marked_skills=[str(x) for x in list(data.get("marked_skills", []))],
+            growth_points=max(0, int(data.get("growth_points", 0))),
             created_at=str(data.get("created_at", utc_now_iso())),
             updated_at=str(data.get("updated_at", utc_now_iso())),
         )

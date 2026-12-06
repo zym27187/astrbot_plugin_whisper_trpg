@@ -168,6 +168,9 @@ class TrpgOrchestrator(
                 cid,
                 old_phase,
             )
+        pruned = self.cleanup_stale_media()
+        if pruned > 0:
+            logger.info("启动清理：已回收 %d 张陈旧卡面/CG 缓存图片", pruned)
 
     async def shutdown(self) -> None:
         """插件卸载时安全取消所有倒计时与后台生图任务并关闭数据库。"""
