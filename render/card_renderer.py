@@ -531,12 +531,7 @@ class CharacterCardRenderer(ManualRendererMixin):
         dnd_pb_tag = ""
         if character.rule_system == RuleSystem.DND5E_LITE:
             pb = dnd_proficiency_bonus(character.level)
-            asi_part = (
-                f" · 待加点×{character.unspent_stat_points}"
-                if character.unspent_stat_points > 0
-                else ""
-            )
-            dnd_pb_tag = f"  ｜  熟练 +{pb}{asi_part}"
+            dnd_pb_tag = f"  ｜  熟练 +{pb}"
         subtitle = (
             f"{character.race}  ·  {character.occupation}  ·  {character.age}岁"
             f"  ｜  {rule_system_label(character.rule_system)}{dnd_pb_tag}{extra_tag}"

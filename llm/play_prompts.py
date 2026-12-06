@@ -271,7 +271,7 @@ class PlayLlmMixin:
         """DM 阶段 1：判断行动是否需要检定；战斗中则输出按先攻逐条结算的动作清单。"""
         in_combat = bool(campaign.world_state.combat and campaign.world_state.combat.active)
         dnd_xp_rule = (
-            "- 【D&D 里程碑经验奖励】仅当小队通过解谜、智取避战、完成阶段目标或精彩角色扮演推进主线时，可在 state_patch.xp_delta 填入 15~80 的全队里程碑经验值（常规小互动填 0；战斗击杀经验已由引擎自动核算，严禁重复发放）。\n"
+            "- 【D&D 里程碑经验与等级平衡】仅当小队通过解谜、智取避战、完成阶段目标或精彩角色扮演推进主线时，可在 state_patch.xp_delta 填入 15~80 的全队里程碑经验值（常规小互动填 0；战斗击杀经验已由引擎自动核算，严禁重复发放）；若小队已升至 Lv.3+，遇敌可按当前等级适度微调敌方 HP/AC 保持战斗张力。\n"
             if campaign.rule_system == RuleSystem.DND5E_LITE
             else ""
         )

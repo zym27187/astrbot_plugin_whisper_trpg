@@ -77,26 +77,29 @@ def test_dnd_xp_level_progression_milestones_and_rule_isolation() -> None:
     assert not adv_ab.unlocked
     assert dnd_proficiency_bonus(warrior.level) == 2
 
-    # 1) 升至 Lv.2 (100 XP)：生命骰 d10 -> 均值 6 + CON(+2) = +8 HP, MP +1, 专长精进 +1
+    # 1) 升至 Lv.2 (100 XP)：战士(重职) HP上限 +4、偶数级 MP上限 +1、短板职业专长「威吓」+1
     notes_lv2 = grant_dnd_xp(warrior, 100, reason="击败地精斥候")
     assert warrior.level == 2
-    assert warrior.hp_max == 24 and warrior.hp == 24
+    assert warrior.hp_max == 20 and warrior.hp == 20
     assert warrior.mp_max == 7 and warrior.mp == 7
-    assert warrior.skills["运动"] == 6
+    assert warrior.skills["威吓"] == 3
     assert any("Lv.1 → Lv.2" in n for n in notes_lv2)
     assert not adv_ab.unlocked
 
-    # 2) 升至 Lv.3 (250 XP)：自动觉醒职业高阶技
+    # 2) 升至 Lv.3 (250 XP)：HP上限 +4，奇数级非施法者 MP 不变，自动觉醒职业高阶技
     notes_lv3 = grant_dnd_xp(warrior, 150, reason="击破石像守卫")
     assert warrior.level == 3
+    assert warrior.hp_max == 24 and warrior.mp_max == 7
     assert adv_ab.unlocked
     assert any("高阶技能觉醒" in n for n in notes_lv3)
 
-    # 3) 升至 Lv.4 (450 XP)：获得 2 点自由属性点 ASI
+    # 3) 升至 Lv.4 (450 XP)：ASI +2 点自动结算（STR 16→18，关联专长「运动」同步 +1），不留待加点
     notes_lv4 = grant_dnd_xp(warrior, 200, reason="解开秘门")
     assert warrior.level == 4
-    assert warrior.unspent_stat_points == 2
-    assert any("ASI" in n for n in notes_lv4)
+    assert warrior.unspent_stat_points == 0
+    assert warrior.attributes["STR"] == 18
+    assert warrior.skills["运动"] == 6
+    assert any("属性自动提升 +2" in n for n in notes_lv4)
 
     # 4) 升至 Lv.5 (700 XP)：熟练加值 +2 → +3，全熟练专长 +1
     before_skills = dict(warrior.skills)
@@ -107,13 +110,16 @@ def test_dnd_xp_level_progression_milestones_and_rule_isolation() -> None:
         assert warrior.skills[sk] == old_v + 1
     assert any("熟练加值 +2→+3" in n for n in notes_lv5)
 
-    # 5) 一路升至满级 Lv.10，验证不会越界且熟练加值达到 +4、累计 6 点 ASI
+    # 5) 一路升至满级 Lv.10，验证硬上限保护（HP上限≤42、MP上限≤14、专长≤10、属性≤20、待加点清空）
     for _ in range(6):
         grant_dnd_xp(warrior, 500, reason="史诗历练")
     assert warrior.level == DND_MAX_LEVEL
     assert warrior.xp >= DND_XP_THRESHOLDS[DND_MAX_LEVEL]
     assert dnd_proficiency_bonus(warrior.level) == 4
-    assert warrior.unspent_stat_points == 6
+    assert warrior.hp_max <= 42 and warrior.mp_max <= 14
+    assert all(v <= 10 for v in warrior.skills.values())
+    assert all(v <= 20 for v in warrior.attributes.values())
+    assert warrior.unspent_stat_points == 0
     assert "MAX" in dnd_level_progress_text(warrior)
 
     # 非 D&D 角色调用 grant_dnd_xp 应完全无效果
@@ -140,16 +146,16 @@ def test_dnd_asi_allocation_and_derived_recalculation() -> None:
     assert ok_parse and err == ""
     assert dict(allocs) == {"DEX": 1, "CON": 1}
 
-    # 手动加点：DEX 15→16(+2→+3) 联动特技/隐匿+1 & AC 提升；CON 13→14(+1→+2) 追溯 4 级 +4 HP上限
+    # 手动加点：DEX 15→16(+2→+3) 联动特技/隐匿+1 & AC 提升；CON 13→14(+1→+2) 轻量强化 +2 HP上限
     ok, changes, _summary = allocate_dnd_stat_points(monk, allocs)
     assert ok
     assert monk.attributes["DEX"] == 16
     assert monk.attributes["CON"] == 14
     assert monk.skills["特技"] == 5 and monk.skills["隐匿"] == 5
-    assert monk.hp_max == 34 and monk.hp == 34
+    assert monk.hp_max == 32 and monk.hp == 32
     assert monk.ac >= 16
     assert monk.unspent_stat_points == 2
-    assert any("体质追溯" in c for c in changes)
+    assert any("体质强化" in c for c in changes)
 
     # 剩余 2 点执行自动加点（应优先把奇数 WIS 15 补齐到 16，再加主属性 DEX）
     ok_auto, auto_changes, _ = allocate_dnd_stat_points(monk, auto=True)
@@ -194,15 +200,15 @@ def test_dnd_enemy_xp_estimation_and_state_patch_xp() -> None:
     world = WorldState()
     patch = StatePatch.from_dict(
         {
-            "xp_delta": 999,  # 应被夹紧至 120
+            "xp_delta": 999,  # 应被夹紧至 80
             "add_clues": ["星界铭文钥匙", "高塔密道图"],  # 2 条线索 -> +20 XP
-            "companion_patches": {"布鲁姆": {"xp_delta": 100}},  # 应被夹紧至 60
+            "companion_patches": {"布鲁姆": {"xp_delta": 100}},  # 应被夹紧至 40
         }
     )
     changes = apply_state_patch(hero, world, patch, companions=[ally])
-    assert hero.xp == 140 and hero.level == 2
-    assert ally.xp == 200 and ally.level == 2
-    assert any("全队获得经验 +120 XP" in c for c in changes)
+    assert hero.xp == 100 and hero.level == 2
+    assert ally.xp == 140 and ally.level == 2
+    assert any("全队获得经验 +80 XP" in c for c in changes)
     assert any("探索发现线索×2" in c for c in changes)
 
 
@@ -348,9 +354,12 @@ async def test_dnd_combat_victory_check_xp_and_stat_allocation_flow(
         assert protag is not None
         assert protag.level >= 2 and protag.xp >= 100
 
-        # 模拟升至 Lv.4 获取 ASI 点数，并通过 `/trpg 加点` 指令完成查询与自动加点
+        # 模拟升至 Lv.4：ASI 属性点在升级时自动结算，且 `/trpg 等级` 可查询完整成长面板
+        before_attr_sum = sum(protag.attributes.values())
         grant_dnd_xp(protag, 450)
-        assert protag.level >= 4 and protag.unspent_stat_points >= 2
+        assert protag.level >= 4
+        assert protag.unspent_stat_points == 0
+        assert sum(protag.attributes.values()) == before_attr_sum + 2
         await storage.save_character(protag)
 
         view_res = await orch.allocate_stat_points_payload(
@@ -363,17 +372,6 @@ async def test_dnd_combat_victory_check_xp_and_stat_allocation_flow(
         )
         view_text = "\n".join(s.text for s in view_res.segments)
         assert "D&D 冒险等级与成长" in view_text
-
-        alloc_res = await orch.allocate_stat_points_payload(
-            umo,
-            requester_user_id="admin1",
-            target_user_id="admin1",
-            target_user_name="管理员",
-            args_text="主角 自动",
-            is_admin=True,
-        )
-        assert "属性加点完成" in alloc_res.text
-        reloaded = await storage.get_character_by_id(camp.character_id)
-        assert reloaded is not None and reloaded.unspent_stat_points == 0
+        assert "自动按职业核心属性分配" in view_text
     finally:
         await orch.shutdown()

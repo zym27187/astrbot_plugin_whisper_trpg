@@ -2221,9 +2221,8 @@ def format_abilities_sheet_text(character: CharacterSheet) -> str:
         xp_thresholds = {1: 0, 2: 100, 3: 250, 4: 450, 5: 700, 6: 1000, 7: 1350, 8: 1750, 9: 2200, 10: 2700}
         next_xp = xp_thresholds.get(character.level + 1)
         xp_part = f"Lv.{character.level} ({character.xp}/{next_xp} XP)" if next_xp else f"Lv.{character.level} ({character.xp} XP · MAX)"
-        asi_part = f"｜🌟 待加点：{character.unspent_stat_points}" if character.unspent_stat_points > 0 else ""
         meta_line = (
-            f"身份：{character.occupation}｜{xp_part}｜熟练 +{pb}｜当前 {mp_label}：{character.mp}/{character.mp_max}{asi_part}"
+            f"身份：{character.occupation}｜{xp_part}｜熟练 +{pb}｜当前 {mp_label}：{character.mp}/{character.mp_max}"
         )
     else:
         meta_line = (

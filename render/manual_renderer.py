@@ -124,7 +124,7 @@ class ManualRendererMixin:
                     ("/trpg 队伍", "查全队成员血量、编制与在队状态", True),
                     ("/trpg 角色卡 / 队友卡 [@TA]", "查看主角或群友最新角色卡图片与主动技", False),
                     ("/trpg 休整 [短休/长休]", "扎营回血回蓝清 CD，长休结算成长与觉醒", False),
-                    ("/trpg 加点 [属性/自动]", "D&D 查等级/XP 进度并分配升级属性点 (ASI)", False),
+                    ("/trpg 等级 [@TA / 主角]", "查看 D&D 冒险等级、XP 进度与下级预告（升级自动加点）", False),
                     ("/trpg 掷骰 [1d100 / 技能]", "自由娱乐掷骰或自主过检定（别名 检定/r）", False),
                     ("/trpg 画图 [补充视角]", "随时为当前剧情补画一张场景 CG", False),
                 ],
@@ -146,7 +146,7 @@ class ManualRendererMixin:
 
         # 基于内容与布局版本生成稳定哈希，内容不变时直接复用固定渲染图
         spec_payload = {
-            "v": 4,
+            "v": 5,
             "overview": overview_cards,
             "hot": hot_commands,
             "steps": quick_steps,

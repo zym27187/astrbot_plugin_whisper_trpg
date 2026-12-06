@@ -19,7 +19,6 @@ from ..core.rules import (
     dnd_level_progress_text,
     format_dnd_progression_text,
     generate_random_character,
-    parse_dnd_stat_allocations,
     rule_system_label,
     sanitize_custom_character,
 )
@@ -1039,11 +1038,10 @@ class PartyMixin:
                 f"｜🧠 SAN {char.san}/{char.san_max}｜✨ MP {char.mp}/{char.mp_max}"
             )
         elif char.rule_system == RuleSystem.DND5E_LITE:
-            asi_flag = f"｜🆙待加点×{char.unspent_stat_points}" if char.unspent_stat_points > 0 else ""
             bar = (
                 f"{char.name}({dnd_level_progress_text(char)} · {char.occupation})"
                 f"｜❤️ HP {char.hp}/{char.hp_max}"
-                f"｜🛡️ AC {char.ac}｜✨ MP {char.mp}/{char.mp_max}{asi_flag}"
+                f"｜🛡️ AC {char.ac}｜✨ MP {char.mp}/{char.mp_max}"
             )
         else:
             bar = (
@@ -1083,7 +1081,6 @@ class PartyMixin:
 
             raw_args = args_text.strip()
             target_char: CharacterSheet | None = None
-            is_protag_target = False
 
             # 1) 显式 @ 了群友：定位其队友卡
             if explicit_target:
@@ -1098,13 +1095,11 @@ class PartyMixin:
                         text=f"ℹ️ [{target_user_name}] 当前尚未拥有活跃队友角色卡。"
                     )
             else:
-                # 2) 检查首词是否显式指定操作主角（例如 `/trpg 加点 主角 力量 2`）
+                # 2) 检查首词是否显式指定查询主角（例如 `/trpg 等级 主角`）
                 parts = raw_args.split(maxsplit=1) if raw_args else []
                 first_tok = parts[0].lower() if parts else ""
                 if first_tok in ("主角", "protag", "bot", "主卡"):
                     target_char = protag
-                    is_protag_target = True
-                    raw_args = parts[1].strip() if len(parts) > 1 else ""
                 else:
                     # 默认优先定位发言者自己的活跃队友卡，无队友卡则回退到主角卡
                     own_comp = await self._storage.get_latest_character(
@@ -1113,11 +1108,7 @@ class PartyMixin:
                         role_type=CharacterRole.COMPANION,
                         owner_user_id=requester_user_id,
                     )
-                    if own_comp is not None:
-                        target_char = own_comp
-                    else:
-                        target_char = protag
-                        is_protag_target = True
+                    target_char = own_comp if own_comp is not None else protag
 
             if target_char is None:
                 return ReplyPayload(
@@ -1127,76 +1118,31 @@ class PartyMixin:
                 return ReplyPayload(
                     text=(
                         f"ℹ️ 当前角色【{target_char.name}】采用「{rule_system_label(target_char.rule_system)}」，"
-                        "不适用 D&D 5e XP 升级加点规则（COC/通用规则通过检定印记与长休结算成长）。"
+                        "不适用 D&D 5e XP 升级规则（COC/通用规则通过检定印记与长休结算成长）。"
                     )
                 )
 
-            # 无加点参数或查询关键字 → 展示当前等级、XP 进度与加点面板
-            if not raw_args or raw_args.lower() in ("查看", "进度", "详情", "info", "status"):
-                return ReplyPayload(
-                    segments=[
-                        ForwardSegment(
-                            sender=f"⭐ 等级成长 · {target_char.name}",
-                            text=format_dnd_progression_text(target_char),
-                        )
-                    ]
+            # 若历史存档遗留有未分配属性点，自动按职业优先级顺手结算并持久化
+            settled_notes: list[str] = []
+            if target_char.unspent_stat_points > 0:
+                asi_ok, auto_notes, _ = allocate_dnd_stat_points(target_char, auto=True)
+                if asi_ok and auto_notes:
+                    await self._storage.save_character(target_char)
+                    settled_notes = auto_notes
+
+            panel_text = format_dnd_progression_text(target_char)
+            if settled_notes:
+                panel_text = (
+                    "✨ 已自动结算历史遗留属性点：\n"
+                    + "\n".join(f"• {n}" for n in settled_notes)
+                    + "\n\n"
+                    + panel_text
                 )
-
-            # 写操作权限校验：代他人队友加点需管理员；给主角加点在敏感限制开启时需在队队友或管理员
-            if explicit_target and target_user_id != requester_user_id and not is_admin:
-                return ReplyPayload(
-                    text="⚠️ 仅管理员可代其他群友执行 `/trpg 加点`，队友请亲自加点。"
-                )
-            if (
-                is_protag_target
-                and self._config.restrict_sensitive_commands
-                and not is_admin
-                and campaign is not None
-            ):
-                active_party = await self._storage.list_party_members(
-                    group_umo,
-                    campaign_id=int(campaign.id or 0),
-                    statuses=(PartyMemberStatus.ACTIVE,),
-                )
-                if active_party and not any(
-                    m.owner_user_id == requester_user_id for m in active_party
-                ):
-                    return ReplyPayload(
-                        text="⚠️ 为防误触，仅管理员或在队队友可为主角分配升级属性点。"
-                    )
-
-            auto_mode = raw_args.lower() in ("自动", "推荐", "一键", "auto")
-            if auto_mode:
-                ok, changes, summary = allocate_dnd_stat_points(target_char, auto=True)
-            else:
-                parsed_ok, allocs, err_msg = parse_dnd_stat_allocations(raw_args)
-                if not parsed_ok:
-                    return ReplyPayload(text=f"⚠️ {err_msg}")
-                ok, changes, summary = allocate_dnd_stat_points(target_char, allocs)
-
-            if not ok:
-                return ReplyPayload(text=summary)
-
-            await self._storage.save_character(target_char)
-            lines = [
-                summary,
-                *(f"• {c}" for c in changes),
-                "",
-                self._format_short_member_bar(target_char),
-            ]
-            img_path = self._render_card_if_enabled(target_char)
             return ReplyPayload(
-                text="\n".join(lines),
-                image_path=img_path,
                 segments=[
                     ForwardSegment(
-                        sender=f"🌟 D&D 属性加点 · {target_char.name}",
-                        text="\n".join(lines),
-                    ),
-                    *(
-                        [ForwardSegment(sender="🪪 更新后角色卡", image_path=img_path)]
-                        if img_path is not None
-                        else []
-                    ),
-                ],
+                        sender=f"⭐ 等级成长 · {target_char.name}",
+                        text=panel_text,
+                    )
+                ]
             )
