@@ -140,7 +140,7 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
         # 1. 绑定群聊并先选团
         bind_res = await orchestrator.bind_group(umo, "admin_1")
         assert "已绑定" in bind_res.text
-        sel_res = await orchestrator.select_scenario(umo, "午夜钟楼")
+        sel_res = await orchestrator.select_scenario(umo, "永冬之岛")
         assert "已选定本局模组" in sel_res.text
 
         # 2. 随机车卡 + 确认（自动锁定 COC 规则）
@@ -151,7 +151,7 @@ async def test_full_dual_llm_turn_and_rollback_flow(tmp_path: Path) -> None:
 
         # 3. 开团（使用已选内置模组）
         start_res = await orchestrator.start_campaign(umo)
-        assert "午夜钟楼的第七声" in start_res.text
+        assert "永冬之岛" in start_res.text
         assert await orchestrator.can_capture_whisper(umo)
 
         # 4. 两位群友先后发送脑内低语，验证后续回执与状态查询均展示剩余结算秒数，等待 1 秒倒计时自动触发双引擎结算
@@ -268,7 +268,7 @@ async def test_wizard_dm_only_summary_and_error_recovery(tmp_path: Path) -> None
     try:
         await orchestrator.bind_group(umo, "admin")
         # 先选定 D&D 模组沉没礼拜堂，再走 2 步交互向导车卡（自动锁定规则）
-        await orchestrator.select_scenario(umo, "沉没礼拜堂")
+        await orchestrator.select_scenario(umo, "狂野逐羊")
         s1 = await orchestrator.start_wizard(umo)
         assert "第 1 步" in s1.text
         s2 = await orchestrator.handle_wizard_answer(umo, "艾琳 游荡者 贪财但讲义气")
@@ -279,7 +279,7 @@ async def test_wizard_dm_only_summary_and_error_recovery(tmp_path: Path) -> None
 
         # 开团（沉没礼拜堂）
         opened = await orchestrator.start_campaign(umo)
-        assert "沉没礼拜堂的回声" in opened.text
+        assert "狂野逐羊" in opened.text
 
         # 第 1 次结算触发超时异常，验证状态机恢复且保留低语
         await orchestrator.submit_whisper(umo, "u1", "玩家甲", "推开中殿大门")
@@ -420,7 +420,7 @@ async def test_pov_preset_actions_and_autonomous_timeout_with_circuit_breaker(
     umo = "aiocqhttp:GroupMessage:30001"
     try:
         await orchestrator.bind_group(umo, "admin")
-        await orchestrator.select_scenario(umo, "午夜钟楼")
+        await orchestrator.select_scenario(umo, "永冬之岛")
         await orchestrator.create_random_character(umo)
         await orchestrator.confirm_character(umo)
 
@@ -506,7 +506,7 @@ async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
     umo = "aiocqhttp:GroupMessage:60001"
     try:
         await orchestrator.bind_group(umo, "admin")
-        await orchestrator.select_scenario(umo, "沉没礼拜堂")
+        await orchestrator.select_scenario(umo, "狂野逐羊")
 
         # 1. 主角车卡确认 -> 自动后台异步绘制日系立绘并补发立绘与更新后角色卡
         await orchestrator.create_random_character(umo)
@@ -534,7 +534,7 @@ async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
 
         # 3. 开团 -> 序幕文字秒发，同时后台异步生成开团封面 CG 并携带「主角 + 张三」两张锁脸参考图
         opened = await orchestrator.start_campaign(umo)
-        assert "沉没礼拜堂的回声" in opened.text
+        assert "狂野逐羊" in opened.text
         await asyncio.sleep(0.15)
         portrait_call = img_backend.calls[0]
         cg_call = img_backend.calls[-1]
@@ -604,7 +604,7 @@ async def test_replay_mutator_scoping_and_logical_persistence(tmp_path: Path) ->
     )
     messenger = FakeMessenger()
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
-    orig_scenario = repo.find_scenario("沉没礼拜堂")
+    orig_scenario = repo.find_scenario("狂野逐羊")
     assert orig_scenario is not None
     orig_truth = orig_scenario.secret_outline["core_truth"]
 
@@ -629,7 +629,7 @@ async def test_replay_mutator_scoping_and_logical_persistence(tmp_path: Path) ->
         await orchestrator.bind_group(umo, "admin")
 
         # 1. 一周目：先选团再车卡，默认纯原版，无词缀
-        await orchestrator.select_scenario(umo, "沉没礼拜堂")
+        await orchestrator.select_scenario(umo, "狂野逐羊")
         await orchestrator.create_random_character(umo)
         await orchestrator.confirm_character(umo)
         r1 = await orchestrator.start_campaign(umo)
@@ -641,7 +641,7 @@ async def test_replay_mutator_scoping_and_logical_persistence(tmp_path: Path) ->
         await orchestrator.end_campaign(umo)
 
         # 2. 二周目（一团一卡重新选团与车卡）：自动触发逻辑自洽词缀，并持久化在该周目 campaign 中
-        await orchestrator.select_scenario(umo, "沉没礼拜堂")
+        await orchestrator.select_scenario(umo, "狂野逐羊")
         await orchestrator.create_random_character(umo)
         await orchestrator.confirm_character(umo)
         r2 = await orchestrator.start_campaign(umo)
@@ -658,7 +658,7 @@ async def test_replay_mutator_scoping_and_logical_persistence(tmp_path: Path) ->
         await orchestrator.end_campaign(umo)
 
         # 3. 三周目显式指定「原版」：不受二周目词缀污染，且原 YAML 模组保持原貌
-        await orchestrator.select_scenario(umo, "沉没礼拜堂 原版")
+        await orchestrator.select_scenario(umo, "狂野逐羊 原版")
         await orchestrator.create_random_character(umo)
         await orchestrator.confirm_character(umo)
         r3 = await orchestrator.start_campaign(umo)
@@ -668,7 +668,7 @@ async def test_replay_mutator_scoping_and_logical_persistence(tmp_path: Path) ->
         assert "_mutator" not in c3.scenario_secret
         assert c3.scenario_secret["core_truth"] == orig_truth
         # 原模组文件与加载对象丝毫未变
-        fresh_sc = repo.find_scenario("沉没礼拜堂")
+        fresh_sc = repo.find_scenario("狂野逐羊")
         assert fresh_sc is not None and fresh_sc.secret_outline["core_truth"] == orig_truth
     finally:
         await orchestrator.shutdown()
@@ -1251,7 +1251,7 @@ async def test_free_roll_command_and_stale_media_cleanup(tmp_path: Path) -> None
 
         # 2. 传入技能名时自动用主角或个人队友卡过娱乐检定
         await orch.bind_group(umo, "admin")
-        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.select_scenario(umo, "永冬之岛")
         await orch.create_random_character(umo)
         await orch.confirm_character(umo)
         r_default = await orch.free_roll_payload(umo, "u1", "玩家一", "")
@@ -1355,7 +1355,7 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
     umo = "aiocqhttp:GroupMessage:89200"
     try:
         await orch.bind_group(umo, "admin")
-        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.select_scenario(umo, "永冬之岛")
         await orch.create_random_character(umo)
         await orch.confirm_character(umo)
         await asyncio.sleep(0.1)
@@ -1484,7 +1484,7 @@ async def test_shutdown_cancels_inflight_timer_resolve_without_storage_error(
     umo = "aiocqhttp:GroupMessage:99001"
     try:
         await orch.bind_group(umo, "admin")
-        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.select_scenario(umo, "永冬之岛")
         await orch.create_random_character(umo)
         await orch.confirm_character(umo)
         await orch.start_campaign(umo)
@@ -1735,7 +1735,7 @@ async def test_restart_resumes_idle_auto_advance_and_restores_auto_limit(
     await orch1.initialize()
     try:
         await orch1.bind_group(umo, "admin")
-        await orch1.select_scenario(umo, "午夜钟楼")
+        await orch1.select_scenario(umo, "永冬之岛")
         await orch1.create_random_character(umo)
         await orch1.confirm_character(umo)
         await orch1.start_campaign(umo)
@@ -1848,7 +1848,7 @@ async def test_turn_cancelled_during_pov_proposals_leaves_no_orphan_turn_and_rec
     )
     await orch.initialize()
     await orch.bind_group(umo, "admin")
-    await orch.select_scenario(umo, "午夜钟楼")
+    await orch.select_scenario(umo, "永冬之岛")
     await orch.create_random_character(umo)
     await orch.confirm_character(umo)
     # 跳过开团 POV 调用，直接将 pov_mode 切到 dual_llm 进入回合测试
@@ -2024,7 +2024,7 @@ async def test_safety_policy_hard_block_and_soft_refusal_clear_whisper_queue(
     umo = "aiocqhttp:GroupMessage:88001"
     try:
         await orch.bind_group(umo, "admin")
-        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.select_scenario(umo, "永冬之岛")
         await orch.create_random_character(umo)
         await orch.confirm_character(umo)
         orch._config.pov_mode = "dm_only"
@@ -2097,7 +2097,7 @@ async def test_whisper_retract_and_admin_clear_pending_whispers(tmp_path: Path) 
     umo = "aiocqhttp:GroupMessage:88002"
     try:
         await orch.bind_group(umo, "admin")
-        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.select_scenario(umo, "永冬之岛")
         await orch.create_random_character(umo)
         await orch.confirm_character(umo)
         await orch.start_campaign(umo)

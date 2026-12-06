@@ -1091,7 +1091,7 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
         await orch.initialize()
         umo = "group:coc_utility_e2e"
         await orch.bind_group(umo, "admin")
-        await orch.select_scenario(umo, "午夜钟楼的第七声")
+        await orch.select_scenario(umo, "永冬之岛")
         await orch.create_random_character(umo, occupation_hint="私家侦探")
         await orch.confirm_character(umo)
         await orch.start_campaign(umo)

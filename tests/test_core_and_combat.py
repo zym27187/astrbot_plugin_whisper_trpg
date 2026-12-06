@@ -274,11 +274,9 @@ def test_builtin_scenarios_load() -> None:
     """验证内置 YAML 模组可正确加载与检索。"""
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
     items = repo.list_scenarios()
-    assert len(items) >= 3
-    bell = repo.find_scenario("午夜钟楼")
-    assert bell is not None
-    assert bell.slug == "midnight_belltower"
-    assert "core_truth" in bell.secret_outline
+    assert len(items) == 3
+    for removed in ("midnight_belltower", "sunken_chapel", "night_train_404"):
+        assert repo.find_scenario(removed) is None
 
     court = repo.find_scenario("星夜庭")
     assert court is not None
@@ -808,16 +806,16 @@ async def test_startup_recovers_interrupted_campaigns(tmp_path: Path) -> None:
         await orch2.shutdown()
 
 def test_expanded_scenarios_and_character_growth(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证 4 部详版内置模组（含 Freeform 规则怪谈）以及 COC/D&D 长休轻量成长机制。"""
+    """验证现存内置详版模组以及 COC/D&D 长休轻量成长机制。"""
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
     scenarios = {s.slug: s for s in repo.list_scenarios()}
-    assert {"midnight_belltower", "sunken_chapel", "theran_starlight_court", "night_train_404"} <= set(
+    assert {"theran_starlight_court", "wild_sheep_chase", "isle_of_eternal_winter"} <= set(
         scenarios.keys()
     )
-    train = scenarios["night_train_404"]
-    assert train.rule_system == RuleSystem.FREEFORM
-    assert len(train.secret_outline.get("acts", [])) >= 3
-    assert len(train.secret_outline.get("preset_enemies", [])) >= 2
+    sheep = scenarios["wild_sheep_chase"]
+    assert sheep.rule_system == RuleSystem.DND5E_LITE
+    assert len(sheep.secret_outline.get("acts", [])) >= 3
+    assert len(sheep.secret_outline.get("preset_enemies", [])) >= 2
 
     # COC 大成功标记技能 + 长休成长检定 1d10
     coc_char = generate_random_character("g_grow", RuleSystem.COC7_LITE, name_hint="林深")

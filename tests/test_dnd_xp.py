@@ -240,7 +240,7 @@ async def test_dnd_combat_victory_check_xp_and_stat_allocation_flow(
     try:
         umo = "group:dnd_xp_flow"
         await orch.bind_group(umo, "admin1")
-        await orch.select_scenario(umo, "沉没礼拜堂的回声")
+        await orch.select_scenario(umo, "狂野逐羊")
         await orch.create_random_character(umo, occupation_hint="法师")
         draft = await storage.get_latest_character(umo, CharacterStatus.DRAFT)
         assert draft is not None

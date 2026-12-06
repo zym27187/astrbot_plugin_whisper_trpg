@@ -125,7 +125,7 @@ async def test_astrbot_persona_binding_and_scenario_adaptation(tmp_path: Path) -
     umo = "aiocqhttp:GroupMessage:40001"
     try:
         await orchestrator.bind_group(umo, "admin")
-        await orchestrator.select_scenario(umo, "午夜钟楼")
+        await orchestrator.select_scenario(umo, "永冬之岛")
 
         # 1. 随机车卡自动继承当前人格（姓名 + 外貌 + 人格标签）并注入已选模组背景
         char_res = await orchestrator.create_random_character(umo)
@@ -292,7 +292,7 @@ async def test_companion_party_lifecycle_check_assist_cap_and_rollback(
     umo = "aiocqhttp:GroupMessage:50001"
     try:
         await orchestrator.bind_group(umo, "admin")
-        await orchestrator.select_scenario(umo, "沉没礼拜堂")
+        await orchestrator.select_scenario(umo, "狂野逐羊")
 
         # 1. Bot 主角车卡并确认（自动锁定沉没礼拜堂的 D&D 5e 规则）
         await orchestrator.create_random_character(umo)
@@ -501,11 +501,11 @@ async def test_llm_timeout_surfaces_user_visible_errors(tmp_path: Path) -> None:
         assert await storage.get_active_campaign(umo) is None
 
         # 8. 改选内置模组重新车卡开团后，战报与结团在战报 LLM 超时时均给出明确提示
-        await orchestrator.select_scenario(umo, "沉没礼拜堂")
+        await orchestrator.select_scenario(umo, "狂野逐羊")
         await orchestrator.create_random_character(umo)
         await orchestrator.confirm_character(umo)
         opened = await orchestrator.start_campaign(umo)
-        assert "沉没礼拜堂的回声" in opened.text
+        assert "狂野逐羊" in opened.text
         rep = await orchestrator.generate_report_payload(umo)
         assert "⚠️ 战报 LLM 生成失败（LLM 调用超时）" in rep.text
         ended = await orchestrator.end_campaign(umo)
@@ -598,12 +598,12 @@ async def test_persona_localization_prompt_and_chassis_alignment(tmp_path: Path)
         assert draft_dnd.flaws == ["贪图清闲不喜劳碌", "好奇心过重爱凑热闹"]
 
         # 2. 切换 COC 模组后定制车卡：验证 prompt 包含 COC 本地化铁律与午夜钟楼背景，且弱点前缀被自动清理
-        await orchestrator.select_scenario(umo, "午夜钟楼")
+        await orchestrator.select_scenario(umo, "永冬之岛")
         await orchestrator.create_custom_character(umo, "喜欢翻旧报纸的档案馆女孩")
         coc_call = backend.calls[1]
         assert "COC 7e 克苏鲁悬疑调查本地化规范" in coc_call["system_prompt"]
         assert "严禁原文照抄" in coc_call["user_prompt"]
-        assert "午夜钟楼的第七声" in coc_call["user_prompt"]
+        assert "永冬之岛" in coc_call["user_prompt"]
 
         draft_coc = await storage.get_latest_character(umo, CharacterStatus.DRAFT)
         assert draft_coc is not None
@@ -669,8 +669,8 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
         assert "尚未选定本局模组" in (await orchestrator.start_campaign(umo)).text
 
         # 2. 快捷 `/trpg 开团 午夜钟楼` 在未选团时自动转入选团筹备态
-        quick_sel = await orchestrator.start_campaign(umo, "午夜钟楼")
-        assert "已选定本局模组：《午夜钟楼的第七声》" in quick_sel.text
+        quick_sel = await orchestrator.start_campaign(umo, "永冬之岛")
+        assert "已选定本局模组：《永冬之岛》" in quick_sel.text
         # 此时车卡应自动锁定 COC 规则，哪怕传了 dnd 也会自动锁定
         coc_card = await orchestrator.create_random_character(umo, "dnd")
         assert "自动锁定规则为 COC 7e" in coc_card.text
@@ -691,7 +691,7 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
         await orchestrator.create_user_random_character(umo, "u1", "张三")
         await orchestrator.join_party(umo, "u1", "张三")
 
-        mismatch = await orchestrator.start_campaign(umo, "午夜钟楼")
+        mismatch = await orchestrator.start_campaign(umo, "永冬之岛")
         assert "不能直接开另一个模组" in mismatch.text
 
         # 5. 正式开启《星夜庭》，然后强制结团 -> 主角卡与队友卡全部自动归档（严格一团一卡）
@@ -715,13 +715,13 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
         assert "尚未选定本局模组" in (await orchestrator.start_campaign(umo)).text
 
         # 6. 开启第 2 局《沉没礼拜堂》并由 DM 触发自然完结 -> 同样自动全员归档
-        await orchestrator.select_scenario(umo, "沉没礼拜堂")
+        await orchestrator.select_scenario(umo, "狂野逐羊")
         await orchestrator.create_random_character(umo)
         await orchestrator.confirm_character(umo)
         await orchestrator.create_user_random_character(umo, "u2", "李四")
         await orchestrator.join_party(umo, "u2", "李四")
         opened2 = await orchestrator.start_campaign(umo)
-        assert "沉没礼拜堂的回声" in opened2.text
+        assert "狂野逐羊" in opened2.text
 
         await orchestrator.submit_whisper(umo, "u2", "李四", "把海神圣徽放上底座！")
         await orchestrator.trigger_resolve_now(umo)
@@ -1198,7 +1198,7 @@ async def test_archived_character_cleanup_and_auto_prune(tmp_path: Path) -> None
         assert await storage.get_character_by_id(int(draft1.id)) is None
         assert await storage.count_archived_characters(umo) == (0, 0)
 
-        sw_draft = await orch.select_scenario(umo, "午夜钟楼")
+        sw_draft = await orch.select_scenario(umo, "永冬之岛")
         assert "清理先前的 1 张未确认草稿卡" in sw_draft.text
         assert await storage.count_archived_characters(umo) == (0, 0)
 
@@ -1213,7 +1213,7 @@ async def test_archived_character_cleanup_and_auto_prune(tmp_path: Path) -> None
 
         # 3. 连续 4 次「确认筹备卡 -> 换模组归档」制造未参团废卡，触发 max_archived_characters=3 自动修剪
         unplayed_ids: list[int] = []
-        for idx, mod in enumerate(("星夜庭", "午夜钟楼", "沉没礼拜堂", "星夜庭")):
+        for idx, mod in enumerate(("星夜庭", "永冬之岛", "狂野逐羊", "星夜庭")):
             await orch.select_scenario(umo, mod)
             await orch.create_random_character(umo)
             await orch.confirm_character(umo)
@@ -1225,7 +1225,7 @@ async def test_archived_character_cleanup_and_auto_prune(tmp_path: Path) -> None
             await storage.save_character(cur)
             unplayed_ids.append(int(cur.id))
         # 最后再切一次模组将第 4 张筹备卡也归档
-        await orch.select_scenario(umo, "沉没礼拜堂")
+        await orch.select_scenario(umo, "狂野逐羊")
 
         # 总归档数应稳定在上限 3（1 张参团受保护卡 + 2 张最新未参团废卡），最早 2 张废卡及其立绘已自动清理
         total_cnt, cleanable_cnt = await storage.count_archived_characters(umo)
