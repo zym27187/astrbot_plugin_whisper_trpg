@@ -628,7 +628,9 @@ async def test_inventory_stacking_mp_cost_aoe_and_rest(
     assert ok2 and "剩余 x2" in label and "治疗药水 x2" in inv
 
     # 2. 战斗中 MP 扣除、道具消耗与敌方 AOE 群攻
-    protag = generate_random_character("g_aoe", RuleSystem.DND5E_LITE, name_hint="沈知遥")
+    protag = generate_random_character(
+        "g_aoe", RuleSystem.DND5E_LITE, name_hint="沈知遥", occupation_hint="战士"
+    )
     protag.hp, protag.hp_max = 20, 20
     protag.mp, protag.mp_max = 6, 6
     protag.ac = 10

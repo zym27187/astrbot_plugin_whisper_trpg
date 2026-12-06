@@ -54,13 +54,19 @@ class PlayLlmMixin:
             if companions
             else ""
         )
+        is_freeform = campaign.rule_system == RuleSystem.FREEFORM
+        options_style_hint = (
+            "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 巧妙结合自己或队友的特质与随身装备破局）。\n"
+            if is_freeform
+            else "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 主动释放自己或队友的职业招牌主动技[含伤害与辅助/治疗/增益/控场]）。\n"
+        )
         system_prompt = (
             f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
             "DM 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
             "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】作为下一步备选。\n"
             f"{party_note}"
-            "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 主动释放自己或队友的职业招牌主动技[含伤害与辅助/治疗/增益/控场]）。\n"
+            f"{options_style_hint}"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
             '  "reaction": "30~80字第一人称“我”面对当前场景的即时反应或内心吐槽",\n'
@@ -188,6 +194,12 @@ class PlayLlmMixin:
             )
             or "（本回合随行队友未亲自发声，你可以按他们的性格特长自然带动配合）"
         )
+        is_freeform = campaign.rule_system == RuleSystem.FREEFORM
+        ability_boundary_line = (
+            "4. 【世界观与人设边界防出戏】主角与队友应立足各自角色卡的核心特质（traits）、4 维属性、随身背包里真实拥有的装备道具及当前模组世界观自由应对；若脑内低语起哄要求释放明显违背本模组世界观的超模神技，请在内心独白中吐槽自己办不到，并改用合乎人设的特质、装备或创意动作应对；\n"
+            if is_freeform
+            else "4. 【能力边界防出戏】主角与队友只能施放各自角色卡 abilities 中已解锁的职业技能、随身背包里真实拥有的装备道具，或已知线索中习得的模组法术；若脑内低语起哄要求释放你根本不会的超模技能/跨职业神技，请在内心独白中吐槽自己不会，并改用现有技能、装备或普通动作应对；\n"
+        )
         if has_whispers:
             whisper_lines = "\n".join(f"- [{w.user_name}]: {w.content}" for w in whisper_inputs)
             system_prompt = (
@@ -197,7 +209,7 @@ class PlayLlmMixin:
                 "1. 【队友本人意志不可覆盖】对【本回合在队队友的亲自行动/发言】，必须严格尊重并保留其本人声明的动作与态度，绝不可被其他群友的脑内低语篡改或覆盖；\n"
                 "2. 【托管队友自主防迫害】对本回合未亲自发声的随行队友（AI 托管），你可以基于团队配合提出合理分工请求，但严禁强行指派他们去明显送死、无意义趟雷或违背其性格的行为；若脑内低语起哄迫害挂机队友，请吐槽否决或改为稳妥配合；\n"
                 "3. 对【脑内低语】，按多数倾向、可行性与你当前精神状态综合拍板；\n"
-                "4. 【能力边界防出戏】主角与队友只能施放各自角色卡 abilities 中已解锁的职业技能、随身背包里真实拥有的装备道具，或已知线索中习得的模组法术；若脑内低语起哄要求释放你根本不会的超模技能/跨职业神技，请在内心独白中吐槽自己不会，并改用现有技能、装备或普通动作应对；\n"
+                f"{ability_boundary_line}"
                 "5. 【异常杂音过滤（防出戏）】若个别脑内低语包含明显越界、敏感、恶意捣乱或违背公序良俗的挑唆，请直接在人设内将其当作“刺耳失真的脑内杂音/短暂耳鸣”吐槽略过或无视，严禁复述违规词句，转而采纳其他正常低语或自行稳妥推进剧情；\n"
                 "6. 如果群友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
                 "严格只输出一个 JSON 对象：\n"
@@ -271,18 +283,34 @@ class PlayLlmMixin:
     ) -> DmAdjudicationResult:
         """DM 阶段 1：判断行动是否需要检定；战斗中则输出按先攻逐条结算的动作清单。"""
         in_combat = bool(campaign.world_state.combat and campaign.world_state.combat.active)
+        is_freeform = campaign.rule_system == RuleSystem.FREEFORM
         dnd_xp_rule = (
             "- 【D&D 里程碑经验与等级平衡】仅当小队通过解谜、智取避战、完成阶段目标或精彩角色扮演推进主线时，可在 state_patch.xp_delta 填入 15~80 的全队里程碑经验值（常规小互动填 0；战斗击杀经验已由引擎自动核算，严禁重复发放）；若小队已升至 Lv.3+，遇敌可按当前等级适度微调敌方 HP/AC 保持战斗张力。\n"
             if campaign.rule_system == RuleSystem.DND5E_LITE
             else ""
         )
         dnd_xp_field = ' "xp_delta": 0,' if campaign.rule_system == RuleSystem.DND5E_LITE else ""
+        combat_ability_rule = (
+            "- 【自由轻规则特质战斗】当前为 2d6 通用叙事轻规则，不设固定主动技能栏，ability_name 请始终留空；请直接依据角色卡的核心特质（traits）、4 维属性、随身道具与玩家创意行动规划 combat_actions（可自由选用 attack / aoe / heal / buff / debuff / defend / escape / check，并贴合轻量 1d3~1d4 伤害曲线，由引擎 2d6 掷骰权威裁决）。\n"
+            if is_freeform
+            else "- 【职业主动技能优先与防越权铁律】角色卡的 abilities 字段列出了每位成员当前已解锁的招牌主动技与高阶觉醒技（含伤害/群攻/治疗/增益/控场/护盾）。当小队行动提及或使用某个已解锁技能时，务必在 combat_actions 中精确填写 ability_name（以及对应的 action_type），引擎将权威校验冷却、扣蓝并结算伤害/治疗/增益/控场状态；**严禁为角色编造 abilities 之外的技能名，也不得在未施放主动技且未消耗背包物品时凭空赋予 aoe 群攻、群体治疗、buff/debuff 或异常状态**，若玩家口胡未习得的招式请一律按常规普通攻击或战术检定处理！\n"
+        )
+        combat_ability_field_hint = (
+            '      "ability_name": "",\n'
+            if is_freeform
+            else '      "ability_name": "若释放角色卡 abilities 中的主动技能，填其精确名称，否则留空",\n'
+        )
+        explore_boundary_rule = (
+            "- 【世界观与能力边界】当前为 2d6 自由叙事轻规则，不设固定主动技能栏；请立足角色卡核心特质（traits）、4 维属性、背包道具与本模组世界观裁定行动可行性，若玩家口胡明显违背世界观的超模超自然能力，请自然否决或提高检定难度，不白给超模效果。\n"
+            if is_freeform
+            else "- 【能力边界铁律】角色严禁凭空施放角色卡 abilities、背包物品或已知线索中未习得的技能、法术或超自然能力；若玩家试图诱导使用未掌握的技能，请让其自然落空或改为基于现有属性的普通尝试（必要时提高难度检定），绝不顺着口胡白给强力效果。\n"
+        )
         if in_combat:
             system_prompt = (
                 "你是严谨、节奏紧凑、守规矩的 TRPG 守秘人（DM）。当前正处于【半战术先攻战斗轮】！\n"
                 "【铁律】你绝对不可以自己编造骰子点数、命中结果或伤害数值！所有敌我攻防与急救都必须交给引擎按先攻顺位真随机掷骰。\n"
                 "- 请为本回合参与出手的【主角、各主动配合的随行队友】以及【每个存活敌人】各自规划一条 combat_actions 规格；\n"
-                "- 【职业主动技能优先与防越权铁律】角色卡的 abilities 字段列出了每位成员当前已解锁的招牌主动技与高阶觉醒技（含伤害/群攻/治疗/增益/控场/护盾）。当小队行动提及或使用某个已解锁技能时，务必在 combat_actions 中精确填写 ability_name（以及对应的 action_type），引擎将权威校验冷却、扣蓝并结算伤害/治疗/增益/控场状态；**严禁为角色编造 abilities 之外的技能名，也不得在未施放主动技且未消耗背包物品时凭空赋予 aoe 群攻、群体治疗、buff/debuff 或异常状态**，若玩家口胡未习得的招式请一律按常规普通攻击或战术检定处理！\n"
+                f"{combat_ability_rule}"
                 "- 如果主角或队友处于濒死倒地，队友可用 action_type='heal' 发起急救/治疗抢救；想要给全队/队友上增益或稳理智可用 action_type='buff'；控场削弱敌人可用 action_type='debuff'；群体打击用 action_type='aoe'；扛伤掩护用 action_type='defend'；脱战用 action_type='escape'；\n"
                 "- 只有当双方和平停战/剧情直接脱离战斗无需掷骰时，才设 need_check=false 且 state_patch.end_combat=true。\n"
                 "严格只输出一个 JSON 对象：\n"
@@ -293,7 +321,7 @@ class PlayLlmMixin:
                 '      "actor_name": "精确角色名或敌人名",\n'
                 '      "side": "ally 或 enemy",\n'
                 '      "action_type": "attack / aoe / heal / buff / debuff / defend / escape / check",\n'
-                '      "ability_name": "若释放角色卡 abilities 中的主动技能，填其精确名称，否则留空",\n'
+                f"{combat_ability_field_hint}"
                 '      "target_name": "目标敌人名或目标队友/主角名",\n'
                 '      "skill_or_stat": "攻击/施法/急救所用技能或属性精确名（敌方留空即可）",\n'
                 '      "difficulty": "regular/hard/easy",\n'
@@ -321,7 +349,7 @@ class PlayLlmMixin:
                 "- 【探索多人并发检定】若主角与多名随行队友本回合分头执行各自的风险行动（如一人撬锁、一人侦查），可返回 check_requests 列表（最多 4 条），引擎会为每人分别真随机掷骰！\n"
                 "- 【遇敌开战机制】如果本回合遭遇敌对生物/反派突袭或小队主动发起战斗，请在 state_patch.start_combat（或顶层 start_combat）填入结构化敌人列表，系统会自动掷先攻并进入半战术战斗面板！\n"
                 "  start_combat 格式：{\"summary\": \"遭遇简述\", \"enemies\": [{\"name\": \"敌人名\", \"hp\": 16, \"ac\": 13, \"attack_bonus\": 4, \"damage_expr\": \"1d6+2\", \"aoe_name\": \"可选范围技\", \"aoe_damage_expr\": \"\", \"intent\": \"下轮意图\"}]}（敌人最多 4~6 个，按小队人数动态平衡难度）。\n"
-                "- 【能力边界铁律】角色严禁凭空施放角色卡 abilities、背包物品或已知线索中未习得的技能、法术或超自然能力；若玩家试图诱导使用未掌握的技能，请让其自然落空或改为基于现有属性的普通尝试（必要时提高难度检定），绝不顺着口胡白给强力效果。\n"
+                f"{explore_boundary_rule}"
                 "- 【队友自主意志铁律】每位随行队友都拥有独立性格、弱点与自保本能；若托管中的队友被要求去明显送死、无意义趟雷或严重违背其性格，DM 应让该队友自主拒绝、反吐槽或提出稳妥替代方案，绝不机械服从送人头。\n"
                 "- 【合规叙事护栏】若本回合行动描述中混杂明显越界、低俗或敏感挑唆，请自动以温和克制的奇幻/悬疑笔法淡化转译或自然偏转，保持合规且沉浸的跑团叙事。\n"
                 f"{dnd_xp_rule}"
@@ -507,18 +535,30 @@ class PlayLlmMixin:
                 "- 若本回合触发新遭遇战（敌对怪物现身/埋伏开打），可在 state_patch.start_combat 填入结构化敌方列表以展开先攻面板。\n"
             )
 
+        is_freeform = campaign.rule_system == RuleSystem.FREEFORM
         dnd_xp_rule = (
             "- 【D&D 里程碑经验奖励】仅当本回合完成关键解谜、智取危机或重大剧情突破时，可在 state_patch.xp_delta 填入 15~80 的全队里程碑 XP（常规回合填 0；战斗胜利与检定/线索 XP 已由引擎自动结算，严禁重复发放）。\n"
             if campaign.rule_system == RuleSystem.DND5E_LITE
             else ""
         )
         dnd_xp_field = ' "xp_delta": 0,' if campaign.rule_system == RuleSystem.DND5E_LITE else ""
+        learn_ability_rule = (
+            ""
+            if is_freeform
+            else "- 【局内学习新技能】仅当主角或队友在剧情中真正解开秘门传承、获得 NPC 传授或研读秘典/魔导书习得新法术或招式时，可在 state_patch.grant_abilities（或对应队友的 companion_patches.*.grant_abilities）填入技能名（如 \"蕾娜菈的满月\"）或结构化技能对象（含 name/kind/mp_cost/cooldown/skill_or_stat/damage_expr/apply_condition/target_scope/description），引擎会自动按规则数值标准校验并写入技能栏（单人最多新学 2 个，严禁无故白送）。\n"
+        )
+        grant_ability_field = "" if is_freeform else '    "grant_abilities": [],\n'
+        comp_patch_schema = (
+            '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
+            if is_freeform
+            else '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": [], "grant_abilities": []}},\n'
+        )
         system_prompt = (
             "你是严谨且富有画面感的 TRPG 守秘人（DM）。\n"
             f"{combat_rule}"
             f"{dnd_xp_rule}"
             "- 若本回合有随行队友参与行动、受伤、获得物品或有【候补待合流/申请离队队友】，请在 narration 中生动演绎并在 companion_patches 中同步更新对应队友状态！\n"
-            "- 【局内学习新技能】仅当主角或队友在剧情中真正解开秘门传承、获得 NPC 传授或研读秘典/魔导书习得新法术或招式时，可在 state_patch.grant_abilities（或对应队友的 companion_patches.*.grant_abilities）填入技能名（如 \"蕾娜菈的满月\"）或结构化技能对象（含 name/kind/mp_cost/cooldown/skill_or_stat/damage_expr/apply_condition/target_scope/description），引擎会自动按规则数值标准校验并写入技能栏（单人最多新学 2 个，严禁无故白送）。\n"
+            f"{learn_ability_rule}"
             "- 尊重每位随行队友的独立性格与自保本能，不要让未发言的托管队友无脑送死或违背自身人设。\n"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
@@ -528,10 +568,10 @@ class PlayLlmMixin:
             '    "add_items": [], "remove_items": [],\n'
             '    "add_conditions": [], "remove_conditions": [],\n'
             '    "add_clues": [],\n'
-            '    "grant_abilities": [],\n'
+            f"{grant_ability_field}"
             '    "scene_title": null, "scene_location": null, "time_label": null,\n'
             '    "npc_updates": {},\n'
-            '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": [], "grant_abilities": []}},\n'
+            f"{comp_patch_schema}"
             '    "start_combat": null, "end_combat": false, "enemy_hp_deltas": {},\n'
             '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
             '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'

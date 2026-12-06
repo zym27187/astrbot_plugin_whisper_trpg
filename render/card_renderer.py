@@ -730,7 +730,8 @@ class CharacterCardRenderer(ManualRendererMixin):
             outline=theme.border,
             width=1,
         )
-        draw.text((pad + 24, y + 16), "主动技能、行囊与状态", fill=theme.accent, font=f_section)
+        tags_section_title = "主动技能、行囊与状态" if ability_pills else "行囊、特质与状态"
+        draw.text((pad + 24, y + 16), tags_section_title, fill=theme.accent, font=f_section)
         ty = y + 54
         if ability_pills:
             draw.text((pad + 24, ty), "职业主动技（发 /trpg 技能 查详情 · /w 用 <技能名> 释放）", fill=theme.text_secondary, font=f_small)

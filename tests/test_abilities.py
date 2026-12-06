@@ -9,13 +9,13 @@ from pathlib import Path
 from astrbot_plugin_whisper_trpg.core.abilities import (
     _COC_ABILITY_POOLS,
     _DND_ABILITY_POOLS,
-    _FREEFORM_ABILITY_POOLS,
     check_and_unlock_advanced_abilities,
     clear_combat_temp_buffs,
     ensure_character_abilities,
     extract_ability_cast_from_text,
     find_character_ability,
     format_abilities_for_prompt,
+    rule_supports_abilities,
 )
 from astrbot_plugin_whisper_trpg.core.dice import initialize_combat_state, resolve_combat_round
 from astrbot_plugin_whisper_trpg.core.models import (
@@ -39,15 +39,13 @@ from .helpers import FakeLlmBackend, FakeMessenger
 
 
 def test_all_builtin_and_custom_occupations_have_signature_support_and_advanced_abilities() -> None:
-    """全部内置 33 职业及自定义职业雅称均须具备：2 初始招牌技（含至少 1 辅助/治疗/控场/护盾）+ 1 未解锁高阶技。"""
+    """D&D 5e 与 CoC 7e 全部内置 25 职业及自定义职业雅称均须具备：2 初始招牌技（含至少 1 辅助/治疗/控场/护盾）+ 1 未解锁高阶技。"""
     cases: list[tuple[RuleSystem, str]] = [
         *((RuleSystem.DND5E_LITE, occ) for occ in _DND_ABILITY_POOLS),
         *((RuleSystem.COC7_LITE, occ) for occ in _COC_ABILITY_POOLS),
-        *((RuleSystem.FREEFORM, occ) for occ in _FREEFORM_ABILITY_POOLS),
         (RuleSystem.DND5E_LITE, "星语学徒"),
         (RuleSystem.DND5E_LITE, "圣殿骑士"),
         (RuleSystem.COC7_LITE, "街头法医"),
-        (RuleSystem.FREEFORM, "时空邮差"),
     ]
     for rs, occ in cases:
         sheet = generate_random_character("g_all", rs, occupation_hint=occ)
@@ -335,6 +333,7 @@ def test_orchestrator_abilities_query_and_active_cast_flow(tmp_path: Path) -> No
     asyncio.run(_run())
 
 
+
 def test_prompt_slim_and_combat_guardrails(tmp_path: Path, monkeypatch) -> None:
     """验证 Prompt 紧凑瘦身、战后临时增益清理、战斗轮技能兜底绑定及防 DM 阶段 2 双重扣血。"""
     monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: 15 if sides == 20 else 3)
@@ -485,6 +484,7 @@ def test_prompt_slim_and_combat_guardrails(tmp_path: Path, monkeypatch) -> None:
     asyncio.run(_run())
 
 
+
 def test_occupation_stats_balance_custom_sanitization_and_buff_differentiation(
     monkeypatch,
 ) -> None:
@@ -549,13 +549,13 @@ def test_occupation_stats_balance_custom_sanitization_and_buff_differentiation(
     assert custom_coc.skills["摄影"] == 60
     assert custom_coc.skills["古拉丁语"] == 55
 
-    # 4) Freeform 模板差异化 4 维属性（总和=3，匹配职业定位与检定项）
+    # 4) Freeform 模板差异化 4 维属性（总和=3，不装配预设主动技能）
     host = generate_random_character("g_bal", RuleSystem.FREEFORM, occupation_hint="怪谈电台主播")
     shop = generate_random_character("g_bal", RuleSystem.FREEFORM, occupation_hint="古旧书店店主")
     assert sum(host.attributes.values()) == 3 and host.attributes["口才"] == 2
     assert sum(shop.attributes.values()) == 3 and shop.attributes["洞察"] == 2 and shop.attributes["体魄"] == 0
-    shop_sig = find_character_ability(shop, "精装大典砸击")
-    assert shop_sig is not None and shop_sig.skill_or_stat == "洞察"
+    assert host.abilities == [] and shop.abilities == []
+    assert find_character_ability(shop, "精装大典砸击") is None
 
     # 5) Buff 差异化（加速增伤、护佑减伤、专注精准）、D&D 裸属性技能 +2 熟练、守护光环回血
     monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: 12 if sides == 20 else 3)
@@ -703,6 +703,7 @@ def test_unknown_ability_cast_guardrails_in_whisper_and_combat(
 
     asyncio.run(_run())
 
+
     # 4) 战斗引擎硬限权：假 ability_name / 假消耗品 / 无技能白嫖 AOE 与 Buff 均被降级拦截
     monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: 15 if sides == 20 else 3)
     warrior.name = "铁壁"
@@ -783,11 +784,10 @@ def test_ability_numeric_standards_and_runtime_learning() -> None:
     from astrbot_plugin_whisper_trpg.core.models import CharacterAbility, StatePatch, WorldState
     from astrbot_plugin_whisper_trpg.core.rules import apply_state_patch
 
-    # 1) 内置 33 职业 99 个技能与全部预设可学习技能均应 100% 符合代码级数值标准（无被篡改）
+    # 1) D&D 5e 与 CoC 7e 全部 25 职业 75 个技能与预设可学习技能均应 100% 符合代码级数值标准（无被篡改）
     for rs, pools in (
         (RuleSystem.DND5E_LITE, _DND_ABILITY_POOLS),
         (RuleSystem.COC7_LITE, _COC_ABILITY_POOLS),
-        (RuleSystem.FREEFORM, _FREEFORM_ABILITY_POOLS),
     ):
         for occ, ab_tuple in pools.items():
             for ab in ab_tuple:
@@ -1125,4 +1125,130 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
         await orch.shutdown()
 
     asyncio.run(_run())
+
+
+def test_freeform_abilities_removed_and_narrative_combat_unblocked(monkeypatch) -> None:
+    """Freeform 规则彻底移除主动技能机制：不装配预设技、自动清理旧档、不拦截自由行动、战斗支持特质辅助/控场。"""
+    from astrbot_plugin_whisper_trpg.core.abilities import (
+        detect_unknown_ability_cast,
+        format_abilities_sheet_text,
+        learn_character_ability,
+    )
+    from astrbot_plugin_whisper_trpg.core.models import CharacterAbility, StatePatch, WorldState
+    from astrbot_plugin_whisper_trpg.core.rules import (
+        apply_state_patch,
+        format_character_text,
+        sanitize_custom_character,
+    )
+
+    assert rule_supports_abilities(RuleSystem.FREEFORM) is False
+    assert rule_supports_abilities(RuleSystem.DND5E_LITE) is True
+    assert rule_supports_abilities(RuleSystem.COC7_LITE) is True
+
+    # 1) 随机与定制 Freeform 角色均不装配主动技能（适配武侠/科幻等任意题材自定义属性）
+    free_rand = generate_random_character("g_free", RuleSystem.FREEFORM, occupation_hint="时空邮差")
+    assert free_rand.abilities == []
+    assert format_abilities_for_prompt(free_rand) == []
+    assert "主动技：" not in format_character_text(free_rand)
+
+    free_custom = sanitize_custom_character(
+        "g_free",
+        RuleSystem.FREEFORM,
+        {
+            "name": "陆小凤",
+            "occupation": "江湖游侠",
+            "attributes": {"内力": 2, "轻功": 1, "洞察": 0, "侠义": 0},
+            "traits": ["灵犀一指", "踏雪无痕", "逢凶化吉"],
+            "inventory": ["酒葫芦", "银针"],
+        },
+    )
+    assert free_custom.abilities == []
+    assert "内力" in free_custom.attributes
+
+    # 2) 旧存档残留的 Freeform 主动技会被自动清理，且不触发觉醒与授技
+    free_custom.abilities = [
+        CharacterAbility(name="旧版残留技", kind="attack", mp_cost=1, cooldown=1, unlocked=True)
+    ]
+    assert ensure_character_abilities(free_custom) is True
+    assert free_custom.abilities == []
+    assert ensure_character_abilities(free_custom) is False
+
+    free_custom.growth_points = 6
+    assert check_and_unlock_advanced_abilities(free_custom, event_type="combat_critical") == []
+    assert learn_character_ability(free_custom, "破局灵光") == (False, "")
+    patch = StatePatch.from_dict({"grant_abilities": ["破局灵光"]})
+    apply_state_patch(free_custom, WorldState(), patch)
+    assert free_custom.abilities == []
+
+    # 3) Freeform 自由行动永不被未知技能拦截，且技能查询返回自由特质档案说明
+    assert detect_unknown_ability_cast(free_custom, "释放 独孤九剑 逼退黑衣人") is None
+    assert detect_unknown_ability_cast(free_custom, "用 灵气护体 挡住飞镖") is None
+    assert extract_ability_cast_from_text(free_custom, "用 灵犀一指 夹住暗器")[0] is None
+    sheet_txt = format_abilities_sheet_text(free_custom)
+    assert "自由叙事轻规则档案" in sheet_txt
+    assert "灵犀一指" in sheet_txt and "酒葫芦" in sheet_txt
+
+    # 4) Freeform 战斗中：不因无主动技降级 buff/debuff/aoe，支持自定义属性兜底，并守住禁全体硬控底线
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: 5 if sides == 6 else 2)
+    combat = initialize_combat_state(
+        {
+            "summary": "茶楼遭遇黑衣刺客",
+            "enemies": [
+                {"name": "刺客甲", "hp": 8, "ac": 10, "attack_bonus": 1, "damage_expr": "1d3"},
+                {"name": "刺客乙", "hp": 8, "ac": 10, "attack_bonus": 1, "damage_expr": "1d3"},
+            ],
+        },
+        rule_system=RuleSystem.FREEFORM,
+        character=free_custom,
+    )
+    assert combat is not None
+    combat.initiative_order = [
+        {"name": "陆小凤", "side": "ally", "initiative": 20},
+        {"name": "刺客甲", "side": "enemy", "initiative": 5},
+        {"name": "刺客乙", "side": "enemy", "initiative": 4},
+    ]
+
+    # 即使 DM 误填 ability_name，也不会报“未习得技能”；buff 通过 2d6 检定生效
+    r_buff = resolve_combat_round(
+        rule_system=RuleSystem.FREEFORM,
+        combat=combat,
+        character=free_custom,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(
+                actor_name="陆小凤",
+                side="ally",
+                action_type="buff",
+                ability_name="长啸提气",
+                apply_condition="鼓舞",
+                target_scope="self",
+                reason="提聚内力稳住架势",
+            )
+        ],
+    )
+    assert "鼓舞" in free_custom.conditions
+    assert not any("未习得技能" in line or "未施放对应辅助" in line for line in r_buff.log_lines)
+
+    # 群体控场允许生效，但全体硬控[眩晕]仍被自动降级为软控[致盲]（随后同轮敌方出手时消耗生效）
+    r_debuff = resolve_combat_round(
+        rule_system=RuleSystem.FREEFORM,
+        combat=combat,
+        character=free_custom,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(
+                actor_name="陆小凤",
+                side="ally",
+                action_type="debuff",
+                apply_condition="眩晕",
+                target_scope="all_enemies",
+                reason="掀翻茶桌泼洒热茶扰乱刺客视线",
+            )
+        ],
+    )
+    assert any("刺客甲 陷入[致盲]" in c for c in r_debuff.changes)
+    assert any("刺客乙 陷入[致盲]" in c for c in r_debuff.changes)
+    assert not any("眩晕" in c for c in r_debuff.changes)
+    assert not any("未施放对应辅助" in line for line in r_debuff.log_lines)
+
 

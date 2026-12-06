@@ -16,6 +16,7 @@ from ..core.abilities import (
     extract_ability_cast_from_text,
     find_character_ability,
     reset_ability_cooldowns,
+    rule_supports_abilities,
     tick_ability_cooldowns,
 )
 from ..core.dice import (
@@ -174,7 +175,7 @@ class TurnMixin:
                 else await self._storage.get_character_by_id(campaign.character_id)
             )
             cast_banner = ""
-            if caster_char is not None:
+            if caster_char is not None and rule_supports_abilities(caster_char.rule_system):
                 ensure_character_abilities(caster_char)
                 matched_ab, is_explicit_cast, cast_tail = extract_ability_cast_from_text(
                     caster_char, expanded
@@ -607,7 +608,11 @@ class TurnMixin:
                             if w.is_companion
                             else character
                         )
-                        if caster is None or caster.hp <= 0:
+                        if (
+                            caster is None
+                            or caster.hp <= 0
+                            or not rule_supports_abilities(caster.rule_system)
+                        ):
                             continue
                         ab = find_character_ability(caster, ab_name, include_locked=False)
                         if (

@@ -893,7 +893,7 @@ _FREEFORM_ARCHETYPES: dict[str, tuple[list[str], list[str], list[str]]] = {
     ),
 }
 
-# Freeform 各模板专属 4 维属性（总和均为 +3，贴合人设与职业主动技检定项）
+# Freeform 各模板专属 4 维属性（总和均为 +3，贴合人设与 2d6 自由叙事检定）
 _FREEFORM_ATTRIBUTES: dict[str, dict[str, int]] = {
     "倒霉夜班便利店员": {"体魄": 1, "机敏": 1, "洞察": 1, "口才": 0},
     "废土拾荒技师": {"体魄": 1, "机敏": 0, "洞察": 2, "口才": 0},
@@ -1163,7 +1163,6 @@ def generate_random_character(
         inventory=list(items),
         reroll_count=reroll_count,
     )
-    assign_class_abilities(sheet, overwrite=True)
     return sheet
 
 

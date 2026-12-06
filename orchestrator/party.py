@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import logging
 
-from ..core.abilities import ensure_character_abilities, format_abilities_sheet_text
+from ..core.abilities import (
+    ensure_character_abilities,
+    format_abilities_sheet_text,
+    rule_supports_abilities,
+)
 from ..core.models import (
     CampaignPhase,
     CharacterRole,
@@ -360,10 +364,15 @@ class PartyMixin:
                 )
             if ensure_character_abilities(comp):
                 await self._storage.save_character(comp)
+            sender_lbl = (
+                f"⚡ 技能栏 · {comp.name}"
+                if rule_supports_abilities(comp.rule_system)
+                else f"🎲 自由特质 · {comp.name}"
+            )
             return ReplyPayload(
                 segments=[
                     ForwardSegment(
-                        sender=f"⚡ 技能栏 · {comp.name}",
+                        sender=sender_lbl,
                         text=format_abilities_sheet_text(comp),
                     )
                 ]
@@ -377,10 +386,15 @@ class PartyMixin:
                 )
             if ensure_character_abilities(protag):
                 await self._storage.save_character(protag)
+            sender_lbl = (
+                f"⚡ 主角技能栏 · {protag.name}"
+                if rule_supports_abilities(protag.rule_system)
+                else f"🎲 主角自由特质 · {protag.name}"
+            )
             return ReplyPayload(
                 segments=[
                     ForwardSegment(
-                        sender=f"⚡ 主角技能栏 · {protag.name}",
+                        sender=sender_lbl,
                         text=format_abilities_sheet_text(protag),
                     )
                 ]
@@ -405,10 +419,15 @@ class PartyMixin:
             if matched is not None:
                 if ensure_character_abilities(matched):
                     await self._storage.save_character(matched)
+                sender_lbl = (
+                    f"⚡ 技能栏 · {matched.name}"
+                    if rule_supports_abilities(matched.rule_system)
+                    else f"🎲 自由特质 · {matched.name}"
+                )
                 return ReplyPayload(
                     segments=[
                         ForwardSegment(
-                            sender=f"⚡ 技能栏 · {matched.name}",
+                            sender=sender_lbl,
                             text=format_abilities_sheet_text(matched),
                         )
                     ]
@@ -425,18 +444,28 @@ class PartyMixin:
         if self_comp is not None:
             if ensure_character_abilities(self_comp):
                 await self._storage.save_character(self_comp)
+            sender_lbl = (
+                f"⚡ 我的队友技能栏 · {self_comp.name}"
+                if rule_supports_abilities(self_comp.rule_system)
+                else f"🎲 我的队友特质 · {self_comp.name}"
+            )
             segments.append(
                 ForwardSegment(
-                    sender=f"⚡ 我的队友技能栏 · {self_comp.name}",
+                    sender=sender_lbl,
                     text=format_abilities_sheet_text(self_comp),
                 )
             )
         if protag is not None:
             if ensure_character_abilities(protag):
                 await self._storage.save_character(protag)
+            sender_lbl = (
+                f"👑 主角技能栏 · {protag.name}"
+                if rule_supports_abilities(protag.rule_system)
+                else f"🎲 主角自由特质 · {protag.name}"
+            )
             segments.append(
                 ForwardSegment(
-                    sender=f"👑 主角技能栏 · {protag.name}",
+                    sender=sender_lbl,
                     text=format_abilities_sheet_text(protag),
                 )
             )

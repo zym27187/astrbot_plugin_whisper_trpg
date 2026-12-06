@@ -839,9 +839,30 @@ def resolve_combat_round(
         ensure_character_abilities,
         find_character_ability,
         reset_ability_cooldowns,
+        rule_supports_abilities,
         tick_ability_cooldowns,
     )
     from .rules import consume_inventory_item
+
+    def _default_combat_stat(actor_ch: CharacterSheet, mode: str) -> str:
+        """为未显式指定 skill_or_stat 的战斗动作选择贴合规则与角色卡的默认属性/技能。"""
+        if rule_system == RuleSystem.FREEFORM:
+            preferred = (
+                ("洞察", "口才", "机敏", "体魄")
+                if mode in ("heal", "buff", "debuff")
+                else ("机敏", "体魄", "洞察", "口才")
+            )
+            for key in preferred:
+                if key in actor_ch.attributes:
+                    return key
+            if actor_ch.attributes:
+                return max(actor_ch.attributes.items(), key=lambda kv: kv[1])[0]
+            return preferred[0]
+        if mode == "heal":
+            return "医药" if rule_system == RuleSystem.DND5E_LITE else "急救"
+        if mode == "debuff":
+            return "察觉" if rule_system == RuleSystem.DND5E_LITE else "心理学"
+        return "力量" if rule_system == RuleSystem.DND5E_LITE else "格斗"
 
     allies = [character, *(companions or [])]
     for ally in allies:
@@ -964,35 +985,38 @@ def resolve_combat_round(
                 continue
 
             step_no += 1
-            # 1) 匹配并权威校验职业主动技能
+            supports_abilities = rule_supports_abilities(actor.rule_system)
+            # 1) 匹配并权威校验职业主动技能（Freeform 自由叙事轻规则不设固定主动技能栏）
             matched_ability = None
-            if spec.ability_name:
-                matched_ability = find_character_ability(
-                    actor, spec.ability_name, include_locked=True
-                )
-            elif spec.reason:
-                # 兼容 DM 将主动技能名写在 reason 中但漏填 ability_name 的情况
-                for cand in sorted(actor.abilities, key=lambda x: len(x.name), reverse=True):
-                    if cand.name in spec.reason:
-                        matched_ability = cand
-                        break
+            if supports_abilities:
+                if spec.ability_name:
+                    matched_ability = find_character_ability(
+                        actor, spec.ability_name, include_locked=True
+                    )
+                elif spec.reason:
+                    # 兼容 DM 将主动技能名写在 reason 中但漏填 ability_name 的情况
+                    for cand in sorted(actor.abilities, key=lambda x: len(x.name), reverse=True):
+                        if cand.name in spec.reason:
+                            matched_ability = cand
+                            break
 
             active_ability = None
             ability_block_reason = ""
-            if matched_ability is not None:
-                if not matched_ability.unlocked:
-                    ability_block_reason = (
-                        f"🔒【{matched_ability.name}】尚未觉醒解锁（{matched_ability.unlock_hint or '需满足成长条件'}）"
-                    )
-                elif matched_ability.cd_left > 0:
-                    ability_block_reason = (
-                        f"⏳【{matched_ability.name}】冷却中（剩 {matched_ability.cd_left} 轮）"
-                    )
-                else:
-                    active_ability = matched_ability
-            elif spec.ability_name:
-                # 防止 DM 被玩家口胡诱导填入角色卡上根本不存在的技能名
-                ability_block_reason = f"🚫 未习得技能【{spec.ability_name}】"
+            if supports_abilities:
+                if matched_ability is not None:
+                    if not matched_ability.unlocked:
+                        ability_block_reason = (
+                            f"🔒【{matched_ability.name}】尚未觉醒解锁（{matched_ability.unlock_hint or '需满足成长条件'}）"
+                        )
+                    elif matched_ability.cd_left > 0:
+                        ability_block_reason = (
+                            f"⏳【{matched_ability.name}】冷却中（剩 {matched_ability.cd_left} 轮）"
+                        )
+                    else:
+                        active_ability = matched_ability
+                elif spec.ability_name:
+                    # 防止 DM 被玩家口胡诱导填入角色卡上根本不存在的技能名
+                    ability_block_reason = f"🚫 未习得技能【{spec.ability_name}】"
 
             eff_action_type = spec.action_type
             eff_mp_cost = spec.mp_cost
@@ -1040,6 +1064,18 @@ def resolve_combat_round(
                 eff_scope = ""
                 if eff_action_type in ("aoe", "buff", "debuff", "heal"):
                     eff_action_type = "attack"
+            elif not supports_abilities:
+                # Freeform 自由叙事轻规则：允许按角色特质与创意执行辅助/控场/范围动作，仅守住防超模底线
+                if (
+                    eff_scope == "all_enemies"
+                    and eff_cond
+                    and any(k in eff_cond for k in ("眩晕", "麻痹", "冰冻"))
+                ):
+                    eff_cond = "致盲"
+                if eff_action_type == "aoe" and not eff_damage_expr:
+                    eff_damage_expr = "1d3"
+                if eff_action_type == "heal" and eff_scope == "all_allies" and not has_consumable:
+                    eff_scope = "ally"
             elif active_ability is None and not has_consumable:
                 if eff_action_type == "aoe":
                     outcome.log_lines.append(
@@ -1097,7 +1133,7 @@ def resolve_combat_round(
                     )
                     continue
                 aoe_results: list[str] = []
-                eff_skill_key = eff_skill or ("力量" if rule_system == RuleSystem.DND5E_LITE else "格斗")
+                eff_skill_key = eff_skill or _default_combat_stat(actor, "attack")
                 prof_mod = _ability_prof_bonus(actor, active_ability is not None and res_ok, eff_skill_key)
                 haste_bonus = _haste_damage_bonus(actor)
                 for target_enemy in living_enemies:
@@ -1160,7 +1196,7 @@ def resolve_combat_round(
                 eff_dc = spec.dc
                 if rule_system == RuleSystem.DND5E_LITE and eff_dc is None:
                     eff_dc = target_enemy.ac
-                eff_skill_key = eff_skill or ("力量" if rule_system == RuleSystem.DND5E_LITE else "格斗")
+                eff_skill_key = eff_skill or _default_combat_stat(actor, "attack")
                 prof_mod = _ability_prof_bonus(actor, active_ability is not None and res_ok, eff_skill_key)
                 haste_bonus = _haste_damage_bonus(actor)
                 req = CheckRequest(
@@ -1277,7 +1313,7 @@ def resolve_combat_round(
                         )
                     else:
                         req = CheckRequest(
-                            skill_or_stat=eff_skill or ("医药" if rule_system == RuleSystem.DND5E_LITE else "急救"),
+                            skill_or_stat=eff_skill or _default_combat_stat(actor, "heal"),
                             difficulty=spec.difficulty,
                             dc=spec.dc or (11 if rule_system == RuleSystem.DND5E_LITE else None),
                             modifier=spec.modifier,
@@ -1314,6 +1350,28 @@ def resolve_combat_round(
                             )
 
             elif eff_action_type == "buff":
+                if not supports_abilities and not has_consumable:
+                    # Freeform 无固定主动技与冷却限制，辅助支援通过 2d6 轻检定决定是否鼓舞成功
+                    buff_req = CheckRequest(
+                        skill_or_stat=eff_skill or _default_combat_stat(actor, "buff"),
+                        difficulty=spec.difficulty,
+                        modifier=spec.modifier,
+                        bonus_penalty=spec.bonus_penalty,
+                        reason=spec.reason or "战术鼓舞支援",
+                        actor_name=actor.name,
+                        assist_by=spec.assist_by,
+                    )
+                    buff_res = perform_check(actor, buff_req)
+                    _record_crit(actor, buff_res)
+                    if outcome.primary_dice_result is None or actor.name == character.name:
+                        outcome.primary_dice_result = buff_res
+                    if not _is_hit_outcome(buff_res.outcome):
+                        outcome.log_lines.append(
+                            f"{step_no}. [先攻 {init_val}] ✨ {actor.name}{assist_tag} 辅助支援｜{buff_res.detail}｜节奏受阻未能奏效"
+                        )
+                        continue
+                    if eff_scope == "all_allies" and buff_res.outcome == CheckOutcome.PARTIAL_SUCCESS:
+                        eff_scope = "ally"
                 if eff_scope == "all_allies":
                     buff_targets = [a for a in allies if a.hp > 0]
                 elif eff_scope == "self":
@@ -1370,7 +1428,7 @@ def resolve_combat_round(
                 )
                 debuff_cond = eff_cond or "虚弱"
                 debuff_parts: list[str] = []
-                eff_skill_key = eff_skill or ("察觉" if rule_system == RuleSystem.DND5E_LITE else "心理学")
+                eff_skill_key = eff_skill or _default_combat_stat(actor, "debuff")
                 prof_mod = _ability_prof_bonus(actor, active_ability is not None and res_ok, eff_skill_key)
                 haste_bonus = _haste_damage_bonus(actor)
                 for target_enemy in debuff_targets:

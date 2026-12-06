@@ -24,6 +24,15 @@ _ADV_UNLOCK_HINT = (
 )
 
 
+def rule_supports_abilities(rule_system: RuleSystem) -> bool:
+    """判断指定规则体系是否启用职业招牌主动技能栏与高阶觉醒机制。
+
+    Freeform（2d6 通用叙事轻规则）跨题材适配度优先，不设固定主动技与冷却蓝耗限制，
+    直接通过核心特质（traits）、4 维属性与随身装备自由叙事结算。
+    """
+    return rule_system != RuleSystem.FREEFORM
+
+
 def _ab(
     name: str,
     *,
@@ -944,295 +953,6 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
     ),
 }
 
-
-# ------------------------------------------------------------------
-# Freeform（8 模板：轻量 2d6 数值，MP 上限 3，趣味实用兼备）
-# ------------------------------------------------------------------
-_FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
-    "倒霉夜班便利店员": (
-        _ab(
-            "热关东煮泼击",
-            kind="attack",
-            mp_cost=1,
-            cooldown=1,
-            skill_or_stat="机敏",
-            damage_expr="1d4+1",
-            apply_condition="灼烧",
-            target_scope="enemy",
-            description="抄起滚烫关东煮汤杯糊敌人一脸，附带持续烫伤。",
-        ),
-        _ab(
-            "能量饮料投喂",
-            kind="heal",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            damage_expr="1d3+1",
-            apply_condition="鼓舞",
-            target_scope="ally",
-            description="塞给队友一罐冰镇功能饮料回血提神，顺带挂上鼓舞。",
-        ),
-        _ab(
-            "临期品全弹倾泻",
-            kind="aoe",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="机敏",
-            damage_expr="1d4+2",
-            apply_condition="倒地",
-            target_scope="all_enemies",
-            description="推倒整排货架砸向敌群，砸伤全场并令敌人人仰马翻。",
-        ),
-    ),
-    "废土拾荒技师": (
-        _ab(
-            "电弧扳手重击",
-            kind="attack",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="体魄",
-            damage_expr="1d3+1",
-            apply_condition="眩晕",
-            target_scope="enemy",
-            description="通电大扳手迎头痛击，命中可短暂电晕目标。",
-        ),
-        _ab(
-            "临时铁板加固",
-            kind="defend",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            apply_condition="护佑",
-            target_scope="all_allies",
-            description="三秒焊出防爆掩体护住全队，本轮受击减伤并获护佑。",
-        ),
-        _ab(
-            "自制电磁脉冲",
-            kind="aoe",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="洞察",
-            damage_expr="1d4+1",
-            apply_condition="致盲",
-            target_scope="all_enemies",
-            description="引爆改装电容核心释放强光与电弧，灼伤并致盲周围全部敌人。",
-        ),
-    ),
-    "半吊子除灵学徒": (
-        _ab(
-            "歪扭破邪符",
-            kind="attack",
-            mp_cost=1,
-            cooldown=1,
-            skill_or_stat="洞察",
-            damage_expr="1d4+1",
-            apply_condition="灼烧",
-            target_scope="enemy",
-            description="画得歪歪扭扭却意外灵验的朱砂符，拍上去滋滋冒火。",
-        ),
-        _ab(
-            "清心铃安神",
-            kind="buff",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            apply_condition="祝福",
-            san_restore=1,
-            target_scope="all_allies",
-            description="摇响旧铜铃安抚全队心神，恢复精神并附上祝福。",
-        ),
-        _ab(
-            "误打误撞大结界",
-            kind="heal",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="洞察",
-            damage_expr="1d3+1",
-            apply_condition="护佑",
-            target_scope="all_allies",
-            description="念串词却意外召出金光大阵，治疗全队并赋予护佑。",
-        ),
-    ),
-    "落魄魔术师": (
-        _ab(
-            "飞牌切裂",
-            kind="attack",
-            mp_cost=1,
-            cooldown=1,
-            skill_or_stat="机敏",
-            damage_expr="1d4+1",
-            target_scope="enemy",
-            description="手腕一抖甩出锋利金属扑克，精准划伤目标。",
-        ),
-        _ab(
-            "白鸽障眼法",
-            kind="debuff",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="口才",
-            apply_condition="致盲",
-            target_scope="all_enemies",
-            description="帽子里轰然飞出漫天白鸽与彩烟，晃花全体敌人视线。",
-        ),
-        _ab(
-            "大变活人换位",
-            kind="defend",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="机敏",
-            apply_condition="加速",
-            target_scope="all_allies",
-            description="拉响黑布瞬间调换全队站位，完美避险并赋予全员加速。",
-        ),
-    ),
-    "古旧书店店主": (
-        _ab(
-            "精装大典砸击",
-            kind="attack",
-            mp_cost=1,
-            cooldown=1,
-            skill_or_stat="洞察",
-            damage_expr="1d4+1",
-            apply_condition="倒地",
-            target_scope="enemy",
-            description="看准破绽拎起精装辞典巧劲一砸，把知识拍进敌人脑壳并令其失衡。",
-        ),
-        _ab(
-            "旧闻掌故提点",
-            kind="buff",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            apply_condition="专注",
-            san_restore=1,
-            target_scope="ally",
-            description="一语点醒梦中人，帮队友恢复精神并进入专注状态。",
-        ),
-        _ab(
-            "禁书残页低吟",
-            kind="debuff",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="洞察",
-            damage_expr="1d3+1",
-            apply_condition="恐惧",
-            target_scope="all_enemies",
-            description="念出夹在书缝里的禁忌段落，令全场敌人心惊胆战。",
-        ),
-    ),
-    "怪谈电台主播": (
-        _ab(
-            "刺耳频段干扰",
-            kind="debuff",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="口才",
-            damage_expr="1d3+1",
-            apply_condition="眩晕",
-            target_scope="enemy",
-            description="把麦克风与收音机贴紧制造尖啸啸叫，震晕目标。",
-        ),
-        _ab(
-            "深夜电波稳心",
-            kind="buff",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="口才",
-            apply_condition="鼓舞",
-            san_restore=1,
-            target_scope="all_allies",
-            description="用标志性温柔播音腔安抚全员，回复精神并附加鼓舞。",
-        ),
-        _ab(
-            "全频道真相直播",
-            kind="buff",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="口才",
-            apply_condition="祝福",
-            san_restore=2,
-            target_scope="all_allies",
-            description="拉满发射功率点亮全队气场，集体回精神并获得祝福优势。",
-        ),
-    ),
-    "流浪厨师": (
-        _ab(
-            "滚烫颠勺猛击",
-            kind="attack",
-            mp_cost=1,
-            cooldown=1,
-            skill_or_stat="体魄",
-            damage_expr="1d4+1",
-            apply_condition="灼烧",
-            target_scope="enemy",
-            description="热油黑铁锅连颠带拍，打得敌人冒烟直跳。",
-        ),
-        _ab(
-            "秘制热汤回魂",
-            kind="heal",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            damage_expr="1d3+1",
-            apply_condition="再生",
-            target_scope="ally",
-            description="递出一碗香气扑鼻的暖胃热汤，立刻回血并持续再生。",
-        ),
-        _ab(
-            "满汉全席激励宴",
-            kind="heal",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="洞察",
-            damage_expr="1d3+1",
-            apply_condition="鼓舞",
-            target_scope="all_allies",
-            description="火线端出秘制能量大餐，全员回血且斗志昂扬。",
-        ),
-    ),
-    "失忆赏金猎人": (
-        _ab(
-            "本能双枪连击",
-            kind="attack",
-            mp_cost=1,
-            cooldown=1,
-            skill_or_stat="机敏",
-            damage_expr="1d4+1",
-            target_scope="enemy",
-            description="身体先于记忆拔枪连射，火力精准犀利。",
-        ),
-        _ab(
-            "冷峻火力掩护",
-            kind="defend",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="机敏",
-            apply_condition="护佑",
-            target_scope="all_allies",
-            description="精准点射封锁敌方冲锋路线，掩护全队减伤并获护佑。",
-        ),
-        _ab(
-            "记忆闪回处决",
-            kind="attack",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="机敏",
-            damage_expr="1d6+2",
-            apply_condition="流血",
-            target_scope="enemy",
-            description="尘封的顶尖杀手直觉瞬间苏醒，发动精准重创并附加流血。",
-        ),
-    ),
-}
-
 # ------------------------------------------------------------------
 # 局内可学习通用 / 模组秘传技能库（含《星夜庭》等内置模组剧情法术）
 # ------------------------------------------------------------------
@@ -1367,43 +1087,6 @@ _LEARNABLE_ABILITY_CATALOG: dict[RuleSystem, dict[str, CharacterAbility]] = {
             apply_condition="致盲",
             target_scope="all_enemies",
             description="抓住视野死角引爆强光晃盲视野内的敌群，为小队争取宝贵的脱身空间。",
-        ),
-    },
-    RuleSystem.FREEFORM: {
-        "破局灵光": _ab(
-            "破局灵光",
-            kind="attack",
-            tier="learned",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            damage_expr="1d4+1",
-            apply_condition="致盲",
-            target_scope="enemy",
-            description="看穿怪谈与对手的运作破绽顺势反击，打伤目标并扰乱其视线。",
-        ),
-        "稳心口诀": _ab(
-            "稳心口诀",
-            kind="buff",
-            tier="learned",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            apply_condition="专注",
-            san_restore=1,
-            target_scope="all_allies",
-            description="念出关键守则稳住全队心神，恢复精神并赋予专注状态。",
-        ),
-        "临时救急": _ab(
-            "临时救急",
-            kind="heal",
-            tier="learned",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            damage_expr="1d3+1",
-            target_scope="ally",
-            description="就地取材为伤员应急包扎，迅速恢复体力。",
         ),
     },
 }
@@ -1573,6 +1256,8 @@ def resolve_learnable_ability(
     spec: str | dict[str, Any],
 ) -> CharacterAbility | None:
     """将 DM 授予的技能名或结构化技能字典解析为符合数值标准的秘传主动技能。"""
+    if not rule_supports_abilities(rule_system):
+        return None
     catalog = _LEARNABLE_ABILITY_CATALOG.get(rule_system, {})
     if isinstance(spec, str):
         raw_name = spec.strip("《》【】[]「」 ")[:20]
@@ -1586,11 +1271,7 @@ def resolve_learnable_ability(
         pools = (
             _DND_ABILITY_POOLS
             if rule_system == RuleSystem.DND5E_LITE
-            else (
-                _COC_ABILITY_POOLS
-                if rule_system == RuleSystem.COC7_LITE
-                else _FREEFORM_ABILITY_POOLS
-            )
+            else _COC_ABILITY_POOLS
         )
         for pool in pools.values():
             for ab in pool:
@@ -1651,6 +1332,8 @@ def learn_character_ability(
     max_abilities: int = MAX_CHARACTER_ABILITIES,
 ) -> tuple[bool, str]:
     """让角色在局内学习一个经数值标准校验的新技能；成功返回 (True, 播报摘要)。"""
+    if not rule_supports_abilities(character.rule_system):
+        return False, ""
     ensure_character_abilities(character)
     ab = resolve_learnable_ability(character.rule_system, spec)
     if ab is None:
@@ -1745,41 +1428,6 @@ _FALLBACK_POOLS: dict[RuleSystem, tuple[CharacterAbility, ...]] = {
             description="抓住转瞬即逝的退路契机掩护全队避险，全员获得掩护减伤并稳住心神。",
         ),
     ),
-    RuleSystem.FREEFORM: (
-        _ab(
-            "招牌绝活",
-            kind="attack",
-            mp_cost=1,
-            cooldown=1,
-            skill_or_stat="机敏",
-            damage_expr="1d4+1",
-            target_scope="enemy",
-            description="顺手抄起拿手工具给敌人来一下狠的。",
-        ),
-        _ab(
-            "默契打气支援",
-            kind="buff",
-            mp_cost=1,
-            cooldown=2,
-            skill_or_stat="洞察",
-            apply_condition="鼓舞",
-            san_restore=1,
-            target_scope="all_allies",
-            description="关键时刻挺身援护并给全队加油打气，附加鼓舞状态。",
-        ),
-        _ab(
-            "主角光环爆发",
-            kind="aoe",
-            tier="advanced",
-            mp_cost=2,
-            cooldown=3,
-            skill_or_stat="机敏",
-            damage_expr="1d4+2",
-            apply_condition="倒地",
-            target_scope="all_enemies",
-            description="肾上腺素拉满的奇迹一击，横扫全场扭转乾坤。",
-        ),
-    ),
 }
 
 # 自定义/本地化职业雅称关键词模糊映射表
@@ -1824,6 +1472,9 @@ _FREEFORM_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("厨师", "料理", "餐馆", "调酒", "美食"), "流浪厨师"),
     (("赏金", "猎人", "杀手", "特工", "保镖", "侦探"), "失忆赏金猎人"),
 )
+_FREEFORM_ARCHETYPE_NAMES: frozenset[str] = frozenset(
+    canonical for _, canonical in _FREEFORM_OCC_KEYWORDS
+)
 
 
 def resolve_canonical_occupation(
@@ -1849,7 +1500,7 @@ def resolve_canonical_occupation(
             if any(kw in lowered for kw in keywords):
                 return canonical
     else:
-        if occ in _FREEFORM_ABILITY_POOLS:
+        if occ in _FREEFORM_ARCHETYPE_NAMES:
             return occ
         for keywords, canonical in _FREEFORM_OCC_KEYWORDS:
             if any(kw in lowered for kw in keywords):
@@ -1862,13 +1513,13 @@ def resolve_class_ability_pool(
     occupation: str,
 ) -> list[CharacterAbility]:
     """根据规则体系与职业名解析并深拷贝一套专属招牌技能 + 高阶觉醒技能。"""
+    if not rule_supports_abilities(rule_system):
+        return []
     canonical = resolve_canonical_occupation(rule_system, occupation)
     if canonical is not None:
         if rule_system == RuleSystem.DND5E_LITE:
             return [copy.deepcopy(a) for a in _DND_ABILITY_POOLS[canonical]]
-        if rule_system == RuleSystem.COC7_LITE:
-            return [copy.deepcopy(a) for a in _COC_ABILITY_POOLS[canonical]]
-        return [copy.deepcopy(a) for a in _FREEFORM_ABILITY_POOLS[canonical]]
+        return [copy.deepcopy(a) for a in _COC_ABILITY_POOLS[canonical]]
 
     return [copy.deepcopy(a) for a in _FALLBACK_POOLS[rule_system]]
 
@@ -1879,6 +1530,9 @@ def assign_class_abilities(
     overwrite: bool = False,
 ) -> list[CharacterAbility]:
     """为角色卡装配对应职业的招牌主动技能与未解锁高阶技。"""
+    if not rule_supports_abilities(character.rule_system):
+        character.abilities = []
+        return character.abilities
     if character.abilities and not overwrite:
         return character.abilities
     character.abilities = resolve_class_ability_pool(
@@ -1889,7 +1543,12 @@ def assign_class_abilities(
 
 
 def ensure_character_abilities(character: CharacterSheet) -> bool:
-    """惰性补齐旧存档角色卡的主动技能池；返回是否发生了补齐改动。"""
+    """惰性补齐旧存档角色卡的主动技能池（Freeform 自动清理残留技能）；返回是否发生了改动。"""
+    if not rule_supports_abilities(character.rule_system):
+        if character.abilities:
+            character.abilities = []
+            return True
+        return False
     if character.abilities:
         return False
     assign_class_abilities(character, overwrite=True)
@@ -1903,6 +1562,8 @@ def find_character_ability(
     include_locked: bool = True,
 ) -> CharacterAbility | None:
     """按精确匹配优先、子串包含次之查找角色的主动技能。"""
+    if not rule_supports_abilities(character.rule_system):
+        return None
     ensure_character_abilities(character)
     q = query.strip()
     if not q:
@@ -1990,8 +1651,10 @@ def extract_ability_cast_from_text(
     Returns:
         (匹配到的技能对象或 None, 是否显式指令语法 `/w 用 ...`, 剩余目标/补充描述)
     """
-    ensure_character_abilities(character)
     cleaned = text.strip()
+    if not rule_supports_abilities(character.rule_system):
+        return None, False, cleaned
+    ensure_character_abilities(character)
     if not cleaned:
         return None, False, ""
 
@@ -2030,6 +1693,8 @@ def detect_unknown_ability_cast(
     Returns:
         命中非法假技能时返回被请求的技能名称；合法或普通叙事返回 None。
     """
+    if not rule_supports_abilities(character.rule_system):
+        return None
     ensure_character_abilities(character)
     cleaned = text.strip()
     if not cleaned:
@@ -2093,6 +1758,8 @@ def check_and_unlock_advanced_abilities(
     4. 生死绝境：已有实战/成长铺垫（>= 1 战绩点或 >= 1 成长印记），且在战斗中跌破 20% 血量仍存活或从濒死被拉起；
     5. 长休融会：长休复盘时（event_type == "long_rest"）同时满足 growth_points >= 2 且 marked_skills >= 2。
     """
+    if not rule_supports_abilities(character.rule_system):
+        return []
     ensure_character_abilities(character)
     locked_adv = [
         ab for ab in character.abilities if ab.tier == "advanced" and not ab.unlocked
@@ -2238,6 +1905,8 @@ def format_abilities_for_prompt(character: CharacterSheet) -> list[str]:
     格式示例：``圣焰惩击(attack/enemy/1MP/就绪)``、``群疗圣佑(高阶/heal/all_allies/3MP/CD2)``。
     伤害骰、冷却时长、检定属性与附加状态均由引擎权威接管，无需重复塞入 Prompt。
     """
+    if not rule_supports_abilities(character.rule_system):
+        return []
     ensure_character_abilities(character)
     items: list[str] = []
     for ab in character.abilities:
@@ -2267,6 +1936,23 @@ def format_abilities_for_prompt(character: CharacterSheet) -> list[str]:
 
 def format_abilities_sheet_text(character: CharacterSheet) -> str:
     """格式化面向群聊展示的职业主动技能栏详情（含解锁进度与释放语法）。"""
+    if not rule_supports_abilities(character.rule_system):
+        ensure_character_abilities(character)
+        attrs_txt = " · ".join(f"{k}{v:+d}" for k, v in character.attributes.items()) or "无"
+        traits_txt = "、".join(character.traits) if character.traits else "暂无"
+        items_txt = "、".join(character.inventory) if character.inventory else "暂无"
+        return "\n".join(
+            [
+                f"🎲 【{character.name} · 自由叙事轻规则档案】",
+                f"身份：{character.occupation}｜基础属性：{attrs_txt}",
+                "",
+                "ℹ️ 通用叙事轻规则（2d6）不设固定主动技能栏与冷却/蓝耗限制，避免与不同题材模组设定冲突。",
+                f"✨ 核心特质（检定 +2）：{traits_txt}",
+                f"🎒 随身装备：{items_txt}",
+                "",
+                "💡 行动方式：直接发送 `/w <行动意图>`，结合你的特质、属性、随身道具与当前场景自由发挥即可！",
+            ]
+        )
     ensure_character_abilities(character)
     is_coc = character.rule_system == RuleSystem.COC7_LITE
     mp_label = (
