@@ -300,7 +300,7 @@ def build_portrait_prompt(
     elif has_reference:
         ref_rule = "请保持参考图人物的脸型、发色、瞳色与气质，按下方画风重绘。\n"
 
-    items_text = "、".join(character.inventory[:3]) if character.inventory else "贴合身份的随身道具"
+    items_text = "、".join(character.inventory[:2]) if character.inventory else "贴合身份的随身道具"
     appearance = character.appearance or f"{character.race}{character.occupation}，神态生动有辨识度"
     age_part = (
         f"，约 {character.age} 岁"
@@ -311,11 +311,12 @@ def build_portrait_prompt(
     return (
         f"{ref_rule}"
         f"画风：{style_desc}。\n"
-        "构图：日系角色立绘（半身至大半身舒展动态姿态，人物清晰突出），服装道具契合当前世界观，简洁柔和的氛围背景，画面无文字无水印。\n"
+        "构图：日系角色立绘（半身至大半身自然优雅站姿，身体与双臂结构清晰自然、正常双臂与五指，避免伸手朝向镜头的夸张透视动作），"
+        "服装道具契合当前世界观，简洁柔和的氛围背景，画面无文字无水印。\n"
         f"角色：{character.name}（{character.race} · {character.occupation}{age_part}）\n"
         f"外貌与着装：{appearance}\n"
         f"神态与性格：{character.personality}\n"
-        f"随身元素：{items_text}"
+        f"随身元素（自然佩戴或单手轻握）：{items_text}"
         f"{extra_line}"
     )
 
