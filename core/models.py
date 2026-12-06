@@ -174,7 +174,7 @@ class CharacterAbility:
             san_restore=max(0, min(15, _int_val(data.get("san_restore", 0), 0))),
             target_scope=str(data.get("target_scope", "enemy")).strip().lower() or "enemy",
             description=str(data.get("description", "")).strip()[:120],
-            unlock_hint=str(data.get("unlock_hint", "")).strip()[:80],
+            unlock_hint=str(data.get("unlock_hint", "")).strip()[:120],
             unlocked=bool(data.get("unlocked", True)),
         )
 

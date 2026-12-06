@@ -715,10 +715,10 @@ class TurnMixin:
                     elif combat_outcome.escaped:
                         campaign.world_state.combat.active = False
                         combat_ended_notice = "🏃 撤退成功！小队顺利脱离战局。"
-                    # 战斗轮高阶技能觉醒判定（大成功顿悟 / 血量≤30%绝境觉醒 / 胜场战绩达标）
+                    # 战斗轮高阶技能觉醒判定（需前置历练：战斗大成功顿悟 / 血量≤20%绝境突破 / 高阶战绩达标）
                     for member_ch in (character, *active_companions):
                         ev_type = (
-                            "critical"
+                            "combat_critical"
                             if member_ch.name in combat_outcome.critical_actors
                             else "combat"
                         )

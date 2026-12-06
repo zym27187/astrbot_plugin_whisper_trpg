@@ -8,7 +8,9 @@ from collections.abc import Iterable
 
 from .models import CharacterAbility, CharacterSheet, RuleSystem, utc_now_iso
 
-_ADV_UNLOCK_HINT = "历战成长(战绩≥2) / 关键大成功 / 绝境血量≤30% / 长休复盘领悟"
+_ADV_UNLOCK_HINT = (
+    "战绩≥4(或3战绩+1印记) / 3印记 / 战斗大成功(≥1战绩或2印记) / 绝境≤20%或濒死拉起(有历练) / 长休(战绩≥2且印记≥2)"
+)
 
 
 def _ab(
@@ -1512,13 +1514,14 @@ def check_and_unlock_advanced_abilities(
     *,
     event_type: str = "",
 ) -> list[str]:
-    """检查角色是否满足高阶技能觉醒条件，满足则自动解锁并返回播报摘要列表。
+    """检查角色是否满足严格的高阶技能觉醒条件，满足则自动解锁并返回播报摘要列表。
 
-    解锁条件（满足任一即可觉醒）：
-    1. 历战成长：growth_points >= 2；
-    2. 关键顿悟：本次大成功（event_type == "critical"）或已积累 >= 2 个成长印记；
-    3. 绝境觉醒：战斗中受创陷入绝境（event_type == "desperate" 或血量 <= 30% 且存活）；
-    4. 长休融会：长休复盘时（event_type == "long_rest"）拥有 >= 1 战绩点或 >= 1 成长印记。
+    解锁条件（需真正历练或高光突破，避免开局前几回合白送）：
+    1. 历战淬炼：growth_points >= 4，或 growth_points >= 3 且已获 >= 1 项成长印记；
+    2. 技艺融会：累计获得 >= 3 项不同技能的成长印记；
+    3. 战斗顿悟：战斗轮中掷出大成功（event_type == "combat_critical"），且已有 >= 1 战绩点或 >= 2 项成长印记；
+    4. 生死绝境：已有实战/成长铺垫（>= 1 战绩点或 >= 1 成长印记），且在战斗中跌破 20% 血量仍存活或从濒死被拉起；
+    5. 长休融会：长休复盘时（event_type == "long_rest"）同时满足 growth_points >= 2 且 marked_skills >= 2。
     """
     ensure_character_abilities(character)
     locked_adv = [
@@ -1527,22 +1530,28 @@ def check_and_unlock_advanced_abilities(
     if not locked_adv:
         return []
 
+    gp = character.growth_points
+    marks = len(character.marked_skills)
+    has_foundation = gp >= 1 or marks >= 1
+    desperate_hp_cap = max(1, int(character.hp_max * 0.2))
+
     reason = ""
-    if event_type == "critical":
-        reason = "在关键检定中灵光乍现（大成功顿悟）"
-    elif event_type == "desperate" or (
-        0 < character.hp <= max(1, int(character.hp_max * 0.3))
-        and event_type in ("combat", "revive")
+    if event_type == "combat_critical" and (gp >= 1 or marks >= 2):
+        reason = "历经历练后在激战中掷出大成功顿悟"
+    elif event_type == "revive" and has_foundation:
+        reason = "自濒死鬼门关折返、突破生死极限"
+    elif (
+        event_type in ("combat", "combat_critical", "desperate")
+        and has_foundation
+        and 0 < character.hp <= desperate_hp_cap
     ):
-        reason = "在生死绝境中突破潜能极限"
-    elif character.growth_points >= 2:
-        reason = f"历经实战淬炼（累计战绩点 {character.growth_points}）"
-    elif len(character.marked_skills) >= 2:
-        reason = f"技艺融会贯通（已获 {len(character.marked_skills)} 项成长印记）"
-    elif event_type == "long_rest" and (
-        character.growth_points >= 1 or len(character.marked_skills) >= 1
-    ):
-        reason = "在长休营火复盘中领悟高阶奥义"
+        reason = "在血量告危的生死绝境中激发潜能极限"
+    elif gp >= 4 or (gp >= 3 and marks >= 1):
+        reason = f"历经多场实战淬炼（累计战绩点 {gp}）"
+    elif marks >= 3:
+        reason = f"技艺融会贯通（已获 {marks} 项成长印记）"
+    elif event_type == "long_rest" and gp >= 2 and marks >= 2:
+        reason = f"在长休营火复盘中融汇历战经验（战绩 {gp} / 印记 {marks}）"
 
     if not reason:
         return []

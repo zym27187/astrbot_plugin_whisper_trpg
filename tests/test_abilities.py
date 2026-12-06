@@ -156,41 +156,59 @@ def test_combat_active_abilities_buff_debuff_aoe_heal_and_cooldown(monkeypatch) 
 
 
 def test_advanced_ability_unlock_conditions_and_rest_cooldown_reset() -> None:
-    """验证大成功、战绩点、绝境与长休四条高阶觉醒路径及休整重置冷却。"""
+    """验证更苛刻的高阶觉醒条件：拦截开局白送，满足复合/高门槛条件后方才觉醒。"""
+    # 条件 1：非战斗普通大成功、无历练战斗大成功均不解锁；具备 ≥1 战绩点后的战斗大成功才顿悟觉醒
     mage = generate_random_character("g_adv", RuleSystem.DND5E_LITE, occupation_hint="法师")
     fireball = find_character_ability(mage, "炽炎火球")
     assert fireball is not None and not fireball.unlocked
-
-    # 条件 1：大成功顿悟觉醒
-    notices = check_and_unlock_advanced_abilities(mage, event_type="critical")
+    assert check_and_unlock_advanced_abilities(mage, event_type="critical") == []
+    assert check_and_unlock_advanced_abilities(mage, event_type="combat_critical") == []
+    assert not fireball.unlocked
+    mage.growth_points = 1
+    notices = check_and_unlock_advanced_abilities(mage, event_type="combat_critical")
     assert notices and fireball.unlocked
 
-    # 条件 2：战绩点达标觉醒
+    # 条件 2：仅 2 战绩点不解锁；达到 4 战绩点（或 3 战绩+1 印记）才历战觉醒
     warrior = generate_random_character("g_adv", RuleSystem.DND5E_LITE, occupation_hint="战士")
-    warrior.growth_points = 2
     adv_w = find_character_ability(warrior, "动作如潮")
     assert adv_w is not None and not adv_w.unlocked
+    warrior.growth_points = 2
+    assert check_and_unlock_advanced_abilities(warrior) == []
+    warrior.growth_points = 3
+    assert check_and_unlock_advanced_abilities(warrior) == []
+    warrior.marked_skills = ["运动"]
     assert check_and_unlock_advanced_abilities(warrior) and adv_w.unlocked
 
-    # 条件 3：绝境血量 <= 30% 觉醒
+    # 条件 3：无历练残血或血量在 20%~30% 区间均不解锁；有历练且血量 ≤20% 才绝境觉醒
     doctor = generate_random_character("g_adv", RuleSystem.COC7_LITE, occupation_hint="急诊医生")
+    doctor.hp_max = 12
     doctor.hp = 2
     adv_d = find_character_ability(doctor, "战地复苏术")
     assert adv_d is not None and not adv_d.unlocked
+    assert check_and_unlock_advanced_abilities(doctor, event_type="combat") == []
+    doctor.growth_points = 1
+    doctor.hp = 3  # 25% > 20%，不触发
+    assert check_and_unlock_advanced_abilities(doctor, event_type="combat") == []
+    doctor.hp = 2  # <= 20%，触发绝境突破
     assert check_and_unlock_advanced_abilities(doctor, event_type="combat") and adv_d.unlocked
 
-    # 条件 4：长休复盘觉醒 + 冷却重置
+    # 条件 4：长休仅 1 战绩不解锁；需同时满足 战绩≥2 且 印记≥2 才长休领悟（并照常重置冷却）
     psych = generate_random_character("g_adv", RuleSystem.COC7_LITE, occupation_hint="心理医生")
     psych.growth_points = 1
     sig_p = find_character_ability(psych, "深度精神分析")
     assert sig_p is not None
     sig_p.cd_left = 2
     rest_notes = apply_party_rest(psych, mode="long")
-    growth_notes = apply_rest_growth(psych)
     assert sig_p.cd_left == 0
     assert any("技能冷却已重置" in n for n in rest_notes)
+    assert apply_rest_growth(psych) == []
     adv_p = find_character_ability(psych, "群体理性锚定")
-    assert adv_p is not None and adv_p.unlocked
+    assert adv_p is not None and not adv_p.unlocked
+
+    psych.growth_points = 2
+    psych.marked_skills = ["心理学", "精神分析"]
+    growth_notes = apply_rest_growth(psych)
+    assert adv_p.unlocked
     assert any("高阶技能觉醒" in n for n in growth_notes)
 
 
