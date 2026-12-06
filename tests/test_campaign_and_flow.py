@@ -533,8 +533,9 @@ async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
         await asyncio.sleep(0.15)
         portrait_call = img_backend.calls[0]
         cg_call = img_backend.calls[-1]
-        assert "手绘厚涂与水彩融合插画风格" in str(portrait_call["prompt"])
-        assert "手绘厚涂与水彩融合插画风格" in str(cg_call["prompt"])
+        assert "深棕色/赭褐色细墨线稿" in str(portrait_call["prompt"])
+        assert "深棕色/赭褐色细墨线稿" in str(cg_call["prompt"])
+        assert "严禁绘制城堡、建筑" in str(portrait_call["prompt"])
         assert len(cg_call["reference_paths"]) == 2
         assert "偏日系" in str(cg_call["prompt"]) or "日系" in str(cg_call["prompt"])
         assert any("实况关键 CG" in m[1].segments[0].sender for m in messenger.sent if m[1].segments)
@@ -1271,17 +1272,18 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
     assert DEFAULT_IMAGE_STYLE_PRESET == "granblue_painterly"
     assert "granblue_painterly" in IMAGE_STYLE_PRESETS
 
-    # 1. 全规则共享碧蓝幻想系核心手绘厚涂水彩质感，仅光影氛围按规则微调，且不含易触发拦截的商业 IP 名
+    # 1. 全规则共享碧蓝幻想系 JRPG 立绘核心技法词（去半写实/去脏旧纸纹），仅光影色调按规则微调
     dnd_style = resolve_image_style_prompt(RuleSystem.DND5E_LITE)
     coc_style = resolve_image_style_prompt(RuleSystem.COC7_LITE)
     free_style = resolve_image_style_prompt(RuleSystem.FREEFORM)
     for text in (dnd_style, coc_style, free_style):
-        assert "手绘厚涂与水彩融合插画风格" in text
-        assert "手绘素描线稿" in text
+        assert "深棕色/赭褐色细墨线稿" in text
+        assert "严禁半写实或厚涂写实人脸" in text
+        assert "精细斜线排线阴影" in text
         assert "Granblue" not in text and "碧蓝幻想" not in text
-    assert "暖金日光" in dnd_style
-    assert "冷青灰雾雨" in coc_style
-    assert "剧场级自然光影" in free_style
+    assert "暖金色天光" in dnd_style
+    assert "清冷银蓝月光" in coc_style
+    assert "明快柔和的自然天光" in free_style
 
     # 2. 自定义模式与预设附加词 + 未知预设回退
     custom_only = resolve_image_style_prompt(
@@ -1290,8 +1292,8 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
         custom_style_prompt="水墨淡彩志怪插画",
     )
     assert "水墨淡彩志怪插画" in custom_only
-    assert "手绘厚涂与水彩融合插画风格" not in custom_only
-    assert "冷青灰雾雨" in custom_only
+    assert "深棕色/赭褐色细墨线稿" not in custom_only
+    assert "清冷银蓝月光" in custom_only
 
     preset_plus_extra = resolve_image_style_prompt(
         RuleSystem.DND5E_LITE,
@@ -1304,7 +1306,7 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
     fallback = resolve_image_style_prompt(
         RuleSystem.FREEFORM, style_preset="unknown_preset"
     )
-    assert "手绘厚涂与水彩融合插画风格" in fallback
+    assert "深棕色/赭褐色细墨线稿" in fallback
 
     # 3. 编排器端到端透传自定义画风到立绘与场景 CG 提示词
     storage = TrpgStorage(tmp_path / "style.db")
@@ -1351,7 +1353,7 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
             prompt_text = str(call["prompt"])
             assert "暗黑哥特厚涂油画插画风格" in prompt_text
             assert "强化复古鎏金边饰" in prompt_text
-            assert "冷青灰雾雨" in prompt_text
+            assert "清冷银蓝月光" in prompt_text
 
         # 4. 直接构造接口验证立绘与 CG 同步参数兼容性
         protag = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
@@ -1366,8 +1368,9 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
             trigger_reason="测试节点",
             style_preset="granblue_painterly",
         )
-        assert "手绘厚涂与水彩融合插画风格" in p_prompt
-        assert "手绘厚涂与水彩融合插画风格" in c_prompt
+        assert "深棕色/赭褐色细墨线稿" in p_prompt
+        assert "严禁绘制城堡、建筑" in p_prompt
+        assert "深棕色/赭褐色细墨线稿" in c_prompt
     finally:
         await orch.shutdown()
 

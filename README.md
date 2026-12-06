@@ -30,7 +30,7 @@
   - 入队队友拥有独立 HP/AC/SAN/背包/异常状态，支持队友主检定与协助提供优势/奖励骰；群友发 `/w` 时自动识别为该队友角色的亲自行动，没空发言时自动托管为活人感 AI 队友 NPC。
 - **GPT 统一画风生图（默认碧蓝幻想系立绘 + 锁脸参考 + 关键节点异步补图 CG）**
   - 直接复用 AstrBot 已配置的支持图片输出 LLM Provider（WebUI 下拉勾选 `image_provider_ids`，无需重复填 Key）。
-  - 立绘与场景 CG 默认统一为**碧蓝幻想系古典手绘厚涂水彩立绘风**（纤细手绘素描线稿 + 水彩厚涂纸纹肌理 + 典雅低饱和配色，仅按 COC / DND / 自由叙事微调冷暖光影氛围），亦可在 WebUI 切换 `image_style_preset` 或通过 `image_style_custom_prompt` 自定义。
+  - 立绘与场景 CG 默认统一为**碧蓝幻想系正统日系奇幻手游立绘风**（清晰深棕细线稿 + 二次元动漫美型五官 + 明快清透赛璐璐渐变 + 精细阴影排线 + 干净浅色立绘底景，仅按 COC / DND / 自由叙事微调冷暖光影），亦可在 WebUI 切换 `image_style_preset` 或通过 `image_style_custom_prompt` 自定义。
   - 主角确认或队友入队时后台异步生成半身立绘并嵌进 Pillow 角色卡顶部，同时支持 `/trpg 设立绘 [@群友]` 直接附带现成自设图（零成本）。
   - 关键节点采用三层判定标准（硬性必画：序幕/大成功/大失败/首次新地点/新队友合流/绝境终局；辅助：DM 高光提名；闸门：默认 2 回合冷却 + 单局 8 张上限），文字回合秒发、CG 后台异步补发并自动携带主角与在队队友立绘作锁脸参考。
   - 随时支持 `/trpg 画图 [视角补充]` 手动点播当前场景 CG。
@@ -90,7 +90,7 @@
 - `pov_mode`：`dual_llm`（默认双引擎沉浸）或 `dm_only`（单 DM 省 Token）。
 - `enable_replay_mutator`：多周目自动启用逻辑自洽扭曲词缀（默认 `true`，仅在当前周目持久化生效）。
 - `enable_gpt_image` / `image_provider_ids`：启用 GPT 异步生图并下拉选择 AstrBot 生图 Provider（支持顺序回退）。
-- `image_style_preset` / `image_style_custom_prompt`：立绘与场景 CG 统一画风预设（默认 `granblue_painterly` 碧蓝幻想系古典手绘厚涂水彩立绘风，可选 `classic_ln` / `cel_anime` / `dark_gothic` / `custom`）及自定义画风补充词。
+- `image_style_preset` / `image_style_custom_prompt`：立绘与场景 CG 统一画风预设（默认 `granblue_painterly` 碧蓝幻想系正统日系奇幻手游立绘风，可选 `classic_ln` / `cel_anime` / `dark_gothic` / `custom`）及自定义画风补充词。
 - `cg_cooldown_turns` / `max_auto_cg_per_campaign`：常规关键节点 CG 最小冷却回合（默认 `2`）与单局自动 CG 硬上限（默认 `8` 张）。
 - `use_forward_message`：是否将所有跑团消息打包为需点开的多分段合并转发聊天记录（默认 `true`，防刷屏）。
 - `default_rule_system`：`dnd5e_lite`（默认）/ `coc7_lite` / `freeform`。

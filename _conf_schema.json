@@ -142,7 +142,7 @@
       "dark_gothic",
       "custom"
     ],
-    "hint": "全规则（COC/DND/自由叙事）统一画风，仅按规则微调冷暖光影氛围。granblue_painterly=碧蓝幻想系古典手绘厚涂水彩立绘风（默认）；classic_ln=经典轻小说厚涂风；cel_anime=清透剧场版赛璐璐动画风；dark_gothic=暗黑哥特油画风；custom=完全使用下方自定义画风。"
+    "hint": "全规则（COC/DND/自由叙事）统一画风，仅按规则微调冷暖光影氛围。granblue_painterly=碧蓝幻想系正统日系奇幻手游立绘风（深棕细线稿+清透赛璐璐渐变+精细排线阴影，默认）；classic_ln=经典轻小说厚涂风；cel_anime=清透剧场版赛璐璐动画风；dark_gothic=暗黑哥特油画风；custom=完全使用下方自定义画风。"
   },
   "image_style_custom_prompt": {
     "description": "自定义画风描述（或预设补充词）",
