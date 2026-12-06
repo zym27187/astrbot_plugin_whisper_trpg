@@ -1366,11 +1366,16 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
             companions=[],
             narration="钟楼顶层雨声骤紧。",
             trigger_reason="测试节点",
+            ref_labels=[f"主角 {protag.name}"],
             style_preset="granblue_painterly",
         )
         assert "深棕色/赭褐色细墨线稿" in p_prompt
         assert "严禁绘制城堡、建筑" in p_prompt
         assert "深棕色/赭褐色细墨线稿" in c_prompt
+        assert "以场景环境与氛围叙事为主体" in c_prompt
+        assert "严禁画成大头特写" in c_prompt
+        # 验证场景剧情在提示词中的权重排在附带角色参考图之前
+        assert c_prompt.index("【场景与剧情画面") < c_prompt.index("【附带角色参考图")
     finally:
         await orch.shutdown()
 

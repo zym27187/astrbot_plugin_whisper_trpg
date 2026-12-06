@@ -91,9 +91,8 @@ class AstrBotGptImageBackend:
         valid_refs = [p for p in (reference_paths or []) if p and Path(p).is_file()]
         if valid_refs:
             request_prompt = (
-                "请结合输入的角色参考图（严格保持各参考图角色的面部、发色、瞳色与关键外观特征，"
-                "同时将整幅画面的线稿、笔触与上色质感完全统一为下方指定的画风），"
-                "按以下要求绘制并返回一张高清图片。不要只返回文字说明。\n\n"
+                "请结合附带参考图，严格遵循下方提示词中的构图主体、景别比例与画风要求绘制并返回一张高清图片。"
+                "不要只返回文字说明。\n\n"
                 f"{prompt}"
             )
         else:
@@ -330,7 +329,7 @@ def build_scene_cg_prompt(
     style_preset: str = DEFAULT_IMAGE_STYLE_PRESET,
     custom_style_prompt: str = "",
 ) -> str:
-    """构造与立绘同源统一画风的实况场景 CG 提示词（自动映射立绘参考图防换脸）。"""
+    """构造以场景环境与剧情氛围为主体的实况 CG 提示词（立绘仅作轻度角色辨识参考）。"""
     style_desc = resolve_image_style_prompt(
         campaign.rule_system,
         style_preset=style_preset,
@@ -338,38 +337,45 @@ def build_scene_cg_prompt(
     )
     ws = campaign.world_state
 
+    hint_line = f"镜头构图重点：{cg_hint.strip()}\n" if cg_hint.strip() else ""
+    extra_line = f"群友指定视角补充：{extra_hint.strip()}\n" if extra_hint.strip() else ""
+
+    party_desc_lines = [
+        f"- 主角 {character.name}（{character.race}{character.occupation}）：{(character.appearance or character.personality)[:90]}"
+    ]
+    for comp in companions[:3]:
+        party_desc_lines.append(
+            f"- 随行队友 {comp.name}（{comp.race}{comp.occupation}）：{(comp.appearance or comp.personality)[:80]}"
+        )
+
     ref_section = ""
     if ref_labels:
         mapping_lines = "\n".join(
             f"- 参考图 {idx}: {label}" for idx, label in enumerate(ref_labels, start=1)
         )
         ref_section = (
-            "【角色锁脸参考图对照（请严格保持对应角色的发色、瞳色、动漫脸型与装扮一致，并整体统一到下方画风质感）】\n"
-            f"{mapping_lines}\n\n"
+            "\n\n【附带角色参考图（仅作轻度形象对齐，切勿喧宾夺主）】\n"
+            f"{mapping_lines}\n"
+            "仅在自然的中远景场景构图下，参考对应角色的发色、主要服装配色与轮廓特征以保持辨识度；"
+            "绝不要为了看清五官或“锁脸”而放大人物、拉近景怼脸特写或把人物画成排排站海报。"
         )
-
-    party_desc_lines = [
-        f"- 主角 {character.name}（{character.race}{character.occupation}）：{character.appearance or character.personality}"
-    ]
-    for comp in companions[:3]:
-        party_desc_lines.append(
-            f"- 随行队友 {comp.name}（{comp.race}{comp.occupation}）：{comp.appearance or comp.personality}"
-        )
-
-    hint_line = f"镜头构图重点：{cg_hint.strip()}\n" if cg_hint.strip() else ""
-    extra_line = f"群友指定视角补充：{extra_hint.strip()}\n" if extra_hint.strip() else ""
 
     return (
-        f"{ref_section}"
-        f"画风要求：{style_desc}。\n"
-        "构图要求：横屏日系 JRPG 剧情事件 CG 插画，与角色立绘保持完全一致的清晰深棕细线稿、二次元动漫美型五官、"
-        "明快清透上色质感与精细阴影排线（严禁回退为半写实或脏旧灰暗厚涂），画面中严禁出现任何文字、对话框、UI 或水印。\n"
-        f"剧本与高光节点：《{campaign.title}》 — {trigger_reason}\n"
+        "【核心构图原则：以场景环境与氛围叙事为主体（Wide-angle environmental CG）】\n"
+        "采用横屏广角或中远景电影感构图，让场景空间、建筑地貌、空气透视、光影纵深与环境细节占据画面 65%~80% 的绝对视觉主体；"
+        "在场角色仅以自然比例融入场景中行动（侧影、背影、远景/中景动态互动皆可，完全服从剧情空间关系），"
+        "严禁画成大头特写、半身怼脸照或背景虚化的人物立绘拼贴，画面中严禁出现任何文字、对话框、UI 或水印。\n\n"
+        f"【场景与剧情画面（首要视觉重点）】\n"
+        f"剧本与节点：《{campaign.title}》 — {trigger_reason}\n"
         f"地点与时间：{ws.scene_location}（{ws.time_label}）｜场景：{ws.scene_title}\n"
         f"{hint_line}"
         f"{extra_line}"
-        f"【在场角色外貌】\n" + "\n".join(party_desc_lines) + "\n\n"
-        f"【当前剧情画面】\n{narration[:420]}"
+        f"画面内容：{narration[:460]}\n\n"
+        f"【统一画风要求】\n{style_desc}。"
+        "保持与角色立绘同源的清晰深棕细线稿、明快清透上色质感与精细阴影排线，但视觉重心聚焦于宏大细腻的场景氛围与空间层次。\n\n"
+        f"【场景中自然融入的角色（配角式环境比例）】\n"
+        + "\n".join(party_desc_lines)
+        + ref_section
     )
 
 

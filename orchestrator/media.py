@@ -119,7 +119,7 @@ class MediaMixin:
                         sender=f"🎨 立绘落成 · {latest.name}",
                         text=(
                             f"✨ 【{latest.name}（{latest.occupation}）】的日系角色立绘已绘制完成！\n"
-                            "后续关键节点场景 CG 将自动引用此立绘保持长相与装扮一致。"
+                            "后续关键节点场景 CG 将自动参考此立绘以保持角色服饰与形象辨识度。"
                         ),
                     ),
                     ForwardSegment(
@@ -206,7 +206,7 @@ class MediaMixin:
                     return
 
                 ref_note = (
-                    f"\n🔗 已应用锁脸参考图：{'、'.join(ref_labels)}"
+                    f"\n🔗 已参考角色形象：{'、'.join(ref_labels)}"
                     if ref_labels
                     else ""
                 )
