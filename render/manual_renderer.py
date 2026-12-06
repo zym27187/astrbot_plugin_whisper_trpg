@@ -31,6 +31,37 @@ class ManualRendererMixin:
         if not reg:
             return None
 
+        # 0. 简易游玩概述（3 列并排卡片：玩法核心 / 怎么控制人物 / 回合与主动技）
+        overview_cards: list[tuple[str, str, list[str]]] = [
+            (
+                "玩法核心 · 谁在冒险",
+                "第一视角 + 真随机引擎",
+                [
+                    "• Bot 化身第一视角主角推进剧情，独立 DM 主持世界与隐秘主线。",
+                    "• 所有检定、先攻战斗、伤害与治疗均由真随机骰子引擎权威结算。",
+                    "• 严格「先选团再车卡 · 一团一卡」，结团后角色卡与战报自动归档。",
+                ],
+            ),
+            (
+                "怎么控制人物（两种身份）",
+                "参谋低语 / 亲操队友",
+                [
+                    "• 【未入队 · 脑内低语】发 /w 1~3 或 /w <建议> 给主角支招，主角会按性格综合拍板。",
+                    "• 【已入队 · 亲操队友】先车队友卡并 /trpg 入队，之后你的 /w 直接驱动自己队友行动，他人低语无法覆盖！",
+                    "• 队友离线时自动由 AI 托管配合，不卡团也不送死。",
+                ],
+            ),
+            (
+                "回合节奏与主动技能",
+                "随时可插手 · 不刷屏",
+                [
+                    "• 首条 /w 触发 35 秒汇总（/trpg 立即行动 可秒推）；120 秒无人干预主角自动推进，连 3 轮无人自动休眠。",
+                    "• 每职业自带招牌伤害+辅助技与待觉醒高阶技：/trpg 技能 查看，/w 用 <技能名> 主动释放。",
+                    "• 战斗濒死留 2 回合抢救窗口；非战斗可发 /trpg 休整 回血回蓝清冷却。",
+                ],
+            ),
+        ]
+
         # 1. 高频常用命令（顶部亮金高亮 2x4 卡片区）
         hot_commands: list[tuple[str, str, str]] = [
             ("/w 1~3 / /w 用 <技能名>", "每回合必用", "选预设、自由低语或主动释放职业招牌/高阶技"),
@@ -114,7 +145,8 @@ class ManualRendererMixin:
 
         # 基于内容与布局版本生成稳定哈希，内容不变时直接复用固定渲染图
         spec_payload = {
-            "v": 1,
+            "v": 2,
+            "overview": overview_cards,
             "hot": hot_commands,
             "steps": quick_steps,
             "cats": categories,
@@ -174,6 +206,23 @@ class ManualRendererMixin:
         # ---- 预计算各区块高度 ----
         header_h = 136
 
+        # 区块 0：简易游玩概述与人物控制指南（3 列卡片）
+        ov_cols = 3
+        ov_gap = 14
+        ov_card_w = (inner_w - 40 - ov_gap * (ov_cols - 1)) // ov_cols
+        ov_wrapped: list[list[list[str]]] = []
+        ov_card_heights: list[int] = []
+        for _, _, bullets in overview_cards:
+            bullet_lines = [
+                self._wrap_text(pdraw, b, f_step_desc, ov_card_w - 28) for b in bullets
+            ]
+            ov_wrapped.append(bullet_lines)
+            total_lines = sum(len(lines) for lines in bullet_lines)
+            bullet_gaps = max(0, len(bullet_lines) - 1) * 6
+            ov_card_heights.append(66 + total_lines * 21 + bullet_gaps + 14)
+        ov_card_h = max(ov_card_heights)
+        overview_panel_h = 62 + ov_card_h + 20
+
         # 区块 1：高频常用命令（2 列 × 4 行）
         hot_cols = 2
         hot_gap = 14
@@ -215,6 +264,8 @@ class ManualRendererMixin:
         total_h = (
             pad
             + header_h
+            + gap
+            + overview_panel_h
             + gap
             + hot_panel_h
             + gap
@@ -294,6 +345,57 @@ class ManualRendererMixin:
             font=f_sub,
         )
         y += header_h + gap
+
+        # ---------------- 1.5 简易游玩概述（怎么玩 & 怎么控制人物） ----------------
+        draw.rounded_rectangle(
+            (pad, y, width - pad, y + overview_panel_h),
+            radius=20,
+            fill=panel,
+            outline=border,
+            width=1,
+        )
+        draw.text((pad + 22, y + 18), "简易游玩概述 · 怎么玩 & 怎么控制人物", fill=accent, font=f_sec)
+        ov_tip = "10 秒上手核心机制"
+        ov_tb = draw.textbbox((0, 0), ov_tip, font=f_sec_sub)
+        draw.text(
+            (width - pad - 22 - (ov_tb[2] - ov_tb[0]), y + 23),
+            ov_tip,
+            fill=text_muted,
+            font=f_sec_sub,
+        )
+
+        ovy = y + 58
+        for idx, (ov_title, ov_sub, _) in enumerate(overview_cards):
+            ox = pad + 20 + idx * (ov_card_w + ov_gap)
+            is_ctrl = idx == 1
+            draw.rounded_rectangle(
+                (ox, ovy, ox + ov_card_w, ovy + ov_card_h),
+                radius=14,
+                fill=(48, 34, 26) if is_ctrl else step_bg,
+                outline=border_gold if is_ctrl else (104, 76, 50),
+                width=1,
+            )
+            # 顶部短装饰条
+            draw.rounded_rectangle(
+                (ox + 14, ovy + 12, ox + 52, ovy + 16),
+                radius=2,
+                fill=accent_bright if is_ctrl else accent,
+            )
+            draw.text(
+                (ox + 14, ovy + 22),
+                ov_title,
+                fill=accent_bright if is_ctrl else text_primary,
+                font=f_cmd,
+            )
+            draw.text((ox + 14, ovy + 44), ov_sub, fill=accent if is_ctrl else text_muted, font=f_badge)
+            by = ovy + 66
+            for b_idx, lines in enumerate(ov_wrapped[idx]):
+                for line in lines:
+                    draw.text((ox + 14, by), line, fill=text_primary if is_ctrl else text_secondary, font=f_step_desc)
+                    by += 21
+                if b_idx < len(ov_wrapped[idx]) - 1:
+                    by += 6
+        y += overview_panel_h + gap
 
         # ---------------- 2. 高频常用命令（亮金突出区） ----------------
         draw.rounded_rectangle(
