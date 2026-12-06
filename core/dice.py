@@ -835,6 +835,7 @@ def resolve_combat_round(
     """严格按先攻顺位逐个真随机掷骰结算敌我攻防、职业主动技能、辅助增益、控场与防御姿态。"""
     from .abilities import (
         clear_combat_temp_buffs,
+        effective_san_restore_cap,
         ensure_character_abilities,
         find_character_ability,
         reset_ability_cooldowns,
@@ -1253,15 +1254,26 @@ def resolve_combat_round(
                         revive_tag = " → 💚脱离濒死！" if (was_dying and target_ally.hp > 0) else ""
                         if was_dying and target_ally.hp > 0 and "濒死" in target_ally.conditions:
                             target_ally.conditions.remove("濒死")
+                        bleed_cleared: list[str] = []
+                        if active_ability.tier == "advanced":
+                            bleed_cleared = [
+                                c for c in target_ally.conditions if any(k in c for k in ("流血", "失血", "出血"))
+                            ]
+                            if bleed_cleared:
+                                target_ally.conditions = [
+                                    c for c in target_ally.conditions if c not in bleed_cleared
+                                ]
                         cond_note = ""
                         if eff_cond and _apply_condition_to_ally(target_ally, eff_cond):
                             cond_note = f"｜附加[{eff_cond}]"
+                        bleed_note = f"｜止血解除[{'/'.join(bleed_cleared)}]" if bleed_cleared else ""
                         outcome.log_lines.append(
-                            f"{step_no}. [先攻 {init_val}] 💚 {actor.name}{res_tag} {skill_prefix} 治疗【{target_ally.name}】｜回复 {heal_detail}{cond_note}｜HP {old_hp}→{target_ally.hp}{revive_tag}"
+                            f"{step_no}. [先攻 {init_val}] 💚 {actor.name}{res_tag} {skill_prefix} 治疗【{target_ally.name}】｜回复 {heal_detail}{cond_note}{bleed_note}｜HP {old_hp}→{target_ally.hp}{revive_tag}"
                         )
                         outcome.changes.append(
                             f"💚 {target_ally.name} HP {old_hp}→{target_ally.hp}"
                             + (f" [{eff_cond}]" if cond_note else "")
+                            + (f" (止血:{'/'.join(bleed_cleared)})" if bleed_cleared else "")
                         )
                     else:
                         req = CheckRequest(
@@ -1325,9 +1337,10 @@ def resolve_combat_round(
                         outcome.changes.append(f"{prefix}✨ 获得增益：{buff_cond}")
                     elif buff_cond in ally_t.conditions:
                         notes_t.append(f"维持{buff_cond}")
-                    if eff_san_restore > 0 and ally_t.san < ally_t.san_max:
+                    san_cap = effective_san_restore_cap(ally_t)
+                    if eff_san_restore > 0 and ally_t.san < san_cap:
                         old_san = ally_t.san
-                        ally_t.san = min(ally_t.san_max, ally_t.san + eff_san_restore)
+                        ally_t.san = min(san_cap, ally_t.san + eff_san_restore)
                         delta_s = ally_t.san - old_san
                         if delta_s > 0:
                             san_lbl = "SAN" if ally_t.rule_system == RuleSystem.COC7_LITE else "精神"
@@ -1441,9 +1454,10 @@ def resolve_combat_round(
                             outcome.changes.append(
                                 f"{prefix}💚 HP {old_hp}→{p_ally.hp} (+{p_ally.hp - old_hp})"
                             )
-                    if eff_san_restore > 0 and p_ally.san < p_ally.san_max:
+                    san_cap = effective_san_restore_cap(p_ally)
+                    if eff_san_restore > 0 and p_ally.san < san_cap:
                         old_san = p_ally.san
-                        p_ally.san = min(p_ally.san_max, p_ally.san + eff_san_restore)
+                        p_ally.san = min(san_cap, p_ally.san + eff_san_restore)
                         delta_s = p_ally.san - old_san
                         if delta_s > 0:
                             san_restored_any = True

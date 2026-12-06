@@ -911,23 +911,33 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
     occultist = generate_random_character("g_coc", RuleSystem.COC7_LITE, occupation_hint="神秘学者")
     occultist.name = "林深"
     occultist.mp = occultist.mp_max = 10
+    occultist.attributes["POW"] = 60
     occultist.san = 50
     occultist.skills["神秘学"] = 70
     sig_def = find_character_ability(occultist, "旧俗盐圈避煞")
     adv_seal = find_character_ability(occultist, "残缺旧印刻画")
-    assert sig_def is not None and sig_def.san_restore == 2
-    assert adv_seal is not None and adv_seal.san_cost == 2
+    assert sig_def is not None and sig_def.san_restore == 2 and sig_def.target_scope == "ally"
+    assert adv_seal is not None and adv_seal.san_cost == 1 and adv_seal.mp_cost == 2
     adv_seal.unlocked = True
 
     sheet_txt = format_abilities_sheet_text(occultist)
     assert "调查员职业技能栏" in sheet_txt
     assert "压箱底绝活" in sheet_txt
-    assert "代价 -2 SAN" in sheet_txt
-    assert any("-2SAN" in item for item in format_abilities_for_prompt(occultist))
+    assert "代价 -1 SAN" in sheet_txt
+    assert any("-1SAN" in item for item in format_abilities_for_prompt(occultist))
 
-    # 局内习得神话法术《枯萎术》带 3 SAN 代价
+    # 局内习得神话法术《枯萎术》带 3 SAN 代价与 2d6+3 禁忌重创
     learned_ok, learned_msg = learn_character_ability(occultist, "枯萎术")
-    assert learned_ok and "代价-3SAN" in learned_msg
+    assert learned_ok and "代价-3SAN" in learned_msg and "2d6+3" in learned_msg
+
+    # 稳心技回 SAN 受自身意志基准(POW)约束，不能把 60 意志凡人奶到 99
+    from astrbot_plugin_whisper_trpg.core.abilities import effective_san_restore_cap
+
+    occultist.san = 59
+    assert effective_san_restore_cap(occultist) == 60
+    occultist.san = 68  # 若高于 POW（剧情奖励），不倒扣也不再通过安抚拔高
+    assert effective_san_restore_cap(occultist) == 68
+    occultist.san = 50
 
     combat = initialize_combat_state(
         {
@@ -959,7 +969,7 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
     assert occultist.san == 52
     assert any("戒备减伤" in line for line in r_def.log_lines)
 
-    # 2b) 禁忌技【残缺旧印刻画】扣除 MP=3 与 SAN=2
+    # 2b) 禁忌技【残缺旧印刻画】扣除 MP=2 与 SAN=1
     r_seal = resolve_combat_round(
         rule_system=RuleSystem.COC7_LITE,
         combat=combat,
@@ -975,12 +985,12 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
             )
         ],
     )
-    assert occultist.mp == 5  # 10 - 2(盐圈) - 3(旧印)
-    assert occultist.san == 50  # 52 - 2(旧印代价)
-    assert any("SAN-2" in line for line in r_seal.log_lines)
+    assert occultist.mp == 6  # 10 - 2(盐圈) - 2(旧印)
+    assert occultist.san == 51  # 52 - 1(旧印代价)
+    assert any("SAN-1" in line for line in r_seal.log_lines)
 
     # 2c) 理智低于 san_cost 时，战斗引擎拒绝施放并降级为普通试探
-    occultist.san = 1
+    occultist.san = 0
     adv_seal.cd_left = 0
     r_low_san = resolve_combat_round(
         rule_system=RuleSystem.COC7_LITE,
@@ -998,7 +1008,37 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
         ],
     )
     assert any("SAN不足" in line for line in r_low_san.log_lines)
-    assert occultist.san == 1
+    assert occultist.san == 0
+
+    # 2d) 急诊医生高阶治疗【外科清创稳症】可大幅回血并清除[流血]
+    doc = generate_random_character("g_coc", RuleSystem.COC7_LITE, occupation_hint="急诊医生")
+    doc.name = "白露"
+    doc.hp = 3
+    doc.hp_max = 12
+    doc.mp = doc.mp_max = 10
+    doc.conditions = ["流血"]
+    adv_doc = find_character_ability(doc, "外科清创稳症")
+    assert adv_doc is not None
+    adv_doc.unlocked = True
+    combat_doc = initialize_combat_state(
+        {"summary": "急救校准", "enemies": [{"name": "发条焦影", "hp": 12, "ac": 11, "attack_bonus": 40, "damage_expr": "1d4"}]},
+        rule_system=RuleSystem.COC7_LITE,
+        character=doc,
+    )
+    assert combat_doc is not None
+    combat_doc.initiative_order = [{"name": "白露", "side": "ally", "initiative": 90}]
+    r_doc = resolve_combat_round(
+        rule_system=RuleSystem.COC7_LITE,
+        combat=combat_doc,
+        character=doc,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(actor_name="白露", side="ally", action_type="heal", ability_name="外科清创稳症", target_name="白露")
+        ],
+    )
+    assert "流血" not in doc.conditions
+    assert "戒备" in doc.conditions
+    assert any("止血解除[流血]" in line for line in r_doc.log_lines)
 
     # 3) 端到端：CoC 私家侦探非战斗 `/w 用 现场细勘` 挂[洞察]并向 DM 注入专业调查提示；低 SAN 拦截禁忌技
     async def _run() -> None:
@@ -1012,21 +1052,21 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
         messenger = FakeMessenger()
         backend = FakeLlmBackend(
             responses=[
-                # 1) 开场 DM
+                # 1) 回合 1 DM 阶段 1（请求侦查检定，验证[洞察]生效后自动消耗不滞留）
                 json.dumps(
                     {
-                        "scene_title": "钟楼门厅",
-                        "scene_location": "旧钟楼",
-                        "time_label": "23:15",
-                        "opening_narration": "暴雨拍打铁门，门厅弥漫铁锈味。",
-                        "suggested_actions": ["细勘门厅", "查忏悔室", "上二楼"],
+                        "need_check": True,
+                        "check_request": {
+                            "skill_or_stat": "侦查",
+                            "difficulty": "regular",
+                            "reason": "细勘门厅脚印与门轴缝隙",
+                        },
                     },
                     ensure_ascii=False,
                 ),
-                # 2) 回合 DM 阶段 1
+                # 2) 回合 1 DM 阶段 2
                 json.dumps(
                     {
-                        "need_check": False,
                         "narration": "你借着专业勘察敏锐发现了门轴缝隙里的黄铜碎屑。",
                         "state_patch": {"suggested_actions": ["拾取碎屑", "上楼", "推开忏悔室"]},
                     },
@@ -1069,9 +1109,11 @@ def test_coc_grounded_abilities_san_cost_and_investigation_utility(
         assert camp is not None
         protag_after = await storage.get_character_by_id(camp.character_id)
         assert protag_after is not None
-        assert "洞察" in protag_after.conditions
-        # 校验传给 DM 的行动文本包含专业调查技强化提示
+        # 本回合非战斗侦查检定已吃到[洞察]并自动消耗，不再永久滞留
+        assert "洞察" not in protag_after.conditions
+        # 校验传给 DM 的行动文本包含专业调查技强化提示，且阶段 2 骰点事实里吃到了洞察精准+10
         assert any("已动用专业调查技" in call["user_prompt"] for call in backend.calls)
+        assert any("洞察精准+10" in call["user_prompt"] for call in backend.calls)
 
         # 习得带 SAN 代价的《枯萎术》并在低 SAN 时被 `/w` 前置拦截
         learn_character_ability(protag_after, "枯萎术")

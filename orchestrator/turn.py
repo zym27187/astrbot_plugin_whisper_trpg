@@ -11,6 +11,7 @@ from ..core.abilities import (
     check_and_unlock_advanced_abilities,
     clear_combat_temp_buffs,
     detect_unknown_ability_cast,
+    effective_san_restore_cap,
     ensure_character_abilities,
     extract_ability_cast_from_text,
     find_character_ability,
@@ -603,10 +604,22 @@ class TurnMixin:
                                 tgt.hp = min(tgt.hp_max, tgt.hp + heal_amt)
                                 if old_hp <= 0 and tgt.hp > 0 and "濒死" in tgt.conditions:
                                     tgt.conditions.remove("濒死")
-                                sub_notes.append(f"{tgt.name} HP {old_hp}→{tgt.hp}")
+                                bleed_cleared: list[str] = []
+                                if ab.kind == "heal" and ab.tier == "advanced":
+                                    bleed_cleared = [
+                                        c for c in tgt.conditions if any(k in c for k in ("流血", "失血", "出血"))
+                                    ]
+                                    if bleed_cleared:
+                                        tgt.conditions = [c for c in tgt.conditions if c not in bleed_cleared]
+                                sub_notes.append(
+                                    f"{tgt.name} HP {old_hp}→{tgt.hp}"
+                                    + ("(止血)" if bleed_cleared else "")
+                                )
                                 t_pref = f"[{tgt.name}] " if tgt.name != character.name else ""
                                 out_of_combat_changes.append(
-                                    f"{t_pref}💚 HP {old_hp}→{tgt.hp}（{ab.name} {heal_detail}）"
+                                    f"{t_pref}💚 HP {old_hp}→{tgt.hp}（{ab.name} {heal_detail}"
+                                    + (f" · 解除{'/'.join(bleed_cleared)}" if bleed_cleared else "")
+                                    + "）"
                                 )
                         for tgt in targets:
                             if ab.apply_condition and ab.apply_condition not in tgt.conditions and len(tgt.conditions) < 8:
@@ -616,9 +629,10 @@ class TurnMixin:
                                 out_of_combat_changes.append(
                                     f"{t_pref}✨ 获得[{ab.apply_condition}]（{ab.name}）"
                                 )
-                            if ab.san_restore > 0 and tgt.san < tgt.san_max:
+                            san_cap = effective_san_restore_cap(tgt)
+                            if ab.san_restore > 0 and tgt.san < san_cap:
                                 old_s = tgt.san
-                                tgt.san = min(tgt.san_max, tgt.san + ab.san_restore)
+                                tgt.san = min(san_cap, tgt.san + ab.san_restore)
                                 if tgt.san > old_s:
                                     lbl = "SAN" if tgt.rule_system == RuleSystem.COC7_LITE else "精神"
                                     sub_notes.append(f"{tgt.name} {lbl}+{tgt.san - old_s}")
@@ -842,6 +856,8 @@ class TurnMixin:
                             if matched_actor is not None:
                                 actor_char = matched_actor
                         res_item = perform_check(actor_char, req_item)
+                        # 非战斗探索检定生效后即消耗本次临时增益，避免单次 Buff 永久滞留全探索阶段
+                        clear_combat_temp_buffs([actor_char])
                         mark_note = record_check_growth(actor_char, res_item)
                         if mark_note:
                             combat_changes.append(mark_note)
@@ -943,6 +959,8 @@ class TurnMixin:
                         if matched_actor is not None:
                             actor_char = matched_actor
                     dice_res = perform_check(actor_char, check_req)
+                    # 非战斗探索检定生效后即消耗本次临时增益，避免单次 Buff 永久滞留全探索阶段
+                    clear_combat_temp_buffs([actor_char])
                     mark_note = record_check_growth(actor_char, dice_res)
                     if mark_note:
                         combat_changes.append(mark_note)

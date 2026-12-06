@@ -586,13 +586,13 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             "理性口径定调",
             kind="buff",
             tier="advanced",
-            mp_cost=3,
+            mp_cost=2,
             cooldown=3,
             skill_or_stat="话术",
-            apply_condition="沉着",
+            apply_condition="专注",
             san_restore=3,
             target_scope="all_allies",
-            description="临危用通俗合理的现实口径暂时压住众人恐慌，稳固全队理智并赋予沉着。",
+            description="临危用通俗合理的现实口径暂时压住众人恐慌，稳固全队理智并赋予专注（检定+10与奖励骰）。",
         ),
     ),
     "急诊医生": (
@@ -602,7 +602,7 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="急救",
-            damage_expr="1d6+2",
+            damage_expr="1d6+1",
             target_scope="ally",
             description="迅速按压止血并绷带固定创口，稳定治疗伤员并可抢救濒死队友。",
         ),
@@ -624,10 +624,10 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             mp_cost=2,
             cooldown=3,
             skill_or_stat="医学",
-            damage_expr="1d8+2",
+            damage_expr="1d8+3",
             apply_condition="戒备",
             target_scope="ally",
-            description="火线执行精细清创、缝合与体征稳定，大幅恢复单体伤势并稳固防护。",
+            description="火线执行精细清创、止血缝合与体征稳定，大幅恢复单体伤势、止住流血并稳固防护。",
         ),
     ),
     "古董鉴定师": (
@@ -752,21 +752,21 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             skill_or_stat="神秘学",
             apply_condition="戒备",
             san_restore=2,
-            target_scope="all_allies",
-            description="用粉笔与古旧护符沿脚下划出传统防线，为全队提供心理慰藉、少许稳心与戒备减伤。",
+            target_scope="ally",
+            description="用粉笔与古旧护符在身旁划出传统防线，为一名同伴提供心理慰藉、少许稳心与戒备减伤。",
         ),
         _ab(
             "残缺旧印刻画",
             kind="attack",
             tier="advanced",
-            mp_cost=3,
-            san_cost=2,
+            mp_cost=2,
+            san_cost=1,
             cooldown=3,
             skill_or_stat="神秘学",
-            damage_expr="1d10+2",
+            damage_expr="1d8+3",
             apply_condition="恐惧",
             target_scope="enemy",
-            description="冒着理智受损的风险强行按残卷刻画禁忌印记，灼痛并震慑异常目标（代价：消耗 2 SAN）。",
+            description="冒着轻微理智损耗按残卷临场刻画禁忌印记，灼痛并震慑异常目标（代价：消耗 1 SAN）。",
         ),
     ),
     "图书管理员": (
@@ -787,7 +787,7 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             cooldown=2,
             skill_or_stat="历史",
             apply_condition="沉着",
-            san_restore=3,
+            san_restore=2,
             target_scope="all_allies",
             description="用冷静克制的语调把混乱遭遇整理为清晰事实，安抚全队理智并赋予沉着。",
         ),
@@ -822,7 +822,7 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             cooldown=2,
             skill_or_stat="精神分析",
             apply_condition="沉着",
-            san_restore=5,
+            san_restore=4,
             target_scope="ally",
             description="运用专业危机干预与嗅盐唤醒受惊同伴，显著稳固理智并赋予沉着。",
         ),
@@ -834,7 +834,7 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             cooldown=3,
             skill_or_stat="精神分析",
             apply_condition="专注",
-            san_restore=5,
+            san_restore=4,
             target_scope="all_allies",
             description="引导全队以现实感官建立心理锚点驱散恐慌阴霾，全员回 SAN 并进入专注状态。",
         ),
@@ -861,16 +861,16 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             description="用军用急救绷带迅速加压止血，帮自己或战友顶过危急伤情。",
         ),
         _ab(
-            "殿后死守反击",
-            kind="defend",
+            "老兵绝境点杀",
+            kind="attack",
             tier="advanced",
             mp_cost=2,
             cooldown=3,
-            skill_or_stat="格斗",
-            apply_condition="戒备",
-            san_restore=1,
-            target_scope="all_allies",
-            description="老兵经验爆发，稳占窄口替全队死守退路，本轮全员获得强力掩护减伤与戒备。",
+            skill_or_stat="射击",
+            damage_expr="1d10+2",
+            apply_condition="倒地",
+            target_scope="enemy",
+            description="在危急关头沉稳屏息打出教科书级致命点射，重创目标并将其击倒。",
         ),
     ),
     "悬疑作家": (
@@ -878,11 +878,11 @@ _COC_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             "虚招话术误导",
             kind="debuff",
             mp_cost=1,
-            cooldown=2,
-            skill_or_stat="话术",
+            cooldown=1,
+            skill_or_stat="心理学",
             apply_condition="倒地",
             target_scope="enemy",
-            description="故意抛出真假难辨的言语陷阱诱使对手踏空或露怯，令其失衡受阻。",
+            description="看穿对手心理预期并抛出言语陷阱诱使其踏空失衡，迅速打断攻势。",
         ),
         _ab(
             "冷静线索复盘",
@@ -1314,12 +1314,12 @@ _LEARNABLE_ABILITY_CATALOG: dict[RuleSystem, dict[str, CharacterAbility]] = {
             tier="learned",
             mp_cost=3,
             san_cost=2,
-            cooldown=2,
+            cooldown=3,
             skill_or_stat="神秘学",
-            damage_expr="1d10+2",
+            damage_expr="2d6+2",
             apply_condition="恐惧",
             target_scope="enemy",
-            description="依古籍法门耗费心神与理智绘制真正有效的旧印，重创并逼退异界造物（代价：消耗 2 SAN）。",
+            description="依古籍完整法门耗费心神与理智绘制真正有效的旧印，重创并逼退异界造物（代价：消耗 2 SAN）。",
         ),
         "枯萎术": _ab(
             "枯萎术",
@@ -1329,10 +1329,10 @@ _LEARNABLE_ABILITY_CATALOG: dict[RuleSystem, dict[str, CharacterAbility]] = {
             san_cost=3,
             cooldown=3,
             skill_or_stat="意志",
-            damage_expr="1d10+3",
+            damage_expr="2d6+3",
             apply_condition="虚弱",
             target_scope="enemy",
-            description="源自禁忌典籍的恶毒神话法术，汲取目标生机并令其枯槁虚弱（代价：消耗 3 SAN）。",
+            description="源自禁忌典籍的恶毒神话法术，剧烈汲取目标生机并令其枯槁虚弱（代价：消耗 3 SAN）。",
         ),
         "凝神定心法": _ab(
             "凝神定心法",
@@ -1361,12 +1361,12 @@ _LEARNABLE_ABILITY_CATALOG: dict[RuleSystem, dict[str, CharacterAbility]] = {
             "强光掩护脱身",
             kind="debuff",
             tier="learned",
-            mp_cost=1,
+            mp_cost=2,
             cooldown=2,
             skill_or_stat="侦查",
             apply_condition="致盲",
-            target_scope="enemy",
-            description="抓住视野死角施放强光晃盲对手，为自己或同伴争取脱身空间。",
+            target_scope="all_enemies",
+            description="抓住视野死角引爆强光晃盲视野内的敌群，为小队争取宝贵的脱身空间。",
         ),
     },
     RuleSystem.FREEFORM: {
@@ -1523,11 +1523,12 @@ def sanitize_ability(
             elif ab.kind == "debuff":
                 cap, fallback = (4.5, "1d6+1")
             else:
-                cap, fallback = (
-                    (9.5, "1d10+3")
-                    if (is_advanced or ab.san_cost > 0)
-                    else (7.5, "1d8+2")
-                )
+                if ab.san_cost >= 2:
+                    cap, fallback = (10.0, "2d6+3")
+                elif is_advanced or ab.san_cost > 0:
+                    cap, fallback = (8.5, "1d10+3")
+                else:
+                    cap, fallback = (7.5, "1d8+2")
             if avg is None or avg > cap:
                 ab.damage_expr = fallback
         elif ab.kind in ("attack", "aoe", "heal"):
@@ -1716,7 +1717,7 @@ _FALLBACK_POOLS: dict[RuleSystem, tuple[CharacterAbility, ...]] = {
             mp_cost=1,
             cooldown=1,
             skill_or_stat="格斗",
-            damage_expr="1d6+1",
+            damage_expr="1d6+2",
             target_scope="enemy",
             description="借手边物件与求生本能果断反击，迫退近身威胁。",
         ),
@@ -2179,6 +2180,19 @@ _TEMP_COMBAT_BUFFS: tuple[str, ...] = (
     "狂热",
     "再生",
 )
+
+
+def effective_san_restore_cap(character: CharacterSheet) -> int:
+    """计算稳心/心理安抚类主动技可恢复的理智上限。
+
+    CoC 7e 下，安抚与精神分析只能恢复受损的理智，不能把 SAN 刷高到超过角色
+    自身意志基准（POW）；若当前 SAN 已因剧情奖励高于 POW，则保留当前值不倒扣。
+    """
+    if character.rule_system == RuleSystem.COC7_LITE:
+        pow_val = int(character.attributes.get("POW", 0))
+        if pow_val > 0:
+            return min(character.san_max, max(pow_val, character.san))
+    return character.san_max
 
 
 def clear_combat_temp_buffs(characters: Iterable[CharacterSheet]) -> int:
