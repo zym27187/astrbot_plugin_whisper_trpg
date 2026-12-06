@@ -15,11 +15,13 @@ from .backend import (
     LlmSafetyBlockedError,
     PovDecisionResult,
     PovSceneProposal,
+    clean_fallback_text,
     extract_json_object,
     format_llm_error,
     is_safety_error,
     is_safety_refusal_text,
     pick_random_mutator,
+    strip_thinking_blocks,
 )
 from .creation_prompts import CreationLlmMixin
 from .play_prompts import PlayLlmMixin
@@ -39,11 +41,13 @@ __all__ = [
     "PovSceneProposal",
     "SCENARIO_MUTATOR_POOL",
     "TrpgLlmService",
+    "clean_fallback_text",
     "extract_json_object",
     "format_llm_error",
     "is_safety_error",
     "is_safety_refusal_text",
     "pick_random_mutator",
+    "strip_thinking_blocks",
 ]
 
 
@@ -57,6 +61,31 @@ class TrpgLlmService(CreationLlmMixin, PlayLlmMixin):
             or "你是一名被迫卷入未知冒险的吐槽役主角，脑海里总回响着一群吵闹但偶尔靠谱的神秘低语。"
         )
 
+    async def _complete_text(
+        self,
+        *,
+        role: str,
+        umo: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        """执行纯文本补全：自动剥离 <think> 思考块并拦截模型软拒答文本。"""
+        raw = await self._backend.complete(
+            role=role,
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        cleaned = strip_thinking_blocks(raw)
+        if is_safety_refusal_text(cleaned or raw):
+            logger.warning("纯文本 LLM 返回内容安全软拒绝文本（role=%s），已拦截避免落库", role)
+            raise LlmSafetyBlockedError(
+                f"模型安全策略拒绝响应（role={role}）",
+                role=role,
+                reason=(cleaned or raw)[:160],
+            )
+        return cleaned
+
     async def _complete_json(
         self,
         *,
@@ -65,7 +94,7 @@ class TrpgLlmService(CreationLlmMixin, PlayLlmMixin):
         system_prompt: str,
         user_prompt: str,
     ) -> tuple[dict[str, Any] | None, str]:
-        """调用 LLM 并提取 JSON，解析失败时自动带纠错指令重试 1 次。"""
+        """调用 LLM 并提取 JSON，解析失败时自动保留原上下文并带纠错指令重试 1 次。"""
         raw = await self._backend.complete(
             role=role,
             umo=umo,
@@ -83,9 +112,11 @@ class TrpgLlmService(CreationLlmMixin, PlayLlmMixin):
                 reason=raw[:160],
             )
 
+        tail_preview = strip_thinking_blocks(raw)[-800:] or raw[-800:]
         retry_prompt = (
-            "你上一次的输出不是合法 JSON。请严格只输出一个合法 JSON 对象，不要包含多余解释。\n"
-            f"上一次输出：\n{raw[:1200]}"
+            f"{user_prompt[:3000]}\n\n"
+            "【格式纠错】你上一次的输出不是合法 JSON。请严格只输出一个合法 JSON 对象，不要包含 Markdown 围栏或多余解释。\n"
+            f"上一次失败输出片段：\n{tail_preview}"
         )
         raw_retry = await self._backend.complete(
             role=role,

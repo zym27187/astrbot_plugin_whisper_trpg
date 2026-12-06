@@ -6,11 +6,16 @@ import asyncio
 import base64
 import binascii
 import io
+import ipaddress
 import logging
+import os
 import re
+import secrets
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import unquote, urljoin, urlparse
 
 import aiohttp
 from PIL import Image as PilImage
@@ -23,6 +28,8 @@ from ..core.models import (
     RuleSystem,
     StatePatch,
 )
+
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
 try:
     from astrbot.api import logger
@@ -66,7 +73,7 @@ class AstrBotGptImageBackend:
         self._timeout_seconds = max(20, int(timeout_seconds))
 
     def is_available(self) -> bool:
-        return bool(self._provider_ids)
+        return bool(self._provider_ids) and bool(self._resolve_providers())
 
     def _resolve_providers(self) -> list[Any]:
         providers: list[Any] = []
@@ -111,9 +118,9 @@ class AstrBotGptImageBackend:
                     timeout=self._timeout_seconds,
                 )
                 img_bytes = await self._extract_image_bytes(response)
-                if img_bytes:
+                if img_bytes and _is_valid_image_bytes(img_bytes):
                     return img_bytes
-                logger.warning("GPT 生图 Provider 未返回图片内容，尝试下一个备用 Provider。")
+                logger.warning("GPT 生图 Provider 未返回有效图片内容，尝试下一个备用 Provider。")
             except TimeoutError:
                 logger.warning("GPT 生图调用超时（%ss），尝试下一个备用 Provider。", self._timeout_seconds)
             except Exception as exc:
@@ -148,19 +155,19 @@ class AstrBotGptImageBackend:
             return _safe_b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
             return await _download_bytes(source)
-        if source.startswith("file:///"):
-            path = Path(source[8:])
-            return path.read_bytes() if path.is_file() else None
+        if source.startswith("file://"):
+            path = resolve_file_uri_to_path(source)
+            return read_local_image_bytes_safe(path) if path is not None else None
         if source:
-            path = Path(source)
-            if path.is_file():
-                return path.read_bytes()
+            data = read_local_image_bytes_safe(Path(source))
+            if data:
+                return data
         converter = getattr(comp, "convert_to_file_path", None)
         if callable(converter):
             try:
                 local = await converter()
-                if local and Path(local).is_file():
-                    return Path(local).read_bytes()
+                if local:
+                    return read_local_image_bytes_safe(Path(local))
             except Exception:
                 return None
         return None
@@ -192,26 +199,151 @@ def _safe_b64decode(payload: str) -> bytes | None:
             return None
 
 
-async def _download_bytes(url: str, timeout_seconds: int = 30) -> bytes | None:
+def resolve_file_uri_to_path(uri: str) -> Path | None:
+    """安全解析 file:// URI（正确兼容 POSIX `/root/...` 与 Windows `C:/...` 及 URL 编码）。"""
     try:
+        parsed = urlparse(uri)
+        if parsed.scheme.lower() != "file":
+            return None
+        raw_path = unquote(parsed.path or "")
+        if not raw_path:
+            return None
+        # Windows 形如 /C:/path 剥离前导 /
+        if re.match(r"^/[A-Za-z]:/", raw_path):
+            raw_path = raw_path[1:]
+        return Path(raw_path)
+    except Exception:
+        return None
+
+
+def _is_valid_image_bytes(raw_bytes: bytes) -> bool:
+    """快速验证字节流是否为 Pillow 可识别的合法图像。"""
+    if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
+        return False
+    try:
+        with PilImage.open(io.BytesIO(raw_bytes)) as img:
+            img.verify()
+        return True
+    except Exception:
+        return False
+
+
+def read_local_image_bytes_safe(path: Path) -> bytes | None:
+    """带体积上限与图片有效性校验的本地图片读取，防止误读超大文件或非图片敏感文件。"""
+    try:
+        if not path.is_file():
+            return None
+        size = path.stat().st_size
+        if size <= 0 or size > MAX_IMAGE_BYTES:
+            return None
+        data = path.read_bytes()
+        return data if _is_valid_image_bytes(data) else None
+    except OSError:
+        return None
+
+
+def _is_public_safe_url(url: str) -> bool:
+    """校验 URL 协议与目标主机 IP，阻断回环、私网、链路本地与保留地址（防 SSRF）。"""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "localhost.localdomain"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            return ip.is_global
+        except ValueError:
+            pass
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        if not infos:
+            return False
+        for info in infos:
+            sockaddr = info[4]
+            ip_str = str(sockaddr[0]).split("%", 1)[0]
+            ip = ipaddress.ip_address(ip_str)
+            if not ip.is_global:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+async def _download_bytes(url: str, timeout_seconds: int = 30) -> bytes | None:
+    """安全下载远程图片字节（带 SSRF 校验、重定向复检、Content-Type 与流式体积上限）。"""
+    try:
+        current_url = url.strip()
         async with aiohttp.ClientSession() as session:
-            async with session.get(
-                url, timeout=aiohttp.ClientTimeout(total=timeout_seconds)
-            ) as resp:
-                if resp.status == 200:
-                    return await resp.read()
+            for _ in range(4):
+                if not await asyncio.to_thread(_is_public_safe_url, current_url):
+                    logger.warning("拦截非公网或非法图片 URL: %s", current_url[:120])
+                    return None
+                async with session.get(
+                    current_url,
+                    timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                    allow_redirects=False,
+                ) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location")
+                        if not loc:
+                            return None
+                        current_url = urljoin(current_url, loc)
+                        continue
+                    if resp.status != 200:
+                        return None
+                    ctype = str(resp.headers.get("Content-Type", "") or "").lower()
+                    if ctype and not (
+                        ctype.startswith("image/")
+                        or "octet-stream" in ctype
+                        or "binary" in ctype
+                    ):
+                        logger.warning("拒绝非图片响应类型 (%s): %s", ctype, current_url[:120])
+                        return None
+                    clen = resp.headers.get("Content-Length")
+                    if clen and clen.isdigit() and int(clen) > MAX_IMAGE_BYTES:
+                        logger.warning("远程图片超过体积上限 (%s bytes): %s", clen, current_url[:120])
+                        return None
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.content.iter_chunked(65536):
+                        total += len(chunk)
+                        if total > MAX_IMAGE_BYTES:
+                            logger.warning("远程图片流式读取超过体积上限，已中止下载")
+                            return None
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    return data or None
     except Exception as exc:
-        logger.warning("下载生图结果 URL 失败 (%s): %s", url, exc)
+        logger.warning("下载生图结果 URL 失败 (%s): %s", url[:120], exc)
     return None
 
 
 def save_validated_png(raw_bytes: bytes, dest_path: Path) -> Path | None:
-    """校验并归一化为标准 RGB/RGBA PNG 落盘，防止损坏字节导致发图失败。"""
+    """校验并归一化为标准 RGB PNG 原子落盘（临时文件 + os.replace），防止半写损坏与透明黑底。"""
     try:
+        if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
+            return None
         with PilImage.open(io.BytesIO(raw_bytes)) as img:
-            normalized = img.convert("RGB")
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = PilImage.new("RGBA", rgba.size, (245, 242, 236, 255))
+                bg.alpha_composite(rgba)
+                normalized = bg.convert("RGB")
+            else:
+                normalized = img.convert("RGB")
             dest_path.parent.mkdir(parents=True, exist_ok=True)
-            normalized.save(dest_path, format="PNG", optimize=True)
+            tmp_path = dest_path.with_name(f".{dest_path.name}.{secrets.token_hex(4)}.tmp")
+            try:
+                normalized.save(tmp_path, format="PNG", optimize=True)
+                os.replace(tmp_path, dest_path)
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
         return dest_path
     except Exception as exc:
         logger.warning("生图字节校验失败，跳过保存: %s", exc)

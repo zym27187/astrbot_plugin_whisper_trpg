@@ -122,6 +122,39 @@ secret_outline:
     - 四月相顺序（北上弦月·东新月·南下弦月·西满月）既是破茜妮莎月相的解法，也对应一层隐藏法术秘门
     - 茜妮莎背刺学姐、暗巷递信与艾拉瑞尔愿望书信三段「冷寂之心」幻境拼出悲剧全貌
     - 集齐恨意（黑星）、畏惧（黑日）、敬爱（蓝月）三枚情感印记合成「情感之钥」方能进入星光湖泊
+  preset_enemies:
+    - name: 星辰塔主·茜妮莎
+      hp: 30
+      ac: 14
+      attack_bonus: 5
+      damage_expr: 1d8+2
+      aoe_name: 残月寒芒扫射
+      aoe_damage_expr: 1d6+2
+      intent: 依四月相切换抗性与招式，善用星雾与冰棱远程压制；击碎或解开月相石柱可削弱其护盾
+    - name: 麦伦军团长
+      hp: 38
+      ac: 16
+      attack_bonus: 6
+      damage_expr: 1d10+3
+      aoe_name: 寒雾冲锋横扫
+      aoe_damage_expr: 1d8+2
+      intent: 半人马形态高速冲锋并协同角斗场弩炮压制；优先清理亲卫队可打断其指挥光环并引发心灵破绽
+    - name: 噩梦月影（蕾娜菈之影）
+      hp: 34
+      ac: 15
+      attack_bonus: 6
+      damage_expr: 1d8+3
+      aoe_name: 黯蚀月华震荡
+      aoe_damage_expr: 1d6+2
+      intent: 惧怕光耀攻击，借噩梦裂缝偷袭并共享「镜之两面」复苏机制，需与现实形态同步压血击破
+    - name: 冷寂化身
+      hp: 46
+      ac: 16
+      attack_bonus: 7
+      damage_expr: 2d6+3
+      aoe_name: 寒月如霜领域轰击
+      aoe_damage_expr: 1d8+3
+      intent: 挥舞冰晶长镰污染三座法阵并叠加冷寂层数，需与获救的艾拉瑞尔协同净化法阵方能彻底击溃
   threat_clock:
     - 极夜入林：冷寂渗透体表，冰雾遮蔽方向，10 天极夜倒计时启动
     - 深林侵蚀：冷寂层数攀升引发结晶化与噩梦幻影，军团戒备与花园梦魇步步紧逼

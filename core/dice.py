@@ -112,10 +112,34 @@ def dnd_proficiency_bonus(level: int) -> int:
     return 2 + (clamped - 1) // 4
 
 
+# D&D 5e 标准技能对应基础属性表（未熟练技能检定时自动读取对应属性调整值，而非退回 +0）
+_DND_SKILL_TO_STAT: dict[str, str] = {
+    "运动": "STR",
+    "特技": "DEX",
+    "巧手": "DEX",
+    "隐匿": "DEX",
+    "奥秘": "INT",
+    "历史": "INT",
+    "调查": "INT",
+    "自然": "INT",
+    "宗教": "INT",
+    "驯兽": "WIS",
+    "洞悉": "WIS",
+    "洞察": "WIS",
+    "医药": "WIS",
+    "察觉": "WIS",
+    "生存": "WIS",
+    "欺瞒": "CHA",
+    "威吓": "CHA",
+    "表演": "CHA",
+    "说服": "CHA",
+}
+
+
 def _resolve_character_value(character: CharacterSheet, key: str) -> tuple[str, int]:
     """在角色卡中解析检定目标数值。
 
-    按技能精确匹配 -> 技能模糊包含 -> 属性别名 -> 衍生值（SAN/幸运）-> 保底默认值的顺序查找。
+    按技能精确匹配 -> 技能模糊包含 -> 属性别名 -> D&D未熟练标准技能属性映射 -> 衍生值（SAN/幸运）-> 保底默认值的顺序查找。
 
     Args:
         character: 当前主角角色卡。
@@ -127,14 +151,16 @@ def _resolve_character_value(character: CharacterSheet, key: str) -> tuple[str, 
     raw = key.strip()
     lowered = raw.lower()
 
-    if raw in character.skills:
+    if raw and raw in character.skills:
         return raw, character.skills[raw]
     for alias in _SKILL_SYNONYMS.get(raw, ()):
         if alias in character.skills:
             return alias, character.skills[alias]
-    for skill_name, val in character.skills.items():
-        if skill_name.lower() == lowered or lowered in skill_name.lower() or skill_name.lower() in lowered:
-            return skill_name, val
+    if lowered:
+        for skill_name, val in character.skills.items():
+            sk_low = skill_name.lower()
+            if sk_low == lowered or lowered in sk_low or sk_low in lowered:
+                return skill_name, val
 
     for canonical, aliases in _STAT_ALIASES.items():
         if lowered == canonical.lower() or lowered in aliases:
@@ -148,6 +174,17 @@ def _resolve_character_value(character: CharacterSheet, key: str) -> tuple[str, 
     for attr_name, val in character.attributes.items():
         if attr_name.lower() == lowered:
             return attr_name, val
+
+    # D&D 5e 未熟练的标准技能，回退至其对应的 6 维基础属性
+    if character.rule_system == RuleSystem.DND5E_LITE and raw:
+        mapped_stat = _DND_SKILL_TO_STAT.get(raw)
+        if mapped_stat is None:
+            for sk_name, stat_code in _DND_SKILL_TO_STAT.items():
+                if raw in sk_name or sk_name in raw:
+                    mapped_stat = stat_code
+                    break
+        if mapped_stat and mapped_stat in character.attributes:
+            return f"{raw}({mapped_stat})", character.attributes[mapped_stat]
 
     # Freeform 特长/弱点加减值
     if character.rule_system == RuleSystem.FREEFORM:
@@ -175,6 +212,7 @@ _DEBUFF_CONDITION_KEYWORDS: tuple[str, ...] = (
     "倒地",
     "眩晕",
     "麻痹",
+    "冰冻",
     "束缚",
     "恐惧",
     "临时疯狂",
@@ -323,18 +361,16 @@ def _perform_coc7_check(character: CharacterSheet, request: CheckRequest) -> Dic
     bp = max(-2, min(2, request.bonus_penalty))
     ones = _RNG.randint(0, 9)
     tens_candidates = [_RNG.randint(0, 9) for _ in range(1 + abs(bp))]
+    rolls = [100 if (t == 0 and ones == 0) else t * 10 + ones for t in tens_candidates]
     if bp > 0:
-        chosen_tens = min(tens_candidates)
+        roll_val = min(rolls)
         expr = f"1d100(奖励骰x{bp})"
     elif bp < 0:
-        chosen_tens = max(tens_candidates)
+        roll_val = max(rolls)
         expr = f"1d100(惩罚骰x{abs(bp)})"
     else:
-        chosen_tens = tens_candidates[0]
+        roll_val = rolls[0]
         expr = "1d100"
-
-    roll_val = 100 if (chosen_tens == 0 and ones == 0) else chosen_tens * 10 + ones
-    rolls = [100 if (t == 0 and ones == 0) else t * 10 + ones for t in tens_candidates]
 
     # 判定成功等级
     fumble_threshold = 100 if effective_skill >= 50 else 96
@@ -607,7 +643,7 @@ def initialize_combat_state(
         if not isinstance(item, dict):
             continue
         enemy = CombatEnemy.from_dict(item)
-        # 避免同名敌人导致目标匹配歧义
+        # 避免同名敌人导致目标匹配歧义（配合 _match_enemy 两阶段精确优先匹配，零冲突）
         base_name = enemy.name
         cnt = used_names.get(base_name, 0) + 1
         used_names[base_name] = cnt
@@ -717,10 +753,14 @@ class CombatRoundOutcome:
 
 
 def _match_ally(name: str, allies: list[CharacterSheet]) -> CharacterSheet | None:
-    if not name:
+    cleaned = name.strip()
+    if not cleaned:
         return None
     for ch in allies:
-        if ch.name == name or name in ch.name or (ch.owner_name and ch.owner_name == name):
+        if ch.name == cleaned or (ch.owner_name and ch.owner_name == cleaned):
+            return ch
+    for ch in allies:
+        if cleaned in ch.name or ch.name in cleaned:
             return ch
     return None
 
@@ -729,9 +769,13 @@ def _match_enemy(name: str, enemies: list[CombatEnemy], *, alive_only: bool = Tr
     pool = [e for e in enemies if e.is_alive] if alive_only else enemies
     if not pool:
         return None
-    if name:
+    cleaned = name.strip()
+    if cleaned:
         for e in pool:
-            if e.name == name or name in e.name or e.name in name:
+            if e.name == cleaned:
+                return e
+        for e in pool:
+            if cleaned in e.name or e.name in cleaned:
                 return e
     return pool[0]
 
@@ -774,8 +818,8 @@ def _roll_enemy_attack(
         eff_skill = max(20, skill - dodge_penalty)
         ones = _RNG.randint(0, 9)
         tens_pool = [_RNG.randint(0, 9) for _ in range(2 if disadvantage else 1)]
-        chosen_tens = max(tens_pool) if disadvantage else tens_pool[0]
-        roll_val = 100 if (chosen_tens == 0 and ones == 0) else chosen_tens * 10 + ones
+        cand_rolls = [100 if (t == 0 and ones == 0) else t * 10 + ones for t in tens_pool]
+        roll_val = max(cand_rolls) if disadvantage else cand_rolls[0]
         crit = roll_val <= 5
         hit = roll_val <= eff_skill
         tag = (
@@ -803,7 +847,7 @@ def _roll_enemy_attack(
 
 _ENEMY_HARD_CC: tuple[str, ...] = ("眩晕", "麻痹", "冰冻")
 _ENEMY_SOFT_CC: tuple[str, ...] = ("致盲", "倒地", "束缚", "恐惧", "虚弱")
-_ENEMY_DOT_CONDS: tuple[str, ...] = ("流血", "灼烧", "燃烧", "中毒", "剧毒")
+_ENEMY_DOT_CONDS: tuple[str, ...] = ("流血", "出血", "灼烧", "燃烧", "中毒", "剧毒", "冻伤", "腐蚀")
 
 
 def _apply_condition_to_enemy(enemy: CombatEnemy, cond: str) -> bool:
@@ -842,16 +886,17 @@ def resolve_combat_round(
         rule_supports_abilities,
         tick_ability_cooldowns,
     )
-    from .rules import consume_inventory_item
+    from .rules import consume_inventory_item, parse_inventory_entry
 
     def _default_combat_stat(actor_ch: CharacterSheet, mode: str) -> str:
         """为未显式指定 skill_or_stat 的战斗动作选择贴合规则与角色卡的默认属性/技能。"""
         if rule_system == RuleSystem.FREEFORM:
-            preferred = (
-                ("洞察", "口才", "机敏", "体魄")
-                if mode in ("heal", "buff", "debuff")
-                else ("机敏", "体魄", "洞察", "口才")
-            )
+            if mode == "escape":
+                preferred = ("机敏", "体魄", "洞察", "口才")
+            elif mode in ("heal", "buff", "debuff", "check"):
+                preferred = ("洞察", "口才", "机敏", "体魄")
+            else:
+                preferred = ("机敏", "体魄", "洞察", "口才")
             for key in preferred:
                 if key in actor_ch.attributes:
                     return key
@@ -862,6 +907,10 @@ def resolve_combat_round(
             return "医药" if rule_system == RuleSystem.DND5E_LITE else "急救"
         if mode == "debuff":
             return "察觉" if rule_system == RuleSystem.DND5E_LITE else "心理学"
+        if mode == "escape":
+            return "敏捷" if rule_system == RuleSystem.DND5E_LITE else "闪避"
+        if mode == "check":
+            return "察觉" if rule_system == RuleSystem.DND5E_LITE else "侦查"
         return "力量" if rule_system == RuleSystem.DND5E_LITE else "格斗"
 
     allies = [character, *(companions or [])]
@@ -1045,23 +1094,24 @@ def resolve_combat_round(
                 eff_action_type = "aoe"
 
             # 仅当 consume_item 真实存在于角色背包中时才视为有效消耗品，防止口胡假道具绕过限权
-            consume_q = spec.consume_item.strip()
+            consume_q = parse_inventory_entry(spec.consume_item)[0] if spec.consume_item.strip() else ""
             has_consumable = False
             if consume_q:
                 for raw_inv in actor.inventory:
-                    inv_base = re.sub(r"\s*[x×\*]\s*\d+\s*$", "", raw_inv.strip(), flags=re.IGNORECASE)
+                    inv_base, _ = parse_inventory_entry(raw_inv)
                     if inv_base and (consume_q == inv_base or consume_q in inv_base or inv_base in consume_q):
                         has_consumable = True
                         break
             if ability_block_reason:
                 outcome.log_lines.append(
-                    f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} {ability_block_reason}，改以常规动作试探"
+                    f"   ↳ 🛡️ {actor.name} {ability_block_reason}，改以常规动作试探"
                 )
                 eff_mp_cost = 0
                 eff_san_cost = 0
                 eff_damage_expr = ""
                 eff_cond = ""
                 eff_scope = ""
+                eff_san_restore = 0
                 if eff_action_type in ("aoe", "buff", "debuff", "heal"):
                     eff_action_type = "attack"
             elif not supports_abilities:
@@ -1079,7 +1129,7 @@ def resolve_combat_round(
             elif active_ability is None and not has_consumable:
                 if eff_action_type == "aoe":
                     outcome.log_lines.append(
-                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} 未施放范围主动技或消耗品，转为常规单体攻击"
+                        f"   ↳ 🛡️ {actor.name} 未施放范围主动技或消耗品，转为常规单体攻击"
                     )
                     eff_action_type = "attack"
                     eff_damage_expr = ""
@@ -1087,17 +1137,19 @@ def resolve_combat_round(
                     eff_scope = ""
                 elif eff_action_type in ("buff", "debuff"):
                     outcome.log_lines.append(
-                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} 未施放对应辅助/控场技能，转为常规战术试探"
+                        f"   ↳ 🛡️ {actor.name} 未施放对应辅助/控场技能，转为常规战术试探"
                     )
                     eff_action_type = "check"
                     eff_damage_expr = ""
                     eff_cond = ""
                     eff_scope = ""
                 else:
-                    # 常规平砍/基础急救不得白嫖技能级异常状态或免费群体治疗
+                    # 常规平砍/基础急救不得白嫖技能级异常状态或免费群体治疗/防御
                     eff_cond = ""
                     if eff_action_type == "heal" and eff_scope == "all_allies":
                         eff_scope = "ally"
+                    if eff_action_type == "defend" and eff_scope == "all_allies":
+                        eff_scope = "self"
 
             res_ok, res_tag = _consume_ally_resources(
                 actor,
@@ -1107,15 +1159,21 @@ def resolve_combat_round(
             )
             if not res_ok:
                 outcome.log_lines.append(
-                    f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} 施放受阻（{res_tag}），改以普通动作试探"
+                    f"   ↳ 🛡️ {actor.name} 施放受阻（{res_tag}），改以普通动作试探"
                 )
                 active_ability = None
                 ability_banner = ""
+                eff_damage_expr = ""
                 eff_cond = ""
+                eff_scope = ""
                 eff_san_restore = 0
                 eff_san_cost = 0
                 if eff_action_type in ("aoe", "buff", "debuff"):
                     eff_action_type = "attack"
+                elif eff_action_type == "heal":
+                    eff_scope = "ally"
+                elif eff_action_type == "defend":
+                    eff_scope = "self"
             elif active_ability is not None:
                 if active_ability.cooldown > 0:
                     active_ability.cd_left = active_ability.cooldown
@@ -1261,7 +1319,20 @@ def resolve_combat_round(
                         cond_tag = ""
                         if eff_cond and _apply_condition_to_ally(ally_t, eff_cond):
                             cond_tag = f"+{eff_cond}"
-                        healed_parts.append(f"{ally_t.name}({old_hp}→{ally_t.hp}{rev_tag}{cond_tag})")
+                        san_tag = ""
+                        san_cap = effective_san_restore_cap(ally_t)
+                        if eff_san_restore > 0 and ally_t.san < san_cap:
+                            old_san = ally_t.san
+                            ally_t.san = min(san_cap, ally_t.san + eff_san_restore)
+                            delta_s = ally_t.san - old_san
+                            if delta_s > 0:
+                                san_lbl = "SAN" if ally_t.rule_system == RuleSystem.COC7_LITE else "精神"
+                                san_tag = f"/{san_lbl}+{delta_s}"
+                                prefix = f"[{ally_t.name}] " if ally_t.name != character.name else ""
+                                outcome.changes.append(
+                                    f"{prefix}🧠 {san_lbl} {old_san}→{ally_t.san} (+{delta_s})"
+                                )
+                        healed_parts.append(f"{ally_t.name}({old_hp}→{ally_t.hp}{rev_tag}{cond_tag}{san_tag})")
                         if ally_t.hp != old_hp or cond_tag:
                             outcome.changes.append(
                                 f"💚 {ally_t.name} HP {old_hp}→{ally_t.hp}"
@@ -1302,9 +1373,22 @@ def resolve_combat_round(
                         cond_note = ""
                         if eff_cond and _apply_condition_to_ally(target_ally, eff_cond):
                             cond_note = f"｜附加[{eff_cond}]"
+                        san_note = ""
+                        san_cap = effective_san_restore_cap(target_ally)
+                        if eff_san_restore > 0 and target_ally.san < san_cap:
+                            old_san = target_ally.san
+                            target_ally.san = min(san_cap, target_ally.san + eff_san_restore)
+                            delta_s = target_ally.san - old_san
+                            if delta_s > 0:
+                                san_lbl = "SAN" if target_ally.rule_system == RuleSystem.COC7_LITE else "精神"
+                                san_note = f"｜{san_lbl}+{delta_s}"
+                                prefix = f"[{target_ally.name}] " if target_ally.name != character.name else ""
+                                outcome.changes.append(
+                                    f"{prefix}🧠 {san_lbl} {old_san}→{target_ally.san} (+{delta_s})"
+                                )
                         bleed_note = f"｜止血解除[{'/'.join(bleed_cleared)}]" if bleed_cleared else ""
                         outcome.log_lines.append(
-                            f"{step_no}. [先攻 {init_val}] 💚 {actor.name}{res_tag} {skill_prefix} 治疗【{target_ally.name}】｜回复 {heal_detail}{cond_note}{bleed_note}｜HP {old_hp}→{target_ally.hp}{revive_tag}"
+                            f"{step_no}. [先攻 {init_val}] 💚 {actor.name}{res_tag} {skill_prefix} 治疗【{target_ally.name}】｜回复 {heal_detail}{cond_note}{san_note}{bleed_note}｜HP {old_hp}→{target_ally.hp}{revive_tag}"
                         )
                         outcome.changes.append(
                             f"💚 {target_ally.name} HP {old_hp}→{target_ally.hp}"
@@ -1485,6 +1569,11 @@ def resolve_combat_round(
                 protected_list: list[CharacterSheet] = []
                 if eff_scope == "all_allies":
                     protected_list = [a for a in allies if a.hp > 0]
+                elif eff_scope == "self":
+                    protected_list = [actor]
+                elif eff_scope == "ally" and spec.target_name:
+                    protected = _match_ally(spec.target_name, allies)
+                    protected_list = [protected] if protected is not None else [actor]
                 else:
                     protected_list = [actor]
                     if spec.target_name:
@@ -1507,7 +1596,10 @@ def resolve_combat_round(
                         outcome.changes.append(f"{prefix}✨ 获得护持：{eff_cond}")
                     if defend_heal_amt > 0 and p_ally.hp < p_ally.hp_max:
                         old_hp = p_ally.hp
+                        was_dying = old_hp <= 0
                         p_ally.hp = min(p_ally.hp_max, p_ally.hp + defend_heal_amt)
+                        if was_dying and p_ally.hp > 0 and "濒死" in p_ally.conditions:
+                            p_ally.conditions.remove("濒死")
                         if p_ally.hp > old_hp:
                             outcome.changes.append(
                                 f"{prefix}💚 HP {old_hp}→{p_ally.hp} (+{p_ally.hp - old_hp})"
@@ -1531,7 +1623,8 @@ def resolve_combat_round(
                     )
                     label_txt = f"{skill_prefix} " if skill_prefix else ""
                     cond_tip = f"并附加[{eff_cond}]" if eff_cond else ""
-                    heal_tip = f"｜全员回血 {defend_heal_detail}" if defend_heal_amt > 0 else ""
+                    heal_lbl = "全员回血" if eff_scope == "all_allies" else "回血"
+                    heal_tip = f"｜{heal_lbl} {defend_heal_detail}" if defend_heal_amt > 0 else ""
                     san_tip = (
                         f"｜稳固{'SAN' if rule_system == RuleSystem.COC7_LITE else '精神'}+{eff_san_restore}"
                         if san_restored_any
@@ -1547,7 +1640,7 @@ def resolve_combat_round(
 
             else:
                 req = CheckRequest(
-                    skill_or_stat=eff_skill or ("敏捷" if eff_action_type == "escape" else "察觉"),
+                    skill_or_stat=eff_skill or _default_combat_stat(actor, "escape" if eff_action_type == "escape" else "check"),
                     difficulty=spec.difficulty,
                     dc=spec.dc,
                     modifier=spec.modifier,
@@ -1562,6 +1655,10 @@ def resolve_combat_round(
                     outcome.primary_dice_result = res
                 if eff_action_type == "escape" and _is_hit_outcome(res.outcome):
                     outcome.escaped = True
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 🏃 {actor.name}（{req.reason}）｜{res.detail} → 成功脱离战圈！"
+                    )
+                    break
                 outcome.log_lines.append(
                     f"{step_no}. [先攻 {init_val}] 🎯 {actor.name}（{req.reason}）｜{res.detail}"
                 )
@@ -1588,9 +1685,14 @@ def resolve_combat_round(
                 old_ehp = enemy.hp
                 enemy.hp = max(0, enemy.hp - dot_dmg)
                 ko_str = " → 💀倒地！" if not enemy.is_alive else f"（剩 {enemy.hp}/{enemy.hp_max}）"
-                outcome.log_lines.append(
-                    f"   🔥 {enemy.name} 受[{dot_cond}]持续伤害 -{dot_dmg}HP（{old_ehp}→{enemy.hp}{ko_str}）"
-                )
+                if not enemy.is_alive:
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 🔥 {enemy.name} 受[{dot_cond}]持续伤害 -{dot_dmg}HP（{old_ehp}→{enemy.hp}{ko_str}）"
+                    )
+                else:
+                    outcome.log_lines.append(
+                        f"   🔥 {enemy.name} 受[{dot_cond}]持续伤害 -{dot_dmg}HP（{old_ehp}→{enemy.hp}{ko_str}）"
+                    )
                 outcome.changes.append(
                     f"🔥 {enemy.name} [{dot_cond}] -{dot_dmg}HP" + ("(击倒)" if not enemy.is_alive else "")
                 )
@@ -1643,11 +1745,11 @@ def resolve_combat_round(
                     )
                     if hit:
                         raw_dmg, _ = roll_damage(aoe_expr, rule_system=rule_system, critical=crit)
-                        if is_def:
-                            raw_dmg = max(1, raw_dmg - 2)
-                        if _has_condition_keyword(target_ally.conditions, _WARD_BUFF_KEYWORDS):
-                            raw_dmg = max(1, raw_dmg - 1)
                         dmg = min(max_enemy_dmg, raw_dmg)
+                        if is_def:
+                            dmg = max(1, dmg - 2)
+                        if _has_condition_keyword(target_ally.conditions, _WARD_BUFF_KEYWORDS):
+                            dmg = max(1, dmg - 1)
                         old_hp = target_ally.hp
                         target_ally.hp = max(0, target_ally.hp - dmg)
                         dying_mark = ""
@@ -1697,11 +1799,11 @@ def resolve_combat_round(
                     critical=crit,
                 )
                 has_ward = _has_condition_keyword(target_ally.conditions, _WARD_BUFF_KEYWORDS)
-                if is_def:
-                    raw_dmg = max(1, raw_dmg - 2)
-                if has_ward:
-                    raw_dmg = max(1, raw_dmg - 1)
                 dmg = min(max_enemy_dmg, raw_dmg)
+                if is_def:
+                    dmg = max(1, dmg - 2)
+                if has_ward:
+                    dmg = max(1, dmg - 1)
                 old_hp = target_ally.hp
                 target_ally.hp = max(0, target_ally.hp - dmg)
                 dying_tag = ""
@@ -1713,11 +1815,12 @@ def resolve_combat_round(
                 if is_def:
                     mitigate_parts.append("防御减伤")
                 if has_ward:
-                    ward_lbl = (
-                        "护佑减伤"
-                        if _has_condition_keyword(target_ally.conditions, ("护佑", "神佑"))
-                        else "戒备减伤"
-                    )
+                    if _has_condition_keyword(target_ally.conditions, ("护佑", "神佑")):
+                        ward_lbl = "护佑减伤"
+                    elif _has_condition_keyword(target_ally.conditions, ("掩护",)):
+                        ward_lbl = "掩护减伤"
+                    else:
+                        ward_lbl = "戒备减伤"
                     mitigate_parts.append(ward_lbl)
                 def_note = f"（{'/'.join(mitigate_parts)}）" if mitigate_parts else ""
                 outcome.log_lines.append(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
@@ -113,6 +114,19 @@ class MediaMixin:
             refs.append(reference_path)
         ref_list = refs or None
 
+        async def _notify_portrait_fail(msg: str) -> None:
+            if not notify_on_fail or self._closing:
+                return
+            try:
+                await self._messenger.send(
+                    group_umo,
+                    ReplyPayload(
+                        segments=[ForwardSegment(sender="🎨 角色立绘", text=msg)]
+                    ),
+                )
+            except Exception as send_exc:
+                logger.warning("推送立绘失败通知异常: %s", send_exc)
+
         async def _worker() -> None:
             assert self._image_backend is not None
             try:
@@ -123,32 +137,37 @@ class MediaMixin:
                 if self._closing or not self._storage.is_initialized:
                     return
                 if not raw_bytes:
-                    if notify_on_fail:
-                        await self._messenger.send(
-                            group_umo,
-                            ReplyPayload(
-                                segments=[
-                                    ForwardSegment(
-                                        sender="🎨 角色立绘",
-                                        text=f"⚠️ 为【{char_snapshot.name}】生成立绘未返回图片，请稍后重试。",
-                                    )
-                                ]
-                            ),
-                        )
-                    return
-
-                out_path = self._media_dir / "portraits" / f"portrait_{char_id}.png"
-                saved = save_validated_png(raw_bytes, out_path)
-                if saved is None:
+                    await _notify_portrait_fail(
+                        f"⚠️ 为【{char_snapshot.name}】生成立绘未返回图片，请稍后重试。"
+                    )
                     return
 
                 async with self._get_lock(group_umo):
+                    if not await self._storage.is_group_bound(group_umo):
+                        return
                     latest = await self._storage.get_character_by_id(char_id)
-                    if latest is None:
+                    if latest is None or latest.status not in (
+                        CharacterStatus.DRAFT,
+                        CharacterStatus.ACTIVE,
+                    ):
+                        return
+                    # 自动触发的后台立绘不覆盖玩家等待期间手动上传/设置的立绘
+                    if (
+                        not notify_on_fail
+                        and latest.portrait_path
+                        and Path(latest.portrait_path).is_file()
+                    ):
+                        return
+                    out_path = self._media_dir / "portraits" / f"portrait_{char_id}.png"
+                    saved = await asyncio.to_thread(save_validated_png, raw_bytes, out_path)
+                    if saved is None:
+                        await _notify_portrait_fail(
+                            f"⚠️ 为【{char_snapshot.name}】生成的立绘图片校验失败，请稍后重试。"
+                        )
                         return
                     latest.portrait_path = str(saved)
                     await self._storage.save_character(latest)
-                    card_img = self._render_card_if_enabled(latest)
+                    card_img = await asyncio.to_thread(self._render_card_if_enabled, latest)
 
                 segs = [
                     ForwardSegment(
@@ -175,6 +194,19 @@ class MediaMixin:
                 return
             except Exception as exc:
                 logger.warning("后台生成角色立绘异常: %s", exc)
+                await _notify_portrait_fail(
+                    f"⚠️ 为【{char_snapshot.name}】生成立绘时发生异常，请稍后重试。"
+                )
+            finally:
+                if reference_path:
+                    try:
+                        ref_p = Path(reference_path).resolve()
+                        refs_root = (self._media_dir / "refs").resolve()
+                        ref_p.relative_to(refs_root)
+                        if ref_p.is_file():
+                            ref_p.unlink()
+                    except (OSError, ValueError):
+                        pass
 
         self._spawn_bg_image_task(_worker())
         return True
@@ -220,6 +252,19 @@ class MediaMixin:
         loc = campaign.world_state.scene_location
         title = campaign.title
 
+        async def _notify_cg_fail(msg: str) -> None:
+            if not notify_on_fail or self._closing:
+                return
+            try:
+                await self._messenger.send(
+                    group_umo,
+                    ReplyPayload(
+                        segments=[ForwardSegment(sender="🎨 实况场景 CG", text=msg)]
+                    ),
+                )
+            except Exception as send_exc:
+                logger.warning("推送场景 CG 失败通知异常: %s", send_exc)
+
         async def _worker() -> None:
             assert self._image_backend is not None
             try:
@@ -229,24 +274,18 @@ class MediaMixin:
                 )
                 if self._closing or not self._storage.is_initialized:
                     return
+                if not await self._storage.is_group_bound(group_umo):
+                    return
                 if not raw_bytes:
-                    if notify_on_fail:
-                        await self._messenger.send(
-                            group_umo,
-                            ReplyPayload(
-                                segments=[
-                                    ForwardSegment(
-                                        sender="🎨 实况场景 CG",
-                                        text="⚠️ 场景插画生图未返回图片，请稍后重试。",
-                                    )
-                                ]
-                            ),
-                        )
+                    await _notify_cg_fail("⚠️ 场景插画生图未返回图片，请稍后重试。")
                     return
 
-                cg_name = f"cg_c{camp_id}_t{turn_no}_{abs(hash(trigger_reason)) % 100000}.png"
-                saved = save_validated_png(raw_bytes, self._media_dir / "cg" / cg_name)
+                cg_name = f"cg_c{camp_id}_t{turn_no}_{secrets.token_hex(4)}.png"
+                saved = await asyncio.to_thread(
+                    save_validated_png, raw_bytes, self._media_dir / "cg" / cg_name
+                )
                 if saved is None:
+                    await _notify_cg_fail("⚠️ 场景插画生图结果校验失败，请稍后重试。")
                     return
 
                 ref_note = (
@@ -269,6 +308,7 @@ class MediaMixin:
                 return
             except Exception as exc:
                 logger.warning("后台生成关键节点 CG 异常: %s", exc)
+                await _notify_cg_fail("⚠️ 场景插画生图过程中发生异常，请稍后重试。")
 
         self._spawn_bg_image_task(_worker())
         return True
@@ -282,10 +322,23 @@ class MediaMixin:
         user_name: str = "",
         extra_hint: str = "",
         reference_bytes: bytes | None = None,
+        operator_id: str = "",
+        is_admin: bool = True,
     ) -> ReplyPayload:
         """手动触发主角或群友队友的日系立绘生成（可选附带参考图二创）。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
         if not self._is_image_gen_ready():
             return ReplyPayload(text="⚠️ 当前暂未启用立绘生成功能。")
+        if (
+            self._config.restrict_sensitive_commands
+            and not is_admin
+            and not is_protagonist
+            and operator_id
+            and user_id
+            and operator_id != user_id
+        ):
+            return ReplyPayload(text="⚠️ 为防篡改他人立绘，仅本人或管理员可为其他群友重绘队友立绘。")
         if is_protagonist:
             char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
             if char is None:
@@ -306,8 +359,8 @@ class MediaMixin:
 
         ref_path_str = ""
         if reference_bytes:
-            ref_file = self._media_dir / "refs" / f"ref_char_{char.id}.png"
-            saved_ref = save_validated_png(reference_bytes, ref_file)
+            ref_file = self._media_dir / "refs" / f"ref_char_{char.id}_{secrets.token_hex(4)}.png"
+            saved_ref = await asyncio.to_thread(save_validated_png, reference_bytes, ref_file)
             if saved_ref is not None:
                 ref_path_str = str(saved_ref)
 
@@ -331,8 +384,17 @@ class MediaMixin:
         user_id: str = "",
         user_name: str = "",
         raw_bytes: bytes | None = None,
+        operator_id: str = "",
+        is_admin: bool = True,
     ) -> ReplyPayload:
         """零成本直接上传一张现成图片设为角色立绘（自动嵌进角色卡并作为后续场景 CG 锁脸参考）。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        if self._config.restrict_sensitive_commands and not is_admin:
+            if is_protagonist:
+                return ReplyPayload(text="⚠️ 为防篡改主角形象，仅管理员可执行 `/trpg 设主角立绘`。")
+            if operator_id and user_id and operator_id != user_id:
+                return ReplyPayload(text="⚠️ 为防篡改他人立绘，仅本人或管理员可为其他群友设置立绘。")
         if not raw_bytes:
             return ReplyPayload(
                 text="⚠️ 请在发送 `/trpg 设立绘 [@群友]`（或 `/trpg 设主角立绘`）时附带或引用一张图片！"
@@ -357,12 +419,12 @@ class MediaMixin:
                     )
 
             out_path = self._media_dir / "portraits" / f"portrait_{char.id}.png"
-            saved = save_validated_png(raw_bytes, out_path)
+            saved = await asyncio.to_thread(save_validated_png, raw_bytes, out_path)
             if saved is None:
                 return ReplyPayload(text="⚠️ 无法解析该图片文件，请换一张常见格式（PNG/JPG/WebP）重试。")
             char.portrait_path = str(saved)
             await self._storage.save_character(char)
-            card_img = self._render_card_if_enabled(char)
+            card_img = await asyncio.to_thread(self._render_card_if_enabled, char)
 
         header = (
             f"🖼️ 已将上传图片设为【{char.name}】的专属立绘！\n"
@@ -374,6 +436,8 @@ class MediaMixin:
         self, group_umo: str, extra_hint: str = ""
     ) -> ReplyPayload:
         """手动为当前跑团场景异步补画一张日系剧场 CG（不受自动冷却与张数上限限制）。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
         if not self._is_image_gen_ready():
             return ReplyPayload(text="⚠️ 当前暂未启用场景插画生成功能。")
         campaign = await self._storage.get_active_campaign(group_umo)
@@ -444,20 +508,23 @@ class MediaMixin:
             )
         return ReplyPayload(segments=segments)
 
-    def cleanup_stale_media(self, *, max_cards: int = 60, max_cgs: int = 80) -> int:
-        """清理超额的历史角色卡渲染图与场景 CG 缓存（保留立绘与指令速查图）。"""
+    def cleanup_stale_media(self, *, max_cards: int = 60, max_cgs: int = 80, max_refs: int = 20) -> int:
+        """清理超额的历史角色卡渲染图、临时参考图与场景 CG 缓存（保留立绘与指令速查图）。"""
         removed = 0
 
         def _prune(directory: Path, pattern: str, keep: int) -> int:
             if keep < 0 or not directory.is_dir():
                 return 0
-            files = sorted(
-                (p for p in directory.glob(pattern) if p.is_file()),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
+            entries: list[tuple[float, Path]] = []
+            for p in directory.glob(pattern):
+                try:
+                    if p.is_file():
+                        entries.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+            entries.sort(key=lambda item: item[0], reverse=True)
             cnt = 0
-            for old in files[keep:]:
+            for _, old in entries[keep:]:
                 try:
                     old.unlink()
                     cnt += 1
@@ -469,6 +536,7 @@ class MediaMixin:
         if isinstance(render_dir, Path):
             removed += _prune(render_dir, "card_*.png", max_cards)
         removed += _prune(self._media_dir / "cg", "cg_*.png", max_cgs)
+        removed += _prune(self._media_dir / "refs", "ref_*.png", max_refs)
         return removed
 
     def _remove_character_media_files(self, characters: list[CharacterSheet]) -> int:
@@ -498,8 +566,12 @@ class MediaMixin:
             if ch.id is not None:
                 cid = int(ch.id)
                 candidates.append((self._media_dir / "portraits" / f"portrait_{cid}.png", media_root))
-                candidates.append((self._media_dir / "refs" / f"ref_char_{cid}.png", media_root))
+                refs_dir = self._media_dir / "refs"
+                if refs_dir.is_dir():
+                    for ref_file in refs_dir.glob(f"ref_char_{cid}*.png"):
+                        candidates.append((ref_file, media_root))
                 if render_root is not None and isinstance(render_dir, Path) and render_dir.is_dir():
+                    candidates.append((render_dir / f"card_{cid}.png", render_root))
                     for card_file in render_dir.glob(f"card_{cid}_*.png"):
                         candidates.append((card_file, render_root))
             seen: set[str] = set()

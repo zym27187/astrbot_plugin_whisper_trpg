@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 
 from ..core.abilities import clear_combat_temp_buffs, reset_ability_cooldowns
@@ -209,7 +210,9 @@ class CampaignMixin:
                     mutated = {}
 
                 if mutated and isinstance(mutated.get("secret_outline"), dict):
-                    secret = dict(mutated["secret_outline"])
+                    merged_secret = copy.deepcopy(secret) if isinstance(secret, dict) else {}
+                    merged_secret.update(mutated["secret_outline"])
+                    secret = merged_secret
                     m_name = str(mutated.get("mutator_name", "")).strip()[:24] or m_label
                     m_hint = (
                         str(mutated.get("public_hint", "")).strip()[:120]
@@ -260,11 +263,12 @@ class CampaignMixin:
             # 筹备已转为正式团，清除筹备槽
             await self._storage.delete_preparation(group_umo)
 
-            # 将开团前已集结的同规则队友编入本局（按先来后到至 max_players - 1）
+            # 将开团前已集结的同规则队友编入本局（按先来后到至 max_players - 1），并清理残留队列
             admitted_members = await self._storage.bind_waiting_party_to_campaign(
                 group_umo,
                 int(campaign.id or 0),
                 max_companions=max(0, max_players - 1),
+                rule_system=campaign.rule_system,
             )
             companions = [
                 m.character
@@ -709,6 +713,7 @@ class CampaignMixin:
             if campaign.phase == CampaignPhase.PAUSED:
                 return ReplyPayload(text="ℹ️ 跑团已经处于暂停状态。")
             self._cancel_all_timers(group_umo)
+            cleared_whispers = len(self._pending_whispers.pop(group_umo, {}) or {})
             campaign.phase = CampaignPhase.PAUSED
             await self._storage.save_campaign(campaign)
             workday_tip = (
@@ -716,8 +721,13 @@ class CampaignMixin:
                 if self._config.enable_workday_auto_advance
                 else ""
             )
+            whisper_tip = (
+                f"（已同步清空本轮未结算的 {cleared_whispers} 条待收集低语）"
+                if cleared_whispers > 0
+                else ""
+            )
             return ReplyPayload(
-                text=f"⏸️ 已暂停《{campaign.title}》。发送 `/trpg 继续` 可随时恢复。{workday_tip}"
+                text=f"⏸️ 已暂停《{campaign.title}》{whisper_tip}。发送 `/trpg 继续` 可随时恢复。{workday_tip}"
             )
 
     async def resume_campaign(self, group_umo: str) -> ReplyPayload:
@@ -738,10 +748,13 @@ class CampaignMixin:
                 if auto_scheduled
                 else ""
             )
+            at_hint = (
+                " 或 `@我`" if self._config.whisper_capture_mode == "command_and_at" else ""
+            )
             return ReplyPayload(
                 text=(
                     f"▶️ 已恢复《{campaign.title}》（当前：{campaign.world_state.scene_location}）。\n"
-                    f"群友们可以继续通过 `/w 1~3`、`/w <建议>` 或 `@我` 传达脑内低语！{auto_tip}"
+                    f"群友们可以继续通过 `/w 1~3`、`/w <建议>`{at_hint} 传达脑内低语！{auto_tip}"
                 )
             )
 
@@ -807,48 +820,60 @@ class CampaignMixin:
             if campaign.phase == CampaignPhase.RESOLVING:
                 return ReplyPayload(text="⚠️ 当前回合正在结算中，请稍候再试。")
 
-            self._cancel_all_timers(group_umo)
-            self._pending_whispers[group_umo] = {}
-            self._consecutive_auto_turns[group_umo] = 0
-
-            last_turn = await self._storage.pop_latest_turn(int(campaign.id or 0))
-            if last_turn is None or not last_turn.pre_snapshot:
+            last_turn = await self._storage.get_latest_turn(int(campaign.id or 0))
+            if (
+                last_turn is None
+                or not last_turn.pre_snapshot
+                or "character" not in last_turn.pre_snapshot
+                or "world_state" not in last_turn.pre_snapshot
+            ):
                 return ReplyPayload(text="ℹ️ 当前在第 0 回合或没有可回溯的历史快照。")
 
             snap = last_turn.pre_snapshot
             restored_char = CharacterSheet.from_dict(snap["character"])
             restored_char.id = campaign.character_id
-            await self._storage.save_character(restored_char)
 
-            # 同步恢复回溯快照中的随行队友角色卡与队列状态
+            restored_companions: list[CharacterSheet] = []
+            restored_party_members: list[PartyMember] = []
             for raw_m in list(snap.get("party_members", [])):
                 if not isinstance(raw_m, dict):
                     continue
                 if isinstance(raw_m.get("character"), dict):
-                    c_obj = CharacterSheet.from_dict(raw_m["character"])
-                    await self._storage.save_character(c_obj)
+                    restored_companions.append(CharacterSheet.from_dict(raw_m["character"]))
                 m_id = raw_m.get("id")
-                if m_id is not None:
-                    await self._storage.save_party_member(
-                        PartyMember(
-                            id=int(m_id),
-                            group_umo=str(raw_m.get("group_umo", group_umo)),
-                            campaign_id=raw_m.get("campaign_id"),
-                            character_id=int(raw_m.get("character_id", 0)),
-                            owner_user_id=str(raw_m.get("owner_user_id", "")),
-                            owner_name=str(raw_m.get("owner_name", "")),
-                            status=PartyMemberStatus(
-                                raw_m.get("status", PartyMemberStatus.ACTIVE.value)
-                            ),
-                            joined_turn=int(raw_m.get("joined_turn", 0)),
-                        )
+                restored_party_members.append(
+                    PartyMember(
+                        id=int(m_id) if m_id is not None else None,
+                        group_umo=str(raw_m.get("group_umo", group_umo)),
+                        campaign_id=raw_m.get("campaign_id", campaign.id),
+                        character_id=int(raw_m.get("character_id", 0)),
+                        owner_user_id=str(raw_m.get("owner_user_id", "")),
+                        owner_name=str(raw_m.get("owner_name", "")),
+                        status=PartyMemberStatus(
+                            raw_m.get("status", PartyMemberStatus.ACTIVE.value)
+                        ),
+                        joined_turn=int(raw_m.get("joined_turn", 0)),
                     )
+                )
 
             campaign.world_state = WorldState.from_dict(snap["world_state"])
             campaign.story_summary = str(snap.get("story_summary", ""))
             campaign.turn_count = int(snap.get("turn_count", max(0, campaign.turn_count - 1)))
             campaign.phase = CampaignPhase.WAITING_WHISPERS
-            await self._storage.save_campaign(campaign)
+
+            await self._storage.rollback_latest_turn_atomic(
+                campaign=campaign,
+                turn=last_turn,
+                restored_character=restored_char,
+                restored_companions=restored_companions,
+                restored_party_members=restored_party_members,
+            )
+
+            self._cancel_all_timers(group_umo)
+            self._pending_whispers[group_umo] = {}
+            self._consecutive_auto_turns[group_umo] = 0
+            self._progress_brief_cache.pop(group_umo, None)
+            self._maybe_schedule_idle_advance(group_umo)
 
             return ReplyPayload(
                 text=(
@@ -881,6 +906,8 @@ class CampaignMixin:
                 return ReplyPayload(text="ℹ️ 当前没有进行中的跑团，无法休整。")
             if campaign.phase == CampaignPhase.RESOLVING:
                 return ReplyPayload(text="⏳ 当前回合正在结算中，请稍候再休整。")
+            if campaign.phase == CampaignPhase.PAUSED:
+                return ReplyPayload(text="⏸️ 当前跑团已暂停，请先 `/trpg 继续` 后再休整。")
             if campaign.world_state.combat and campaign.world_state.combat.active:
                 return ReplyPayload(text="⚔️ 当前正处于战斗轮中，无法原地休整！请先击倒敌人或脱离战局。")
             ws = campaign.world_state

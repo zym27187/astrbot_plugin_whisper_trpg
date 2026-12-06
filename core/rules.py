@@ -9,6 +9,7 @@ from typing import Any
 from .abilities import (
     assign_class_abilities,
     check_and_unlock_advanced_abilities,
+    clear_combat_temp_buffs,
     ensure_character_abilities,
     learn_character_ability,
     reset_ability_cooldowns,
@@ -625,7 +626,10 @@ def grant_party_dnd_xp(
     reason_part = f"（{reason}）" if reason else ""
     if len(recipients) == 1:
         ch = recipients[0]
-        changes.extend(grant_dnd_xp(ch, gain, reason=reason, emit_gain_notice=True))
+        prefix = "" if ch is character else ch.name
+        changes.extend(
+            grant_dnd_xp(ch, gain, reason=reason, emit_gain_notice=True, prefix=prefix)
+        )
         return changes
 
     level_up_notices: list[str] = []
@@ -1034,6 +1038,8 @@ def _match_scenario_occupation(
     rule_system: RuleSystem,
     occupation_hint: str,
     scenario: ScenarioDefinition | None,
+    *,
+    allow_random_fallback: bool = True,
 ) -> ScenarioOccupationTemplate | None:
     """从模组专属/推荐职业池中选择匹配模板；未配置池或玩家显式指定了池外标准职业时返回 None。"""
     if scenario is None or not scenario.occupations:
@@ -1041,7 +1047,7 @@ def _match_scenario_occupation(
     pool = scenario.occupations
     hint = occupation_hint.strip()
     if not hint:
-        return pick_random(pool)
+        return pick_random(pool) if allow_random_fallback else None
 
     low = hint.lower()
     # 1. 精确匹配模组职业名或别名
@@ -1067,8 +1073,8 @@ def _match_scenario_occupation(
             return pick_random(base_matches)
         # 玩家显式指定了当前规则下合法的池外标准职业，尊重玩家主动指定权
         return None
-    # 4. 无法识别的职业提示仍回退至模组专属职业池随机抽取
-    return pick_random(pool)
+    # 4. 无法识别的职业提示仅在随机车卡时回退至模组专属职业池随机抽取
+    return pick_random(pool) if allow_random_fallback else None
 
 
 def generate_random_character(
@@ -1486,7 +1492,15 @@ def sanitize_custom_character(
         else:
             base.skills["闪避"] = max(20, base.attributes["DEX"] // 2)
 
-    elif rule_system == RuleSystem.DND5E_LITE:
+    matched_sc_tpl = (
+        _match_scenario_occupation(
+            rule_system, base.occupation, scenario, allow_random_fallback=False
+        )
+        if scenario is not None and scenario.occupations and base.occupation
+        else None
+    )
+
+    if rule_system == RuleSystem.DND5E_LITE:
         if isinstance(raw_attrs, dict):
             for key in base.attributes:
                 if key in raw_attrs:
@@ -1499,9 +1513,14 @@ def sanitize_custom_character(
                 scale = 78 / sum(base.attributes.values())
                 for key in base.attributes:
                     base.attributes[key] = max(8, int(base.attributes[key] * scale))
-        matched_cls = _DND_CLASS_ALIASES.get(base.occupation, base.occupation)
+        vital_occ = (
+            matched_sc_tpl.base_occupation
+            if matched_sc_tpl is not None and matched_sc_tpl.base_occupation
+            else base.occupation
+        )
+        matched_cls = _DND_CLASS_ALIASES.get(vital_occ, vital_occ)
         if matched_cls not in _DND_CLASSES:
-            matched_cls = resolve_canonical_occupation(RuleSystem.DND5E_LITE, base.occupation)
+            matched_cls = resolve_canonical_occupation(RuleSystem.DND5E_LITE, vital_occ)
         hp_max, ac, mp_max = _compute_dnd_vitals(matched_cls, base.attributes)
         base.hp_max = hp_max
         base.hp = hp_max
@@ -1521,7 +1540,7 @@ def sanitize_custom_character(
             if cleaned_dnd:
                 base.skills = cleaned_dnd
 
-    else:  # FREEFORM
+    elif rule_system == RuleSystem.FREEFORM:
         if isinstance(raw_attrs, dict):
             cleaned_free: dict[str, int] = {}
             for k, v in list(raw_attrs.items())[:4]:
@@ -1535,11 +1554,6 @@ def sanitize_custom_character(
         base.hp = base.hp_max = 6
         base.san = base.san_max = 6
 
-    matched_sc_tpl = (
-        _match_scenario_occupation(rule_system, base.occupation, scenario)
-        if scenario is not None and scenario.occupations and base.occupation
-        else None
-    )
     ability_override = (
         matched_sc_tpl.base_occupation
         if matched_sc_tpl is not None and matched_sc_tpl.base_occupation
@@ -1563,27 +1577,48 @@ def sanitize_custom_character(
     return base
 
 
-_INV_QTY_RE = re.compile(r"^(.*?)\s*[x×\*]\s*(\d+)\s*$", re.IGNORECASE)
+_INV_QTY_RE = re.compile(
+    r"^(.*?)\s*(?:[\(（]\s*[x×\*]\s*(\d+)\s*[\)）]|[x×\*]\s*(\d+))\s*$",
+    re.IGNORECASE,
+)
 _SHORT_REST_CLEAR_KEYWORDS: tuple[str, ...] = (
     "流血",
+    "失血",
     "出血",
     "疲惫",
     "疲劳",
     "冻伤",
     "灼烧",
     "燃烧",
+    "眩晕",
     "晕眩",
     "倒地",
+)
+# 长休禁止自动清除的持久/模组剧情计数器状态关键词
+_LONG_REST_PROTECTED_KEYWORDS: tuple[str, ...] = (
+    "永久",
+    "热度",
+    "科技",
+    "军事",
+    "文化",
+    "冷寂",
+    "诅咒",
+    "契约",
+    "烙印",
+    "印记",
+    "感染",
+    "污染",
 )
 
 
 def parse_inventory_entry(entry: str) -> tuple[str, int]:
-    """解析背包条目中的名称与数量（如 '治疗药水 x2' -> ('治疗药水', 2)）。"""
+    """解析背包条目中的名称与数量（兼容 '治疗药水 x2' 与 '火把(x3)'）。"""
     cleaned = entry.strip()
     match = _INV_QTY_RE.match(cleaned)
     if match:
         base = match.group(1).strip()
-        qty = max(1, min(99, int(match.group(2))))
+        qty_raw = match.group(2) or match.group(3)
+        qty = max(1, min(99, int(qty_raw)))
         if base:
             return base, qty
     return cleaned, 1
@@ -1687,7 +1722,7 @@ def apply_party_rest(
             kept: list[str] = []
             cleared: list[str] = []
             for cond in ch.conditions:
-                if "永久" in cond:
+                if any(kw in cond for kw in _LONG_REST_PROTECTED_KEYWORDS):
                     kept.append(cond)
                 else:
                     cleared.append(cond)
@@ -1871,11 +1906,19 @@ def _apply_character_deltas(
         if int_roll <= int_val:
             symptom = pick_random(_COC_MADNESS_SYMPTOMS)
             madness_tag = f"临时疯狂·{symptom}"
-            if not any("临时疯狂" in c for c in target.conditions) and len(target.conditions) < 8:
+            if any("临时疯狂" in c for c in target.conditions):
+                changes.append(
+                    f"{tag}🌀 单次掉 SAN {actual_san_delta} 触发灵感检定({int_roll}/{int_val}成功) → 原有临时疯狂加剧（{symptom}）！"
+                )
+            elif len(target.conditions) < 8:
                 target.conditions.append(madness_tag)
-            changes.append(
-                f"{tag}🌀 单次掉 SAN {actual_san_delta} 触发灵感检定({int_roll}/{int_val}成功) → 陷入【{madness_tag}】！"
-            )
+                changes.append(
+                    f"{tag}🌀 单次掉 SAN {actual_san_delta} 触发灵感检定({int_roll}/{int_val}成功) → 陷入【{madness_tag}】！"
+                )
+            else:
+                changes.append(
+                    f"{tag}🌀 单次掉 SAN {actual_san_delta} 触发灵感检定({int_roll}/{int_val}成功) → 精神剧烈动摇（{symptom}）！"
+                )
         else:
             changes.append(
                 f"{tag}🧠 灵感检定({int_roll}/{int_val}失败)，大脑本能回避真相，侥幸未发疯"
@@ -2119,19 +2162,23 @@ def apply_state_patch(
     in_combat = bool(world.combat and world.combat.active)
     changes = _apply_character_deltas(character, patch)
 
-    # 随行队友独立状态变更
+    # 随行队友独立状态变更（精确匹配优先，避免前缀包含串台）
     if companions and patch.companion_patches:
         for comp_name, raw_sub in patch.companion_patches.items():
+            q_name = comp_name.strip()
             matched = next(
                 (
                     c
                     for c in companions
-                    if c.name == comp_name
-                    or comp_name in c.name
-                    or (c.owner_name and c.owner_name == comp_name)
+                    if c.name == q_name or (c.owner_name and c.owner_name == q_name)
                 ),
                 None,
             )
+            if matched is None and q_name:
+                matched = next(
+                    (c for c in companions if q_name in c.name or c.name in q_name),
+                    None,
+                )
             if matched is None:
                 continue
             sub_patch = StatePatch.from_dict(raw_sub)
@@ -2224,14 +2271,17 @@ def apply_state_patch(
                 delta = max(-max_step, min(max_step, raw_delta))
                 if delta == 0:
                     continue
-                enemy = next(
-                    (
-                        e
-                        for e in world.combat.enemies
-                        if e.name == ename or ename in e.name or e.name in ename
-                    ),
-                    None,
-                )
+                q_ename = ename.strip()
+                enemy = next((e for e in world.combat.enemies if e.name == q_ename), None)
+                if enemy is None and q_ename:
+                    enemy = next(
+                        (
+                            e
+                            for e in world.combat.enemies
+                            if q_ename in e.name or e.name in q_ename
+                        ),
+                        None,
+                    )
                 if enemy is None:
                     continue
                 old_hp = enemy.hp
@@ -2240,9 +2290,19 @@ def apply_state_patch(
                 if actual != 0:
                     ko = "(击倒)" if enemy.hp <= 0 else ""
                     changes.append(f"⚔️ {enemy.name} HP {old_hp}→{enemy.hp} ({actual:+d}){ko}")
+        ended_now = False
         if patch.end_combat:
             world.combat.active = False
+            ended_now = True
             changes.append("🏳️ 已脱离战斗状态")
+        elif not world.combat.alive_enemies:
+            world.combat.active = False
+            ended_now = True
+            changes.append("🏆 敌方全数倒地，战斗结束")
+        if ended_now:
+            all_party = [character, *(companions or [])]
+            reset_ability_cooldowns(all_party)
+            clear_combat_temp_buffs(all_party)
 
     return changes
 

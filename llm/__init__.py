@@ -9,11 +9,13 @@ from .backend import (
     LlmSafetyBlockedError,
     PovDecisionResult,
     PovSceneProposal,
+    clean_fallback_text,
     extract_json_object,
     format_llm_error,
     is_safety_error,
     is_safety_refusal_text,
     pick_random_mutator,
+    strip_thinking_blocks,
 )
 from .client import TrpgLlmService
 
@@ -27,9 +29,11 @@ __all__ = [
     "PovSceneProposal",
     "SCENARIO_MUTATOR_POOL",
     "TrpgLlmService",
+    "clean_fallback_text",
     "extract_json_object",
     "format_llm_error",
     "is_safety_error",
     "is_safety_refusal_text",
     "pick_random_mutator",
+    "strip_thinking_blocks",
 ]

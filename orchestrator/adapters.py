@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -73,10 +74,27 @@ class AstrBotGroupMessenger:
                 logger.warning("合并转发主动推送异常，自动降级为普通消息: %s", exc)
 
         chain = MessageChain().use_t2i(False)
+        has_content = False
         if payload.text:
             chain.message(payload.text)
-        if payload.image_path is not None and payload.image_path.is_file():
-            chain.file_image(str(payload.image_path))
+            has_content = True
+        seen_imgs: set[str] = set()
+        img_candidates: list[Path] = []
+        if payload.segments:
+            for seg in payload.segments:
+                if seg.image_path is not None and seg.image_path.is_file():
+                    img_candidates.append(seg.image_path)
+        elif payload.image_path is not None and payload.image_path.is_file():
+            img_candidates.append(payload.image_path)
+        for img_p in img_candidates:
+            key = str(img_p)
+            if key in seen_imgs:
+                continue
+            seen_imgs.add(key)
+            chain.file_image(key)
+            has_content = True
+        if not has_content:
+            chain.message("（无内容）")
         await self._context.send_message(group_umo, chain)
 
 
@@ -92,23 +110,24 @@ class AstrBotPersonaProvider:
         if persona is None:
             return None
         if isinstance(persona, dict):
-            name = str(persona.get("name") or fallback_id or "").strip()
+            raw_name = str(persona.get("name") or persona.get("persona_id") or "").strip()
             prompt = str(persona.get("prompt") or persona.get("system_prompt") or "").strip()
         else:
-            name = str(
+            raw_name = str(
                 getattr(persona, "name", None)
                 or getattr(persona, "persona_id", None)
-                or fallback_id
                 or ""
             ).strip()
             prompt = str(
                 getattr(persona, "prompt", None) or getattr(persona, "system_prompt", None) or ""
             ).strip()
-        if not name and not prompt:
+        # 必须从 persona 对象本身实际提取出名称或提示词，避免空对象凭 fallback_id 伪造有效人格
+        if not raw_name and not prompt:
             return None
+        name = raw_name or fallback_id
         return BotPersonaProfile(
             persona_id=fallback_id or name,
-            name=name or fallback_id,
+            name=name,
             system_prompt=prompt,
         )
 
@@ -120,12 +139,22 @@ class AstrBotPersonaProvider:
         if self._override_persona_id:
             getter = getattr(pm, "get_persona_v3_by_id", None)
             if callable(getter):
-                profile = self._extract_profile(
-                    getter(self._override_persona_id),
-                    fallback_id=self._override_persona_id,
-                )
-                if profile is not None:
-                    return profile
+                try:
+                    raw_override = getter(self._override_persona_id)
+                    if inspect.isawaitable(raw_override):
+                        raw_override = await raw_override
+                    profile = self._extract_profile(
+                        raw_override,
+                        fallback_id=self._override_persona_id,
+                    )
+                    if profile is not None:
+                        return profile
+                except Exception as exc:
+                    logger.debug(
+                        "读取指定覆盖人格 %s 失败，将回退至会话人格: %s",
+                        self._override_persona_id,
+                        exc,
+                    )
 
         conv_persona_id: str | None = None
         cm = getattr(self._context, "conversation_manager", None)
@@ -214,7 +243,7 @@ def build_manual_payload(manual_img: Path | None) -> ReplyPayload:
                 text=(
                     "选团后系统会自动锁定该模组规则（`dnd` / `coc` / `free`）并将原人格按模组世界观本地化：\n"
                     "• `/trpg 选团 <模组名或主题>` — 选定或切换本局模组（`/trpg 选团 取消` 清空筹备）\n"
-                    "• `/trpg 车卡 随机 [职业]` — 为当前模组随机车卡（D&D 13 职业 / COC 12 职业 / Freeform 8 模板）\n"
+                    "• `/trpg 车卡 随机 [职业]` — 为当前模组随机车卡（D&D 13 职业 / COC 12 职业 / Freeform 12 模板）\n"
                     "• `/trpg 车卡 定制 <描述>` — 基于当前人格与模组世界观定制车卡\n"
                     "• `/trpg 车卡 向导` — 2 步交互车卡（第 1 步可回 `继承` 本地化沿用当前人格）\n"
                     "• `/trpg 微调 <外貌/身份描述>` — 手动微调服饰、外貌或身份\n"
@@ -249,6 +278,7 @@ def build_manual_payload(manual_img: Path | None) -> ReplyPayload:
                     "  · 在队群友发言自动作为其队友角色的亲自行动；离线时自动托管为活人感 AI 队友\n"
                     "  · 未入队群友发言作为主角的脑内低语参谋团\n"
                     "• `/trpg 技能 [@群友]`（别名 `招式`/`法术`）— 查看职业主动技能栏、蓝耗冷却与高阶技觉醒条件\n"
+                    "• `/trpg 等级 [@群友 / 主角]`（别名 `经验`/`成长`）— 查看 D&D 5e 等级与经验成长面板\n"
                     "• 无人干预超过倒计时（默认 120 秒）主角将自主择一推进；连续 3 回合无人理会自动休眠存档（休眠/暂停期间每个工作日 10:00 自动推进一次）\n"
                     "• `/trpg 立即行动` — 提前结算低语；无低语时让主角立刻自主走下一步\n"
                     "• `/trpg 掷骰 [1d100 / 技能名]`（别名 `检定` / `roll`）— 自由娱乐掷骰或自主过检定\n\n"

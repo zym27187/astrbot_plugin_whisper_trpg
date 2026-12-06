@@ -143,6 +143,7 @@ class TrpgOrchestrator(
         )
 
         self._locks: dict[str, asyncio.Lock] = {}
+        self._init_lock = asyncio.Lock()
         self._pending_whispers: dict[str, dict[str, WhisperMessage]] = {}
         self._collect_tasks: dict[str, asyncio.Task[None]] = {}
         self._collect_deadlines: dict[str, float] = {}
@@ -268,6 +269,19 @@ class TrpgOrchestrator(
                         await asyncio.sleep(min(remaining, 3600.0))
                     if self._closing:
                         return
+                    actual_now = self._now_provider(tz)
+                    if (
+                        actual_now.weekday() >= 5
+                        or actual_now.date() != target.date()
+                        or (actual_now - target) > timedelta(minutes=30)
+                    ):
+                        logger.warning(
+                            "工作日定时推进错过触发窗口（目标 %s，实际唤醒 %s），跳过补发并顺延至下一个工作日",
+                            target.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                            actual_now.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                        )
+                        last_target = actual_now
+                        continue
                     last_target = target
                     try:
                         await self.run_workday_scheduled_advances(
@@ -340,53 +354,70 @@ class TrpgOrchestrator(
         return [g_umo for g_umo, _ in target_groups]
 
     async def initialize(self) -> None:
-        """初始化存储、绑定配置默认群聊，并自动修复重启中断的活跃团状态。"""
-        self._closing = False
-        await self._storage.initialize()
-        if self._config.default_target_umo.strip():
-            await self._storage.bind_group(
-                self._config.default_target_umo.strip(), bound_by="config"
+        """初始化存储、绑定配置默认群聊，并自动修复重启中断的活跃团状态（幂等加锁）。"""
+        async with self._init_lock:
+            if self._storage.is_initialized and not self._closing:
+                return
+            self._closing = False
+            await self._storage.initialize()
+            if self._config.default_target_umo.strip():
+                await self._storage.bind_group(
+                    self._config.default_target_umo.strip(), bound_by="config"
+                )
+            recovered = await self._storage.recover_interrupted_campaigns()
+            self.recovered_campaigns = recovered
+            for group_umo, cid, title, old_phase in recovered:
+                logger.warning(
+                    "启动自愈：将中断的跑团《%s》(group=%s, id=%s) 从 %s 安全恢复",
+                    title,
+                    group_umo,
+                    cid,
+                    old_phase,
+                )
+            bound_groups = set(await self._storage.list_bound_groups())
+            waiting_campaigns = await self._storage.list_campaigns_by_phase(
+                CampaignPhase.WAITING_WHISPERS
             )
-        recovered = await self._storage.recover_interrupted_campaigns()
-        self.recovered_campaigns = recovered
-        for group_umo, cid, title, old_phase in recovered:
-            logger.warning(
-                "启动自愈：将中断的跑团《%s》(group=%s, id=%s) 从 %s 安全恢复为 waiting_whispers",
-                title,
-                group_umo,
-                cid,
-                old_phase,
-            )
-        waiting_campaigns = await self._storage.list_campaigns_by_phase(
-            CampaignPhase.WAITING_WHISPERS
-        )
-        resumed_idle = 0
-        for camp in waiting_campaigns:
-            if camp.id is None:
-                continue
-            auto_count = await self._storage.count_consecutive_autonomous_turns(
-                int(camp.id),
-                limit=max(20, self._config.max_consecutive_auto_turns + 5),
-            )
-            self._consecutive_auto_turns[camp.group_umo] = auto_count
-            if self._maybe_schedule_idle_advance(camp.group_umo):
-                resumed_idle += 1
-        if resumed_idle > 0:
-            logger.info(
-                "启动恢复：已为 %d 个等待中的活跃跑团重新启动无人自动推进倒计时",
-                resumed_idle,
-            )
-        pruned = self.cleanup_stale_media()
-        if pruned > 0:
-            logger.info("启动清理：已回收 %d 张陈旧卡面/CG 缓存图片", pruned)
-        pruned_chars, pruned_files = await self.auto_prune_archived_characters()
-        if pruned_chars > 0:
-            logger.info(
-                "启动清理：已按上限自动清理 %d 张超额未参团归档角色卡（同步回收 %d 个关联图片文件）",
-                pruned_chars,
-                pruned_files,
-            )
-        self._start_workday_scheduler()
+            resumed_idle = 0
+            seen_groups: set[str] = set()
+            for camp in waiting_campaigns:
+                if camp.id is None or camp.group_umo not in bound_groups or camp.group_umo in seen_groups:
+                    continue
+                seen_groups.add(camp.group_umo)
+                active = await self._storage.get_active_campaign(camp.group_umo)
+                if active is None or active.id != camp.id or active.phase != CampaignPhase.WAITING_WHISPERS:
+                    continue
+                auto_count = await self._storage.count_consecutive_autonomous_turns(
+                    int(camp.id),
+                    limit=max(20, self._config.max_consecutive_auto_turns + 5),
+                )
+                self._consecutive_auto_turns[camp.group_umo] = auto_count
+                if self._is_auto_advance_paused_by_limit(camp.group_umo):
+                    active.phase = CampaignPhase.PAUSED
+                    await self._storage.save_campaign(active)
+                    logger.info(
+                        "启动恢复：活跃跑团《%s》(group=%s) 已达连续自动推进上限，自动收敛为休眠暂停(PAUSED)",
+                        active.title,
+                        camp.group_umo,
+                    )
+                elif self._maybe_schedule_idle_advance(camp.group_umo):
+                    resumed_idle += 1
+            if resumed_idle > 0:
+                logger.info(
+                    "启动恢复：已为 %d 个等待中的活跃跑团重新启动无人自动推进倒计时",
+                    resumed_idle,
+                )
+            pruned = self.cleanup_stale_media()
+            if pruned > 0:
+                logger.info("启动清理：已回收 %d 张陈旧卡面/CG 缓存图片", pruned)
+            pruned_chars, pruned_files = await self.auto_prune_archived_characters()
+            if pruned_chars > 0:
+                logger.info(
+                    "启动清理：已按上限自动清理 %d 张超额未参团归档角色卡（同步回收 %d 个关联图片文件）",
+                    pruned_chars,
+                    pruned_files,
+                )
+            self._start_workday_scheduler()
 
     async def shutdown(self) -> None:
         """插件卸载时安全取消所有倒计时、在跑回合结算与后台生图任务，待退出后再关闭数据库。"""
@@ -451,13 +482,22 @@ class TrpgOrchestrator(
         )
 
     async def unbind_group(self, group_umo: str) -> ReplyPayload:
-        """解除当前群聊的跑团绑定。"""
-        self._cancel_all_timers(group_umo)
-        self._pending_whispers.pop(group_umo, None)
-        self._consecutive_auto_turns.pop(group_umo, None)
-        self._wizards.pop(group_umo, None)
-        await self._storage.delete_preparation(group_umo)
-        removed = await self._storage.unbind_group(group_umo)
+        """解除当前群聊的跑团绑定（同步加锁暂停活跃团，防止重启或并发自动推团）。"""
+        async with self._get_lock(group_umo):
+            self._cancel_all_timers(group_umo)
+            self._pending_whispers.pop(group_umo, None)
+            self._consecutive_auto_turns.pop(group_umo, None)
+            self._wizards.pop(group_umo, None)
+            self._progress_brief_cache.pop(group_umo, None)
+            active = await self._storage.get_active_campaign(group_umo)
+            if active is not None and active.phase not in (
+                CampaignPhase.PAUSED,
+                CampaignPhase.ENDED,
+            ):
+                active.phase = CampaignPhase.PAUSED
+                await self._storage.save_campaign(active)
+            await self._storage.delete_preparation(group_umo)
+            removed = await self._storage.unbind_group(group_umo)
         if not removed:
             return ReplyPayload(text="ℹ️ 当前群聊尚未绑定跑团。")
         return ReplyPayload(text="✅ 已解绑当前群聊的跑团监听（历史存档仍保留在数据库中）。")

@@ -892,6 +892,7 @@ class WorldState:
     threat_stage: int = 0
     turns_since_time_change: int = 0
     turns_since_threat_advance: int = 0
+    pre_resolve_phase: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -916,6 +917,7 @@ class WorldState:
             "threat_stage": self.threat_stage,
             "turns_since_time_change": self.turns_since_time_change,
             "turns_since_threat_advance": self.turns_since_threat_advance,
+            "pre_resolve_phase": self.pre_resolve_phase,
         }
 
     @classmethod
@@ -944,6 +946,7 @@ class WorldState:
             threat_stage=max(0, int(data.get("threat_stage", 0))),
             turns_since_time_change=max(0, int(data.get("turns_since_time_change", 0))),
             turns_since_threat_advance=max(0, int(data.get("turns_since_threat_advance", 0))),
+            pre_resolve_phase=str(data.get("pre_resolve_phase", "") or "").strip(),
         )
 
 
@@ -1067,6 +1070,7 @@ class CampaignPreparation:
     min_players: int = 1
     max_players: int = 5
     force_mutator: bool | None = None
+    reroll_count: int = 0
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -1081,3 +1085,4 @@ class CreationWizardState:
     occupation: str = ""
     personality: str = ""
     focus_skills: list[str] = field(default_factory=list)
+    inherit_persona: bool = False

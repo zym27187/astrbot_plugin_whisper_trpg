@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS campaign_preparations (
     min_players INTEGER NOT NULL DEFAULT 1,
     max_players INTEGER NOT NULL DEFAULT 5,
     force_mutator INTEGER,
+    reroll_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -131,9 +133,12 @@ class TrpgStorage:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
-        """打开数据库连接并初始化表结构。"""
+        """打开数据库连接并初始化表结构（幂等）。"""
+        if self._conn is not None:
+            return
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(str(self._db_path))
         try:
@@ -179,6 +184,12 @@ class TrpgStorage:
                 "ALTER TABLE campaigns ADD COLUMN party_locked INTEGER NOT NULL DEFAULT 0"
             )
 
+        prep_cols = await _columns("campaign_preparations")
+        if "reroll_count" not in prep_cols:
+            await self.conn.execute(
+                "ALTER TABLE campaign_preparations ADD COLUMN reroll_count INTEGER NOT NULL DEFAULT 0"
+            )
+
         await self.conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_characters_group_owner
@@ -210,24 +221,34 @@ class TrpgStorage:
 
     async def bind_group(self, group_umo: str, bound_by: str = "") -> None:
         """绑定一个跑团群聊。"""
-        await self.conn.execute(
-            """
-            INSERT INTO group_bindings (group_umo, bound_by, created_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(group_umo) DO UPDATE SET bound_by = excluded.bound_by
-            """,
-            (group_umo, bound_by, utc_now_iso()),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            try:
+                await self.conn.execute(
+                    """
+                    INSERT INTO group_bindings (group_umo, bound_by, created_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(group_umo) DO UPDATE SET bound_by = excluded.bound_by
+                    """,
+                    (group_umo, bound_by, utc_now_iso()),
+                )
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def unbind_group(self, group_umo: str) -> bool:
         """解绑跑团群聊，返回是否实际删除了记录。"""
-        cursor = await self.conn.execute(
-            "DELETE FROM group_bindings WHERE group_umo = ?",
-            (group_umo,),
-        )
-        await self.conn.commit()
-        return cursor.rowcount > 0
+        async with self._write_lock:
+            try:
+                cursor = await self.conn.execute(
+                    "DELETE FROM group_bindings WHERE group_umo = ?",
+                    (group_umo,),
+                )
+                await self.conn.commit()
+                return cursor.rowcount > 0
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def is_group_bound(self, group_umo: str) -> bool:
         """判断群聊是否已绑定跑团。"""
@@ -260,39 +281,46 @@ class TrpgStorage:
             if prep.force_mutator is None
             else (1 if prep.force_mutator else 0)
         )
-        await self.conn.execute(
-            """
-            INSERT INTO campaign_preparations (
-                group_umo, scenario_slug, title, rule_system, summary,
-                opening_scene, min_players, max_players, force_mutator,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(group_umo) DO UPDATE SET
-                scenario_slug = excluded.scenario_slug,
-                title = excluded.title,
-                rule_system = excluded.rule_system,
-                summary = excluded.summary,
-                opening_scene = excluded.opening_scene,
-                min_players = excluded.min_players,
-                max_players = excluded.max_players,
-                force_mutator = excluded.force_mutator,
-                updated_at = excluded.updated_at
-            """,
-            (
-                prep.group_umo,
-                prep.scenario_slug,
-                prep.title,
-                prep.rule_system.value,
-                prep.summary,
-                prep.opening_scene,
-                prep.min_players,
-                prep.max_players,
-                force_val,
-                prep.created_at,
-                prep.updated_at,
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            try:
+                await self.conn.execute(
+                    """
+                    INSERT INTO campaign_preparations (
+                        group_umo, scenario_slug, title, rule_system, summary,
+                        opening_scene, min_players, max_players, force_mutator,
+                        reroll_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(group_umo) DO UPDATE SET
+                        scenario_slug = excluded.scenario_slug,
+                        title = excluded.title,
+                        rule_system = excluded.rule_system,
+                        summary = excluded.summary,
+                        opening_scene = excluded.opening_scene,
+                        min_players = excluded.min_players,
+                        max_players = excluded.max_players,
+                        force_mutator = excluded.force_mutator,
+                        reroll_count = excluded.reroll_count,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        prep.group_umo,
+                        prep.scenario_slug,
+                        prep.title,
+                        prep.rule_system.value,
+                        prep.summary,
+                        prep.opening_scene,
+                        prep.min_players,
+                        prep.max_players,
+                        force_val,
+                        max(0, int(prep.reroll_count)),
+                        prep.created_at,
+                        prep.updated_at,
+                    ),
+                )
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
         return prep
 
     async def get_preparation(self, group_umo: str) -> CampaignPreparation | None:
@@ -315,67 +343,84 @@ class TrpgStorage:
             min_players=int(row["min_players"]),
             max_players=int(row["max_players"]),
             force_mutator=None if raw_force is None else bool(raw_force),
+            reroll_count=(
+                max(0, int(row["reroll_count"]))
+                if "reroll_count" in row.keys() and row["reroll_count"] is not None
+                else 0
+            ),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
 
     async def delete_preparation(self, group_umo: str) -> bool:
         """清除群聊当前的选团筹备记录。"""
-        cursor = await self.conn.execute(
-            "DELETE FROM campaign_preparations WHERE group_umo = ?",
-            (group_umo,),
-        )
-        await self.conn.commit()
-        return cursor.rowcount > 0
+        async with self._write_lock:
+            try:
+                cursor = await self.conn.execute(
+                    "DELETE FROM campaign_preparations WHERE group_umo = ?",
+                    (group_umo,),
+                )
+                await self.conn.commit()
+                return cursor.rowcount > 0
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def clear_waiting_party(self, group_umo: str) -> None:
         """清空群聊开团前未绑定正式团的集结队列。"""
-        await self.conn.execute(
-            "DELETE FROM party_members WHERE group_umo = ? AND campaign_id IS NULL",
-            (group_umo,),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            try:
+                await self.conn.execute(
+                    "DELETE FROM party_members WHERE group_umo = ? AND campaign_id IS NULL",
+                    (group_umo,),
+                )
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def archive_all_active_characters(self, group_umo: str) -> int:
         """将群内所有 DRAFT/ACTIVE 状态的角色卡（含主角与群友队友）归档为 ARCHIVED。
 
         已标记为 DEAD 的阵亡卡保持原状；返回本次归档的角色卡数量。
         """
-        cursor = await self.conn.execute(
-            """
-            SELECT id, sheet_json FROM characters
-            WHERE group_umo = ? AND status IN (?, ?)
-            """,
-            (group_umo, CharacterStatus.DRAFT.value, CharacterStatus.ACTIVE.value),
-        )
-        rows = await cursor.fetchall()
-        if not rows:
-            return 0
-        now = utc_now_iso()
-        for row in rows:
-            data = json.loads(row["sheet_json"])
-            data["status"] = CharacterStatus.ARCHIVED.value
-            data["updated_at"] = now
-            await self.conn.execute(
-                "UPDATE characters SET status = ?, sheet_json = ?, updated_at = ? WHERE id = ?",
-                (
-                    CharacterStatus.ARCHIVED.value,
-                    json.dumps(data, ensure_ascii=False),
-                    now,
-                    row["id"],
-                ),
-            )
-        await self.conn.commit()
-        return len(rows)
+        async with self._write_lock:
+            try:
+                cursor = await self.conn.execute(
+                    """
+                    SELECT id, sheet_json FROM characters
+                    WHERE group_umo = ? AND status IN (?, ?)
+                    """,
+                    (group_umo, CharacterStatus.DRAFT.value, CharacterStatus.ACTIVE.value),
+                )
+                rows = await cursor.fetchall()
+                if not rows:
+                    return 0
+                now = utc_now_iso()
+                for row in rows:
+                    data = json.loads(row["sheet_json"])
+                    data["status"] = CharacterStatus.ARCHIVED.value
+                    data["updated_at"] = now
+                    await self.conn.execute(
+                        "UPDATE characters SET status = ?, sheet_json = ?, updated_at = ? WHERE id = ?",
+                        (
+                            CharacterStatus.ARCHIVED.value,
+                            json.dumps(data, ensure_ascii=False),
+                            now,
+                            row["id"],
+                        ),
+                    )
+                await self.conn.commit()
+                return len(rows)
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     # ------------------------------------------------------------------
     # 角色卡管理
     # ------------------------------------------------------------------
 
-    async def save_character(
-        self, character: CharacterSheet, *, commit: bool = True
-    ) -> CharacterSheet:
-        """新增或更新角色卡。"""
+    async def _save_character_unlocked(self, character: CharacterSheet) -> CharacterSheet:
         now = utc_now_iso()
         character.updated_at = now
         if character.id is None:
@@ -425,9 +470,22 @@ class TrpgStorage:
                     character.id,
                 ),
             )
-        if commit:
-            await self.conn.commit()
         return character
+
+    async def save_character(
+        self, character: CharacterSheet, *, commit: bool = True
+    ) -> CharacterSheet:
+        """新增或更新角色卡。"""
+        if not commit:
+            return await self._save_character_unlocked(character)
+        async with self._write_lock:
+            try:
+                await self._save_character_unlocked(character)
+                await self.conn.commit()
+                return character
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def get_character_by_id(self, char_id: int) -> CharacterSheet | None:
         """按 ID 读取角色卡。"""
@@ -516,38 +574,43 @@ class TrpgStorage:
         owner_user_id: str | None = None,
     ) -> None:
         """将群聊下指定定位与状态的角色卡批量归档。"""
-        if owner_user_id is not None:
-            cursor = await self.conn.execute(
-                """
-                SELECT id, sheet_json FROM characters
-                WHERE group_umo = ? AND role_type = ? AND owner_user_id = ? AND status = ?
-                """,
-                (group_umo, role_type.value, owner_user_id, status.value),
-            )
-        else:
-            cursor = await self.conn.execute(
-                """
-                SELECT id, sheet_json FROM characters
-                WHERE group_umo = ? AND role_type = ? AND status = ?
-                """,
-                (group_umo, role_type.value, status.value),
-            )
-        rows = await cursor.fetchall()
-        now = utc_now_iso()
-        for row in rows:
-            data = json.loads(row["sheet_json"])
-            data["status"] = CharacterStatus.ARCHIVED.value
-            data["updated_at"] = now
-            await self.conn.execute(
-                "UPDATE characters SET status = ?, sheet_json = ?, updated_at = ? WHERE id = ?",
-                (
-                    CharacterStatus.ARCHIVED.value,
-                    json.dumps(data, ensure_ascii=False),
-                    now,
-                    row["id"],
-                ),
-            )
-        await self.conn.commit()
+        async with self._write_lock:
+            try:
+                if owner_user_id is not None:
+                    cursor = await self.conn.execute(
+                        """
+                        SELECT id, sheet_json FROM characters
+                        WHERE group_umo = ? AND role_type = ? AND owner_user_id = ? AND status = ?
+                        """,
+                        (group_umo, role_type.value, owner_user_id, status.value),
+                    )
+                else:
+                    cursor = await self.conn.execute(
+                        """
+                        SELECT id, sheet_json FROM characters
+                        WHERE group_umo = ? AND role_type = ? AND status = ?
+                        """,
+                        (group_umo, role_type.value, status.value),
+                    )
+                rows = await cursor.fetchall()
+                now = utc_now_iso()
+                for row in rows:
+                    data = json.loads(row["sheet_json"])
+                    data["status"] = CharacterStatus.ARCHIVED.value
+                    data["updated_at"] = now
+                    await self.conn.execute(
+                        "UPDATE characters SET status = ?, sheet_json = ?, updated_at = ? WHERE id = ?",
+                        (
+                            CharacterStatus.ARCHIVED.value,
+                            json.dumps(data, ensure_ascii=False),
+                            now,
+                            row["id"],
+                        ),
+                    )
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def _is_character_referenced(self, char_id: int) -> bool:
         """判断指定角色卡是否被任何跑团会话或小队参战记录引用。"""
@@ -618,37 +681,42 @@ class TrpgStorage:
             clauses.append("owner_user_id = ?")
             params.append(owner_user_id)
 
-        cursor = await self.conn.execute(
-            f"SELECT id, sheet_json FROM characters WHERE {' AND '.join(clauses)}",
-            tuple(params),
-        )
-        rows = await cursor.fetchall()
-        if not rows:
-            return []
-
-        deleted: list[CharacterSheet] = []
-        now = utc_now_iso()
-        for row in rows:
-            cid = int(row["id"])
-            data = json.loads(row["sheet_json"])
-            data["id"] = cid
-            if await self._is_character_referenced(cid):
-                data["status"] = CharacterStatus.ARCHIVED.value
-                data["updated_at"] = now
-                await self.conn.execute(
-                    "UPDATE characters SET status = ?, sheet_json = ?, updated_at = ? WHERE id = ?",
-                    (
-                        CharacterStatus.ARCHIVED.value,
-                        json.dumps(data, ensure_ascii=False),
-                        now,
-                        cid,
-                    ),
+        async with self._write_lock:
+            try:
+                cursor = await self.conn.execute(
+                    f"SELECT id, sheet_json FROM characters WHERE {' AND '.join(clauses)}",
+                    tuple(params),
                 )
-            else:
-                await self.conn.execute("DELETE FROM characters WHERE id = ?", (cid,))
-                deleted.append(CharacterSheet.from_dict(data))
-        await self.conn.commit()
-        return deleted
+                rows = await cursor.fetchall()
+                if not rows:
+                    return []
+
+                deleted: list[CharacterSheet] = []
+                now = utc_now_iso()
+                for row in rows:
+                    cid = int(row["id"])
+                    data = json.loads(row["sheet_json"])
+                    data["id"] = cid
+                    if await self._is_character_referenced(cid):
+                        data["status"] = CharacterStatus.ARCHIVED.value
+                        data["updated_at"] = now
+                        await self.conn.execute(
+                            "UPDATE characters SET status = ?, sheet_json = ?, updated_at = ? WHERE id = ?",
+                            (
+                                CharacterStatus.ARCHIVED.value,
+                                json.dumps(data, ensure_ascii=False),
+                                now,
+                                cid,
+                            ),
+                        )
+                    else:
+                        await self.conn.execute("DELETE FROM characters WHERE id = ?", (cid,))
+                        deleted.append(CharacterSheet.from_dict(data))
+                await self.conn.commit()
+                return deleted
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def prune_archived_characters(
         self,
@@ -670,88 +738,95 @@ class TrpgStorage:
         if total_limit is not None and total_limit <= 0:
             return []
 
-        if group_umo is None:
-            cur_groups = await self.conn.execute(
-                "SELECT DISTINCT group_umo FROM characters WHERE status = ?",
-                (CharacterStatus.ARCHIVED.value,),
-            )
-            groups = [str(r["group_umo"]) for r in await cur_groups.fetchall()]
-        else:
-            groups = [group_umo]
+        async with self._write_lock:
+            try:
+                if group_umo is None:
+                    cur_groups = await self.conn.execute(
+                        "SELECT DISTINCT group_umo FROM characters WHERE status = ?",
+                        (CharacterStatus.ARCHIVED.value,),
+                    )
+                    groups = [str(r["group_umo"]) for r in await cur_groups.fetchall()]
+                else:
+                    groups = [group_umo]
 
-        deleted: list[CharacterSheet] = []
-        for g_umo in groups:
-            cur_clean = await self.conn.execute(
-                """
-                SELECT c.id, c.sheet_json FROM characters c
-                WHERE c.group_umo = ? AND c.status = ?
-                  AND NOT EXISTS (SELECT 1 FROM campaigns camp WHERE camp.character_id = c.id)
-                  AND NOT EXISTS (SELECT 1 FROM party_members pm WHERE pm.character_id = c.id)
-                ORDER BY c.id DESC
-                """,
-                (g_umo, CharacterStatus.ARCHIVED.value),
-            )
-            cleanable_rows = list(await cur_clean.fetchall())
-            if not cleanable_rows:
-                continue
+                deleted: list[CharacterSheet] = []
+                for g_umo in groups:
+                    cur_clean = await self.conn.execute(
+                        """
+                        SELECT c.id, c.sheet_json FROM characters c
+                        WHERE c.group_umo = ? AND c.status = ?
+                          AND NOT EXISTS (SELECT 1 FROM campaigns camp WHERE camp.character_id = c.id)
+                          AND NOT EXISTS (SELECT 1 FROM party_members pm WHERE pm.character_id = c.id)
+                        ORDER BY c.id DESC
+                        """,
+                        (g_umo, CharacterStatus.ARCHIVED.value),
+                    )
+                    cleanable_rows = list(await cur_clean.fetchall())
+                    if not cleanable_rows:
+                        continue
 
-            if total_limit is not None:
-                total_cnt, _ = await self.count_archived_characters(g_umo)
-                excess = total_cnt - total_limit
-                if excess <= 0:
-                    continue
-                # 从最早的未参团废卡开始清理，保留较新的记录
-                targets = cleanable_rows[-excess:]
-            else:
-                keep = max(0, keep_recent)
-                targets = cleanable_rows[keep:]
+                    if total_limit is not None:
+                        total_cnt, _ = await self.count_archived_characters(g_umo)
+                        excess = total_cnt - total_limit
+                        if excess <= 0:
+                            continue
+                        # 从最早的未参团废卡开始清理，保留较新的记录
+                        targets = cleanable_rows[-excess:]
+                    else:
+                        keep = max(0, keep_recent)
+                        targets = cleanable_rows[keep:]
 
-            for row in targets:
-                cid = int(row["id"])
-                data = json.loads(row["sheet_json"])
-                data["id"] = cid
-                await self.conn.execute("DELETE FROM characters WHERE id = ?", (cid,))
-                deleted.append(CharacterSheet.from_dict(data))
+                    for row in targets:
+                        cid = int(row["id"])
+                        data = json.loads(row["sheet_json"])
+                        data["id"] = cid
+                        await self.conn.execute("DELETE FROM characters WHERE id = ?", (cid,))
+                        deleted.append(CharacterSheet.from_dict(data))
 
-        if deleted:
-            await self.conn.commit()
-        return deleted
+                if deleted:
+                    await self.conn.commit()
+                return deleted
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def delete_archived_character_by_id(
         self, group_umo: str, char_id: int
     ) -> tuple[CharacterSheet | None, str]:
-        """按 ID 物理删除本群单张未参团的历史归档角色卡。
+        """按 ID 物理删除本群单张未参团的历史归档废卡（阵亡留念卡与已参团卡受保护）。
 
         Returns:
-            (character, reason): reason 为 "deleted" / "referenced" / "not_found"。
+            (character, reason): reason 为 "deleted" / "referenced" / "protected" / "not_found"。
         """
-        cursor = await self.conn.execute(
-            """
-            SELECT id, sheet_json FROM characters
-            WHERE id = ? AND group_umo = ? AND status IN (?, ?)
-            """,
-            (char_id, group_umo, CharacterStatus.ARCHIVED.value, CharacterStatus.DEAD.value),
-        )
-        row = await cursor.fetchone()
-        if row is None:
-            return None, "not_found"
-        data = json.loads(row["sheet_json"])
-        data["id"] = int(row["id"])
-        char = CharacterSheet.from_dict(data)
-        if await self._is_character_referenced(char_id):
-            return char, "referenced"
-        await self.conn.execute("DELETE FROM characters WHERE id = ?", (char_id,))
-        await self.conn.commit()
-        return char, "deleted"
+        async with self._write_lock:
+            try:
+                cursor = await self.conn.execute(
+                    """
+                    SELECT id, status, sheet_json FROM characters
+                    WHERE id = ? AND group_umo = ? AND status IN (?, ?)
+                    """,
+                    (char_id, group_umo, CharacterStatus.ARCHIVED.value, CharacterStatus.DEAD.value),
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    return None, "not_found"
+                data = json.loads(row["sheet_json"])
+                data["id"] = int(row["id"])
+                char = CharacterSheet.from_dict(data)
+                if str(row["status"]) == CharacterStatus.DEAD.value or await self._is_character_referenced(char_id):
+                    return char, "referenced"
+                await self.conn.execute("DELETE FROM characters WHERE id = ?", (char_id,))
+                await self.conn.commit()
+                return char, "deleted"
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     # ------------------------------------------------------------------
     # 跑团会话管理
     # ------------------------------------------------------------------
 
-    async def save_campaign(
-        self, campaign: CampaignState, *, commit: bool = True
-    ) -> CampaignState:
-        """新增或更新跑团会话。"""
+    async def _save_campaign_unlocked(self, campaign: CampaignState) -> CampaignState:
         now = utc_now_iso()
         campaign.updated_at = now
         if campaign.id is None:
@@ -809,9 +884,22 @@ class TrpgStorage:
                     campaign.id,
                 ),
             )
-        if commit:
-            await self.conn.commit()
         return campaign
+
+    async def save_campaign(
+        self, campaign: CampaignState, *, commit: bool = True
+    ) -> CampaignState:
+        """新增或更新跑团会话。"""
+        if not commit:
+            return await self._save_campaign_unlocked(campaign)
+        async with self._write_lock:
+            try:
+                await self._save_campaign_unlocked(campaign)
+                await self.conn.commit()
+                return campaign
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def get_active_campaign(self, group_umo: str) -> CampaignState | None:
         """获取群聊当前未结束的活跃团。"""
@@ -865,37 +953,56 @@ class TrpgStorage:
         return int(row["cnt"]) if row is not None else 0
 
     async def recover_interrupted_campaigns(self) -> list[tuple[str, int, str, str]]:
-        """启动自愈：将因重启或热重载中断在 RESOLVING/COLLECTING 阶段的活跃团安全恢复为等待态，并清理孤儿回合。"""
-        cursor = await self.conn.execute(
-            """
-            SELECT id, group_umo, title, phase, turn_count
-            FROM campaigns
-            WHERE phase IN (?, ?)
-            """,
-            (CampaignPhase.RESOLVING.value, CampaignPhase.COLLECTING.value),
-        )
-        rows = await cursor.fetchall()
-        if not rows:
-            return []
-        now = utc_now_iso()
-        recovered: list[tuple[str, int, str, str]] = []
-        for row in rows:
-            cid = int(row["id"])
-            group_umo = str(row["group_umo"])
-            title = str(row["title"])
-            old_phase = str(row["phase"])
-            turn_count = int(row["turn_count"])
-            await self.conn.execute(
-                "DELETE FROM turns WHERE campaign_id = ? AND turn_no > ?",
-                (cid, turn_count),
-            )
-            await self.conn.execute(
-                "UPDATE campaigns SET phase = ?, updated_at = ? WHERE id = ?",
-                (CampaignPhase.WAITING_WHISPERS.value, now, cid),
-            )
-            recovered.append((group_umo, cid, title, old_phase))
-        await self.conn.commit()
-        return recovered
+        """启动自愈：将因重启或热重载中断在 RESOLVING/COLLECTING 阶段的活跃团按原阶段安全恢复，并清理孤儿回合。"""
+        async with self._write_lock:
+            try:
+                cursor = await self.conn.execute(
+                    """
+                    SELECT id, group_umo, title, phase, turn_count, world_state_json
+                    FROM campaigns
+                    WHERE phase IN (?, ?)
+                    """,
+                    (CampaignPhase.RESOLVING.value, CampaignPhase.COLLECTING.value),
+                )
+                rows = await cursor.fetchall()
+                if not rows:
+                    return []
+                now = utc_now_iso()
+                recovered: list[tuple[str, int, str, str]] = []
+                for row in rows:
+                    cid = int(row["id"])
+                    group_umo = str(row["group_umo"])
+                    title = str(row["title"])
+                    old_phase = str(row["phase"])
+                    turn_count = int(row["turn_count"])
+                    ws_dict = json.loads(row["world_state_json"] or "{}")
+                    pre_phase = str(ws_dict.get("pre_resolve_phase", "") or "").strip()
+                    target_phase = (
+                        CampaignPhase.PAUSED.value
+                        if pre_phase == CampaignPhase.PAUSED.value
+                        else CampaignPhase.WAITING_WHISPERS.value
+                    )
+                    if pre_phase:
+                        ws_dict["pre_resolve_phase"] = ""
+                    await self.conn.execute(
+                        "DELETE FROM turns WHERE campaign_id = ? AND turn_no > ?",
+                        (cid, turn_count),
+                    )
+                    await self.conn.execute(
+                        "UPDATE campaigns SET phase = ?, world_state_json = ?, updated_at = ? WHERE id = ?",
+                        (
+                            target_phase,
+                            json.dumps(ws_dict, ensure_ascii=False),
+                            now,
+                            cid,
+                        ),
+                    )
+                    recovered.append((group_umo, cid, title, old_phase))
+                await self.conn.commit()
+                return recovered
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def list_campaigns_by_phase(self, phase: CampaignPhase) -> list[CampaignState]:
         """列出所有处于指定阶段的跑团会话（供重启/热重载后恢复后台定时任务）。"""
@@ -951,10 +1058,7 @@ class TrpgStorage:
     # 群友队友（Party）管理
     # ------------------------------------------------------------------
 
-    async def save_party_member(
-        self, member: PartyMember, *, commit: bool = True
-    ) -> PartyMember:
-        """新增或更新小队成员记录。"""
+    async def _save_party_member_unlocked(self, member: PartyMember) -> PartyMember:
         now = utc_now_iso()
         member.updated_at = now
         if member.id is None:
@@ -997,9 +1101,22 @@ class TrpgStorage:
                     member.id,
                 ),
             )
-        if commit:
-            await self.conn.commit()
         return member
+
+    async def save_party_member(
+        self, member: PartyMember, *, commit: bool = True
+    ) -> PartyMember:
+        """新增或更新小队成员记录。"""
+        if not commit:
+            return await self._save_party_member_unlocked(member)
+        async with self._write_lock:
+            try:
+                await self._save_party_member_unlocked(member)
+                await self.conn.commit()
+                return member
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def list_party_members(
         self,
@@ -1046,34 +1163,60 @@ class TrpgStorage:
 
     async def delete_party_member(self, member_id: int) -> None:
         """物理移除一条集结队列中的队友记录。"""
-        await self.conn.execute("DELETE FROM party_members WHERE id = ?", (member_id,))
-        await self.conn.commit()
+        async with self._write_lock:
+            try:
+                await self.conn.execute("DELETE FROM party_members WHERE id = ?", (member_id,))
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def bind_waiting_party_to_campaign(
-        self, group_umo: str, campaign_id: int, max_companions: int
+        self,
+        group_umo: str,
+        campaign_id: int,
+        max_companions: int,
+        *,
+        rule_system: RuleSystem | None = None,
     ) -> list[PartyMember]:
-        """开团时把开团前已集结的队友（按先来后到至上限）编入本局并设为 ACTIVE。"""
-        waiting = await self.list_party_members(
-            group_umo,
-            campaign_id=None,
-            statuses=(PartyMemberStatus.READY,),
-            with_characters=True,
-        )
-        admitted: list[PartyMember] = []
-        for member in waiting[: max(0, max_companions)]:
-            member.campaign_id = campaign_id
-            member.status = PartyMemberStatus.ACTIVE
-            member.joined_turn = 0
-            await self.save_party_member(member)
-            admitted.append(member)
-        return admitted
+        """开团时把开团前已集结的同规则队友（按先来后到至上限）编入本局并设为 ACTIVE，并清理残留等待队列。"""
+        async with self._write_lock:
+            try:
+                waiting = await self.list_party_members(
+                    group_umo,
+                    campaign_id=None,
+                    statuses=(PartyMemberStatus.READY,),
+                    with_characters=True,
+                )
+                admitted: list[PartyMember] = []
+                for member in waiting:
+                    if len(admitted) >= max(0, max_companions):
+                        break
+                    if member.character is None:
+                        continue
+                    if rule_system is not None and member.character.rule_system != rule_system:
+                        continue
+                    member.campaign_id = campaign_id
+                    member.status = PartyMemberStatus.ACTIVE
+                    member.joined_turn = 0
+                    await self._save_party_member_unlocked(member)
+                    admitted.append(member)
+                # 清理超额或规则不匹配的残留 READY 记录
+                await self.conn.execute(
+                    "DELETE FROM party_members WHERE group_umo = ? AND campaign_id IS NULL",
+                    (group_umo,),
+                )
+                await self.conn.commit()
+                return admitted
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     # ------------------------------------------------------------------
     # 回合记录与回溯
     # ------------------------------------------------------------------
 
-    async def append_turn(self, turn: TurnRecord, *, commit: bool = True) -> TurnRecord:
-        """追加一条完整回合记录。"""
+    async def _append_turn_unlocked(self, turn: TurnRecord) -> TurnRecord:
         cursor = await self.conn.execute(
             """
             INSERT INTO turns (
@@ -1101,9 +1244,20 @@ class TrpgStorage:
             ),
         )
         turn.id = cursor.lastrowid
-        if commit:
-            await self.conn.commit()
         return turn
+
+    async def append_turn(self, turn: TurnRecord, *, commit: bool = True) -> TurnRecord:
+        """追加一条完整回合记录。"""
+        if not commit:
+            return await self._append_turn_unlocked(turn)
+        async with self._write_lock:
+            try:
+                await self._append_turn_unlocked(turn)
+                await self.conn.commit()
+                return turn
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def commit_turn_resolution(
         self,
@@ -1114,20 +1268,21 @@ class TrpgStorage:
         companions: list[CharacterSheet] | None = None,
         party_members: list[PartyMember] | None = None,
     ) -> TurnRecord:
-        """在单次事务内原子持久化整回合状态、角色卡、队友状态与回合记录，避免中断产生半提交脏数据。"""
-        try:
-            for member in party_members or []:
-                await self.save_party_member(member, commit=False)
-            for comp in companions or []:
-                await self.save_character(comp, commit=False)
-            await self.save_character(character, commit=False)
-            await self.save_campaign(campaign, commit=False)
-            await self.append_turn(turn, commit=False)
-            await self.conn.commit()
-            return turn
-        except BaseException:
-            await self.conn.rollback()
-            raise
+        """在单次事务与写锁内原子持久化整回合状态、角色卡、队友状态与回合记录，避免中断或并发踩踏。"""
+        async with self._write_lock:
+            try:
+                for member in party_members or []:
+                    await self._save_party_member_unlocked(member)
+                for comp in companions or []:
+                    await self._save_character_unlocked(comp)
+                await self._save_character_unlocked(character)
+                await self._save_campaign_unlocked(campaign)
+                await self._append_turn_unlocked(turn)
+                await self.conn.commit()
+                return turn
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def get_recent_turns(self, campaign_id: int, limit: int = 6) -> list[TurnRecord]:
         """按回合顺序返回最近 N 条回合记录。"""
@@ -1135,7 +1290,7 @@ class TrpgStorage:
             """
             SELECT * FROM turns
             WHERE campaign_id = ?
-            ORDER BY turn_no DESC LIMIT ?
+            ORDER BY turn_no DESC, id DESC LIMIT ?
             """,
             (campaign_id, limit),
         )
@@ -1146,25 +1301,90 @@ class TrpgStorage:
     async def get_all_turns(self, campaign_id: int) -> list[TurnRecord]:
         """按回合顺序返回整局团的全部记录。"""
         cursor = await self.conn.execute(
-            "SELECT * FROM turns WHERE campaign_id = ? ORDER BY turn_no ASC",
+            "SELECT * FROM turns WHERE campaign_id = ? ORDER BY turn_no ASC, id ASC",
             (campaign_id,),
         )
         rows = await cursor.fetchall()
         return [self._row_to_turn(r) for r in rows]
 
-    async def pop_latest_turn(self, campaign_id: int) -> TurnRecord | None:
-        """弹出最新回合记录用于回溯读档。"""
+    async def get_latest_turn(self, campaign_id: int) -> TurnRecord | None:
+        """只读获取最新回合记录（不删除）。"""
         cursor = await self.conn.execute(
-            "SELECT * FROM turns WHERE campaign_id = ? ORDER BY turn_no DESC LIMIT 1",
+            "SELECT * FROM turns WHERE campaign_id = ? ORDER BY turn_no DESC, id DESC LIMIT 1",
             (campaign_id,),
         )
         row = await cursor.fetchone()
-        if row is None:
-            return None
-        turn = self._row_to_turn(row)
-        await self.conn.execute("DELETE FROM turns WHERE id = ?", (turn.id,))
-        await self.conn.commit()
-        return turn
+        return self._row_to_turn(row) if row is not None else None
+
+    async def pop_latest_turn(self, campaign_id: int) -> TurnRecord | None:
+        """弹出最新回合记录用于回溯读档。"""
+        async with self._write_lock:
+            try:
+                cursor = await self.conn.execute(
+                    "SELECT * FROM turns WHERE campaign_id = ? ORDER BY turn_no DESC, id DESC LIMIT 1",
+                    (campaign_id,),
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    return None
+                turn = self._row_to_turn(row)
+                await self.conn.execute("DELETE FROM turns WHERE id = ?", (turn.id,))
+                await self.conn.commit()
+                return turn
+            except BaseException:
+                await self.conn.rollback()
+                raise
+
+    async def rollback_latest_turn_atomic(
+        self,
+        *,
+        campaign: CampaignState,
+        turn: TurnRecord,
+        restored_character: CharacterSheet,
+        restored_companions: list[CharacterSheet],
+        restored_party_members: list[PartyMember],
+    ) -> None:
+        """在单次原子事务内完成回合回溯：恢复主角/队友卡、对账清理回溯后新增队友、恢复团状态并删除最新回合。"""
+        async with self._write_lock:
+            try:
+                await self._save_character_unlocked(restored_character)
+                for comp in restored_companions:
+                    await self._save_character_unlocked(comp)
+
+                keep_ids: set[int] = set()
+                for pm in restored_party_members:
+                    if pm.id is not None:
+                        cur = await self.conn.execute(
+                            "SELECT 1 FROM party_members WHERE id = ?",
+                            (pm.id,),
+                        )
+                        if (await cur.fetchone()) is None:
+                            pm.id = None
+                    await self._save_party_member_unlocked(pm)
+                    if pm.id is not None:
+                        keep_ids.add(int(pm.id))
+
+                # 清理在被回溯回合之后新登记入队的孤儿 party_members 记录
+                if campaign.id is not None:
+                    cur_all = await self.conn.execute(
+                        "SELECT id FROM party_members WHERE campaign_id = ?",
+                        (int(campaign.id),),
+                    )
+                    for row in await cur_all.fetchall():
+                        pid = int(row["id"])
+                        if pid not in keep_ids:
+                            await self.conn.execute(
+                                "DELETE FROM party_members WHERE id = ?",
+                                (pid,),
+                            )
+
+                await self._save_campaign_unlocked(campaign)
+                if turn.id is not None:
+                    await self.conn.execute("DELETE FROM turns WHERE id = ?", (int(turn.id),))
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     def _row_to_turn(self, row: aiosqlite.Row) -> TurnRecord:
         check_raw = json.loads(row["check_request_json"]) if row["check_request_json"] else None

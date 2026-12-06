@@ -113,7 +113,7 @@
     "description": "命中跑团低语时拦截默认聊天回复",
     "type": "bool",
     "default": true,
-    "hint": "开启后，群友 @Bot 发送低语时不会同时触发 AstrBot 默认闲聊模型抢答。"
+    "hint": "开启后，命中 `/w` 低语、快捷前缀或 `@Bot` 低语时自动拦截事件传播，避免同时触发 AstrBot 默认闲聊模型抢答。"
   },
   "use_forward_message": {
     "description": "使用多分段合并转发聊天记录发送所有跑团消息",
@@ -160,7 +160,7 @@
       "dark_gothic",
       "custom"
     ],
-    "hint": "全规则（COC/DND/自由叙事）统一画风，仅按规则微调冷暖光影氛围。granblue_painterly=碧蓝幻想系正统日系奇幻手游立绘风（深棕细线稿+清透赛璐璐渐变+精细排线阴影，默认）；classic_ln=经典轻小说厚涂风；cel_anime=清透剧场版赛璐璐动画风；dark_gothic=暗黑哥特油画风；custom=完全使用下方自定义画风。"
+    "hint": "全规则（COC/DND/自由叙事）统一画风，仅按规则微调冷暖光影氛围。granblue_painterly=碧蓝幻想系古典手绘厚涂水彩立绘风（深棕细线稿+柔和数字厚涂+精细排线阴影，默认）；classic_ln=经典轻小说厚涂风；cel_anime=清透剧场版赛璐璐动画风；dark_gothic=暗黑哥特油画风；custom=完全使用下方自定义画风。"
   },
   "image_style_custom_prompt": {
     "description": "自定义画风描述（或预设补充词）",
@@ -273,7 +273,7 @@
     "description": "高风险团控防误触权限保护",
     "type": "bool",
     "default": true,
-    "hint": "开启后，/trpg 回溯、/trpg 暂停、/trpg 选团 取消、/trpg 档案 清理/删除 仅允许管理员执行，/trpg 立即行动 仅允许管理员、在队队友或本回合已发言群友触发，防止大群路人误触打断跑团节奏。"
+    "hint": "开启后，/trpg 回溯、/trpg 暂停、/trpg 清空低语、/trpg 选团 取消/切换模组、/trpg 档案 清理/删除、开团后 /trpg 微调、/trpg 设主角立绘以及代操作/踢出他人队友仅允许管理员执行，/trpg 休整 与 /trpg 立即行动 仅允许管理员、在队队友（立即行动含本回合已发言群友）触发，防止大群误触或篡改。"
   },
   "admin_users": {
     "description": "插件额外管理员用户 ID 列表",

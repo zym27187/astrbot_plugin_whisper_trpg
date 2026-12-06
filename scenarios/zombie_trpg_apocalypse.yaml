@@ -371,7 +371,7 @@ occupations:
         description: 戴上防咬手套熟练卡住狂躁目标，将其稳稳制服束缚。
       - name: 顺毛包扎安抚
         kind: heal
-        mp_cost: 1
+        mp_cost: 2
         cooldown: 1
         skill_or_stat: 急救
         damage_expr: 1d6+1

@@ -1088,6 +1088,32 @@ _LEARNABLE_ABILITY_CATALOG: dict[RuleSystem, dict[str, CharacterAbility]] = {
             target_scope="all_enemies",
             description="抓住视野死角引爆强光晃盲视野内的敌群，为小队争取宝贵的脱身空间。",
         ),
+        "旧印开光术": _ab(
+            "旧印开光术",
+            kind="attack",
+            tier="learned",
+            mp_cost=3,
+            san_cost=2,
+            cooldown=3,
+            skill_or_stat="神秘学",
+            damage_expr="2d6+2",
+            apply_condition="恐惧",
+            target_scope="enemy",
+            description="以完整古仪式为旧印祝圣开光，释放灼烧异界造物与暴风雪化身的驱逐之力（代价：消耗 2 SAN）。",
+        ),
+        "尼约德之仪": _ab(
+            "尼约德之仪",
+            kind="defend",
+            tier="learned",
+            mp_cost=2,
+            san_cost=1,
+            cooldown=3,
+            skill_or_stat="神秘学",
+            apply_condition="护佑",
+            san_restore=2,
+            target_scope="all_allies",
+            description="呼唤海神尼约德的古老护航祷文，为全队展开抗寒辟邪护佑并稳固心神（代价：消耗 1 SAN）。",
+        ),
     },
 }
 
@@ -1155,7 +1181,9 @@ def sanitize_ability(
         ab.san_restore = max(0, min(2, ab.san_restore))
         ab.san_cost = max(0, min(2, ab.san_cost))
 
-        if ab.damage_expr:
+        if ab.kind in ("buff", "utility"):
+            ab.damage_expr = ""
+        elif ab.damage_expr:
             avg = _estimate_dice_avg(ab.damage_expr)
             if ab.kind == "heal":
                 cap, fallback = (7.0, "1d6+3") if is_aoe_scope else (8.0, "1d8+3")
@@ -1197,10 +1225,14 @@ def sanitize_ability(
         ab.san_restore = max(0, min(6, ab.san_restore))
         ab.san_cost = max(0, min(5, ab.san_cost))
 
-        if ab.damage_expr:
+        if ab.kind in ("buff", "utility"):
+            ab.damage_expr = ""
+        elif ab.damage_expr:
             avg = _estimate_dice_avg(ab.damage_expr)
             if ab.kind == "heal":
                 cap, fallback = (6.5, "1d6+3") if is_aoe_scope else (7.5, "1d8+2")
+            elif ab.kind == "defend":
+                cap, fallback = (4.5, "1d4+2")
             elif ab.kind == "aoe":
                 cap, fallback = (7.5, "1d6+2")
             elif ab.kind == "debuff":
@@ -1231,10 +1263,14 @@ def sanitize_ability(
         ab.san_restore = max(0, min(2, ab.san_restore))
         ab.san_cost = max(0, min(2, ab.san_cost))
 
-        if ab.damage_expr:
+        if ab.kind in ("buff", "utility"):
+            ab.damage_expr = ""
+        elif ab.damage_expr:
             avg = _estimate_dice_avg(ab.damage_expr)
             if ab.kind == "heal":
                 cap, fallback = (3.5, "1d3+1")
+            elif ab.kind == "defend":
+                cap, fallback = (2.5, "1d3")
             elif ab.kind == "aoe":
                 cap, fallback = (4.5, "1d4+2")
             elif ab.kind == "debuff":
@@ -1430,13 +1466,13 @@ _FALLBACK_POOLS: dict[RuleSystem, tuple[CharacterAbility, ...]] = {
     ),
 }
 
-# 自定义/本地化职业雅称关键词模糊映射表
+# 自定义/本地化职业雅称关键词模糊映射表（特异词优先于泛词，避免心理医生->医生、黑魔法师->法师等误判）
 _DND_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("牧师", "祭司", "修女", "神官", "圣职", "主教", "cleric"), "牧师"),
     (("圣武", "圣骑", "骑士", "护卫", "paladin"), "圣武士"),
-    (("法师", "魔法", "巫师", "星语", "学徒", "奥术", "wizard", "mage"), "法师"),
+    (("邪术", "契约", "黑魔", "死灵", "巫师", "warlock"), "邪术师"),
+    (("法师", "魔法", "星语", "学徒", "奥术", "wizard", "mage"), "法师"),
     (("术士", "血脉", "元素", "sorcerer"), "术士"),
-    (("邪术", "契约", "黑魔", "死灵", "warlock"), "邪术师"),
     (("奇械", "炼金", "工匠", "发明", "机械", "魔导", "artificer"), "奇械师"),
     (("吟游", "诗人", "乐师", "歌者", "伶人", "bard"), "吟游诗人"),
     (("德鲁伊", "自然", "药师", "林语", "萨满", "druid"), "德鲁伊"),
@@ -1448,8 +1484,8 @@ _DND_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 _COC_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("急诊", "医生", "医师", "医者", "草药", "药师", "兽医", "护士", "规培", "外科", "法医"), "急诊医生"),
     (("心理", "精神", "催眠", "咨询师"), "心理医生"),
+    (("急诊", "医生", "医师", "医者", "草药", "药师", "兽医", "护士", "规培", "外科", "法医"), "急诊医生"),
     (("警探", "警察", "巡警", "督察", "刑警", "铁匠", "护卫", "佣兵", "盾卫", "法务", "律师"), "警探"),
     (("侦探", "调查员", "密探", "密使", "老玩家", "桌游", "骑手", "外卖"), "私家侦探"),
     (("记者", "编辑", "民俗", "撰稿", "博主", "主播", "自媒体"), "民俗记者"),
@@ -1569,7 +1605,9 @@ def assign_class_abilities(
     if custom_abilities:
         built = build_abilities_from_specs(custom_abilities)
         if built:
-            character.abilities = built
+            character.abilities = [
+                sanitize_ability(ab, character.rule_system) for ab in built
+            ]
             return character.abilities
     target_occ = occupation_override.strip() or character.occupation
     character.abilities = resolve_class_ability_pool(
@@ -1679,6 +1717,40 @@ _GENERIC_ACTION_ALLOWLIST: frozenset[str] = frozenset(
 )
 
 
+def _strip_inventory_qty_suffix(raw_item: str) -> str:
+    """剥离背包物品末尾的 `xN` / `(xN)` / `（xN）` 数量后缀，返回纯物品名。"""
+    cleaned = raw_item.strip()
+    cleaned = re.sub(
+        r"\s*[\(（]\s*[x×\*]\s*\d+\s*[\)）]\s*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s*[x×\*]\s*\d+\s*$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _is_basic_skill_or_item_token(character: CharacterSheet, token: str) -> bool:
+    """判断词元是否明确指向角色的基础技能、属性或随身背包道具（避免被主动技能子串劫持）。"""
+    cleaned = token.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if lowered in _GENERIC_ACTION_ALLOWLIST:
+        return True
+    for sk_name in character.skills:
+        if lowered == sk_name.lower():
+            return True
+    for attr_name in character.attributes:
+        if lowered == attr_name.lower():
+            return True
+    for raw_item in character.inventory:
+        base_name = _strip_inventory_qty_suffix(raw_item)
+        if base_name and (cleaned == base_name or cleaned in base_name or base_name in cleaned):
+            return True
+    return False
+
+
 def extract_ability_cast_from_text(
     character: CharacterSheet,
     text: str,
@@ -1699,14 +1771,20 @@ def extract_ability_cast_from_text(
     if match:
         skill_token = match.group(1).strip("【】[]「」《》")
         rest = match.group(2).strip()
-        ab = find_character_ability(character, skill_token, include_locked=True)
-        if ab is not None:
-            return ab, True, rest
-        # 显式语法下也允许技能名后紧跟目标未加空格（如 "用疗伤圣言救小明"）
+        # 1) 优先精确命中主动技能名
+        for cand in character.abilities:
+            if cand.name == skill_token:
+                return cand, True, rest
+        # 2) 技能名后紧跟目标未加空格（如 "用疗伤圣言救小明"）
         for cand in sorted(character.abilities, key=lambda x: len(x.name), reverse=True):
             if skill_token.startswith(cand.name):
                 tail = (skill_token[len(cand.name) :] + " " + rest).strip()
                 return cand, True, tail
+        # 3) 若词元过短(<2字)或明确命中基础技能/背包道具，则不模糊劫持为主动技能
+        if len(skill_token) >= 2 and not _is_basic_skill_or_item_token(character, skill_token):
+            ab = find_character_ability(character, skill_token, include_locked=True)
+            if ab is not None:
+                return ab, True, rest
         return None, True, cleaned
 
     # 自由文本中直接提及精确技能名（仅匹配完整技能名避免误触发）
@@ -1767,9 +1845,9 @@ def detect_unknown_ability_cast(
         if token in trait or trait in token:
             return None
 
-    # 放行随身背包道具（如 `/w 用 治疗药水`、`/w 用 手电`）
+    # 放行随身背包道具（如 `/w 用 治疗药水`、`/w 用 火把`）
     for raw_item in character.inventory:
-        item_name = re.sub(r"\s*[x×\*]\s*\d+\s*$", "", raw_item.strip(), flags=re.IGNORECASE)
+        item_name = _strip_inventory_qty_suffix(raw_item)
         if item_name and (token in item_name or item_name in token):
             return None
 
@@ -1890,12 +1968,13 @@ def effective_san_restore_cap(character: CharacterSheet) -> int:
     """计算稳心/心理安抚类主动技可恢复的理智上限。
 
     CoC 7e 下，安抚与精神分析只能恢复受损的理智，不能把 SAN 刷高到超过角色
-    自身意志基准（POW）；若当前 SAN 已因剧情奖励高于 POW，则保留当前值不倒扣。
+    建卡理智基准（max(45, POW)）；若当前 SAN 已因剧情奖励更高，则保留当前值不倒扣。
     """
     if character.rule_system == RuleSystem.COC7_LITE:
         pow_val = int(character.attributes.get("POW", 0))
         if pow_val > 0:
-            return min(character.san_max, max(pow_val, character.san))
+            base_cap = max(45, pow_val)
+            return min(character.san_max, max(base_cap, character.san))
     return character.san_max
 
 

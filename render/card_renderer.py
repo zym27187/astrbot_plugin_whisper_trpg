@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -133,6 +135,7 @@ class CharacterCardRenderer(ManualRendererMixin):
         self._regular_font_path: str | None = None
         self._bold_font_path: str | None = None
         self._font_resolved = False
+        self._font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 
     def _font_supports_cjk(self, font_path: str) -> bool:
         """校验字体文件是否可加载且包含中文字形（避免渲染成豆腐块）。"""
@@ -160,21 +163,39 @@ class CharacterCardRenderer(ManualRendererMixin):
         self._font_resolved = True
         candidates: list[str] = []
         if self._custom_font_path:
-            candidates.append(self._custom_font_path)
+            if not self._font_supports_cjk(self._custom_font_path):
+                logger.warning(
+                    "配置的自定义中文字体无效或缺少中文字形，将自动回退探测系统字体: %s",
+                    self._custom_font_path,
+                )
+            else:
+                candidates.append(self._custom_font_path)
 
         # 插件自带 fonts/ 目录
         plugin_fonts = Path(__file__).resolve().parent.parent / "fonts"
+        extra_font_files: list[str] = []
         if plugin_fonts.is_dir():
             for ext in ("*.ttf", "*.otf", "*.ttc"):
-                candidates.extend(str(p) for p in sorted(plugin_fonts.glob(ext)))
+                extra_font_files.extend(str(p) for p in sorted(plugin_fonts.glob(ext)))
 
-        # 扫描 /AstrBot/data/**/fonts 下已有字体（适配 Docker 容器复用）
-        astrbot_data = Path("/AstrBot/data")
-        if astrbot_data.is_dir():
-            for font_dir in astrbot_data.glob("*/fonts"):
+        # 动态推导 AstrBot 数据目录（兼容源码部署与 Docker 容器 /AstrBot/data）
+        data_roots: list[Path] = []
+        try:
+            inferred_root = self._output_dir.resolve().parent.parent
+            if inferred_root.is_dir():
+                data_roots.append(inferred_root)
+        except OSError:
+            pass
+        docker_data = Path("/AstrBot/data")
+        if docker_data.is_dir() and docker_data not in data_roots:
+            data_roots.append(docker_data)
+
+        for root in data_roots:
+            for font_dir in root.glob("*/fonts"):
                 for ext in ("*.ttf", "*.otf", "*.ttc"):
-                    candidates.extend(str(p) for p in sorted(font_dir.glob(ext)))
+                    extra_font_files.extend(str(p) for p in sorted(font_dir.glob(ext)))
 
+        candidates.extend(extra_font_files)
         candidates.extend(_SYSTEM_FONT_CANDIDATES)
 
         for cand in candidates:
@@ -183,8 +204,11 @@ class CharacterCardRenderer(ManualRendererMixin):
                 break
 
         bold_candidates: list[str] = []
-        if self._custom_font_path:
+        if self._custom_font_path and self._font_supports_cjk(self._custom_font_path):
             bold_candidates.append(self._custom_font_path)
+        bold_candidates.extend(
+            f for f in extra_font_files if any(k in Path(f).name.lower() for k in ("bold", "medium", "heavy", "semi"))
+        )
         bold_candidates.extend(_BOLD_FONT_CANDIDATES)
         for cand in bold_candidates:
             if self._font_supports_cjk(cand):
@@ -202,7 +226,35 @@ class CharacterCardRenderer(ManualRendererMixin):
         path = bld if bold else reg
         if not path:
             raise RuntimeError("无可用中文字体")
-        return ImageFont.truetype(path, size)
+        key = (path, size)
+        cached = self._font_cache.get(key)
+        if cached is None:
+            cached = ImageFont.truetype(path, size)
+            self._font_cache[key] = cached
+        return cached
+
+    def _fit_text(
+        self,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        max_width: int,
+        *,
+        size: int,
+        min_size: int = 12,
+        bold: bool = False,
+    ) -> tuple[str, ImageFont.FreeTypeFont]:
+        """在指定最大像素宽度内自适应缩字号并在必要时加省略号截断，防止文本溢出边框。"""
+        cur_size = size
+        font = self._load_font(cur_size, bold=bold)
+        while cur_size > min_size and draw.textlength(text, font=font) > max_width:
+            cur_size = max(min_size, cur_size - 2)
+            font = self._load_font(cur_size, bold=bold)
+        if draw.textlength(text, font=font) <= max_width:
+            return text, font
+        trimmed = text
+        while trimmed and draw.textlength(trimmed + "…", font=font) > max_width:
+            trimmed = trimmed[:-1]
+        return ((trimmed + "…") if trimmed else text[:1]), font
 
     def _wrap_text(
         self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int
@@ -239,10 +291,22 @@ class CharacterCardRenderer(ManualRendererMixin):
         font_label: ImageFont.FreeTypeFont,
         font_val: ImageFont.FreeTypeFont,
     ) -> None:
-        draw.text((x, y), label, fill=theme.text_secondary, font=font_label)
         val_text = f"{current} / {maximum}"
-        v_box = draw.textbbox((0, 0), val_text, font=font_val)
-        draw.text((x + w - (v_box[2] - v_box[0]), y), val_text, fill=theme.text_primary, font=font_val)
+        v_font = font_val
+        l_font = font_label
+        l_box = draw.textbbox((0, 0), label, font=l_font)
+        v_box = draw.textbbox((0, 0), val_text, font=v_font)
+        if (l_box[2] - l_box[0]) + (v_box[2] - v_box[0]) + 8 > w:
+            l_font = self._load_font(16)
+            v_font = self._load_font(16)
+            l_box = draw.textbbox((0, 0), label, font=l_font)
+            v_box = draw.textbbox((0, 0), val_text, font=v_font)
+        if (l_box[2] - l_box[0]) + (v_box[2] - v_box[0]) + 6 > w:
+            l_font = self._load_font(14)
+            v_font = self._load_font(14)
+            v_box = draw.textbbox((0, 0), val_text, font=v_font)
+        draw.text((x, y), label, fill=theme.text_secondary, font=l_font)
+        draw.text((x + w - (v_box[2] - v_box[0]), y), val_text, fill=theme.text_primary, font=v_font)
 
         bar_y = y + 30
         bar_h = 14
@@ -278,9 +342,17 @@ class CharacterCardRenderer(ManualRendererMixin):
         gap_x = 10
         gap_y = 10
         for item in items:
-            t_box = draw.textbbox((0, 0), item, font=font)
+            disp_item = item
+            t_box = draw.textbbox((0, 0), disp_item, font=font)
             tw = t_box[2] - t_box[0]
-            pw = tw + 24
+            if tw + 24 > max_w:
+                trimmed = disp_item
+                while trimmed and draw.textlength(trimmed + "…", font=font) + 24 > max_w:
+                    trimmed = trimmed[:-1]
+                disp_item = (trimmed + "…") if trimmed else disp_item[:1]
+                t_box = draw.textbbox((0, 0), disp_item, font=font)
+                tw = t_box[2] - t_box[0]
+            pw = min(max_w, tw + 24)
             if cur_x > x and cur_x + pw > x + max_w:
                 cur_x = x
                 cur_y += pill_h + gap_y
@@ -292,7 +364,7 @@ class CharacterCardRenderer(ManualRendererMixin):
                     outline=border_color,
                     width=1,
                 )
-                draw.text((cur_x + 12, cur_y + 6), item, fill=text_color, font=font)
+                draw.text((cur_x + 12, cur_y + 6), disp_item, fill=text_color, font=font)
             cur_x += pw + gap_x
         return (cur_y - y) + pill_h
 
@@ -316,7 +388,7 @@ class CharacterCardRenderer(ManualRendererMixin):
         inner_w = width - pad * 2
 
         try:
-            f_title = self._load_font(38, bold=True)
+            self._load_font(38, bold=True)
             f_sub = self._load_font(20, bold=False)
             f_badge = self._load_font(17, bold=True)
             f_section = self._load_font(22, bold=True)
@@ -529,8 +601,12 @@ class CharacterCardRenderer(ManualRendererMixin):
         )
         draw.text((width - pad - 24 - sw + 13, y + 25), st_label, fill=(255, 255, 255), font=f_badge)
 
-        # 姓名与副标题
-        draw.text((text_left, y + 60), character.name, fill=theme.text_primary, font=f_title)
+        # 姓名与副标题（防超长姓名溢出右边框）
+        max_title_w = (width - pad - 24) - text_left
+        fitted_name, name_font = self._fit_text(
+            draw, character.name, max_title_w, size=38, min_size=22, bold=True
+        )
+        draw.text((text_left, y + 60), fitted_name, fill=theme.text_primary, font=name_font)
         extra_tag = ""
         if character.role_type == CharacterRole.COMPANION and (
             character.owner_name or character.owner_user_id
@@ -661,8 +737,15 @@ class CharacterCardRenderer(ManualRendererMixin):
                     gap_vc = 6
                     c_box = draw.textbbox((0, 0), cmt_str, font=cmt_font)
                     cmt_w = c_box[2] - c_box[0]
+                if cmt_str and val_w + gap_vc + cmt_w > cell_w - 12:
+                    avail_cmt = max(24, (cell_w - 12) - val_w - gap_vc)
+                    cmt_str, cmt_font = self._fit_text(
+                        draw, cmt_str, avail_cmt, size=13, min_size=11
+                    )
+                    c_box = draw.textbbox((0, 0), cmt_str, font=cmt_font)
+                    cmt_w = c_box[2] - c_box[0]
                 total_w = val_w + gap_vc + cmt_w
-                start_x = cx + (cell_w - total_w) // 2
+                start_x = max(cx + 6, cx + (cell_w - total_w) // 2)
                 val_y = cy + 36
                 draw.text(
                     (start_x, val_y),
@@ -692,7 +775,12 @@ class CharacterCardRenderer(ManualRendererMixin):
                 outline=theme.border,
                 width=1,
             )
-            draw.text((pad + 24, y + 16), "核心技能与专长", fill=theme.accent, font=f_section)
+            sk_title = (
+                f"核心技能与专长（展示前 {len(top_skills)} / 共 {len(character.skills)} 项）"
+                if len(character.skills) > len(top_skills)
+                else "核心技能与专长"
+            )
+            draw.text((pad + 24, y + 16), sk_title, fill=theme.accent, font=f_section)
             sk_col_w = (inner_w - 48 - 28) // 2
             for idx, (sk_name, sk_val) in enumerate(top_skills):
                 col_i = idx % 2
@@ -704,12 +792,15 @@ class CharacterCardRenderer(ManualRendererMixin):
                     radius=8,
                     fill=theme.panel_alt,
                 )
-                draw.text((sx + 14, sy + 5), sk_name, fill=theme.text_primary, font=f_body)
                 v_str = (
                     f"{sk_val}%"
                     if character.rule_system == RuleSystem.COC7_LITE
                     else f"{sk_val:+d}"
                 )
+                vb = draw.textbbox((0, 0), v_str, font=f_body)
+                sk_max_w = max(40, sk_col_w - 36 - (vb[2] - vb[0]))
+                fitted_sk, sk_font = self._fit_text(draw, sk_name, sk_max_w, size=18, min_size=13)
+                draw.text((sx + 14, sy + 5), fitted_sk, fill=theme.text_primary, font=sk_font)
                 v_color = (
                     theme.accent
                     if (
@@ -718,7 +809,6 @@ class CharacterCardRenderer(ManualRendererMixin):
                     )
                     else theme.text_secondary
                 )
-                vb = draw.textbbox((0, 0), v_str, font=f_body)
                 draw.text((sx + sk_col_w - 14 - (vb[2] - vb[0]), sy + 5), v_str, fill=v_color, font=f_body)
             y += skills_h + gap
 
@@ -806,8 +896,18 @@ class CharacterCardRenderer(ManualRendererMixin):
         )
 
         self._output_dir.mkdir(parents=True, exist_ok=True)
-        safe_id = character.id if character.id is not None else "draft"
+        safe_id = str(character.id) if character.id is not None else f"draft_{secrets.token_hex(4)}"
         out_path = self._output_dir / f"{filename_prefix}_{safe_id}.png"
-        img.save(out_path, format="PNG", optimize=True)
+        tmp_path = out_path.with_name(f".{out_path.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            img.save(tmp_path, format="PNG", optimize=True)
+            os.replace(tmp_path, out_path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
         return out_path
 

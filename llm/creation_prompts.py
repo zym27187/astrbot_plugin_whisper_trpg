@@ -128,35 +128,54 @@ class CreationLlmMixin:
         scenario_summary: str = "",
         user_instruction: str = "",
         era_style: str = "",
+        is_companion: bool = False,
     ) -> dict[str, Any]:
-        """开团时按模组世界观对主角身份/着装外貌/入场背景做入戏本地化微调，同时严格保留核心人格与标志特征。"""
+        """按模组世界观对主角或随行队友的身份/着装外貌/入场背景做入戏本地化微调。"""
         localization_guide = _build_rule_localization_guide(
             character.rule_system, era_style=era_style
         )
+        if is_companion:
+            role_intro = (
+                "你是资深 TRPG 守秘人与角色造型顾问。现在要微调一名【群友操控的独立随行队友】的外貌、着装或背景设定。\n"
+                f"当前规则：{rule_system_label(character.rule_system)}。\n"
+                "请严格保留该队友的姓名、种族、核心性格与独立身份，结合玩家给出的微调要求与本局模组时代气候进行自然润色；"
+                "严禁套用 Bot 本体人格，也绝对不要写主角专属的“脑内低语/耳畔声音”伏笔。\n"
+            )
+        else:
+            role_intro = (
+                "你是资深 TRPG 守秘人与人设本地化顾问。现在要把一个已关联 Bot 本体人格的主角放入一部新模组中。\n"
+                f"当前规则：{rule_system_label(character.rule_system)}。\n"
+                "请在不改变主角姓名、核心性格与天生生理外貌特征（发色、瞳色、大致发型与容貌气质）的前提下，"
+                "严格结合【主角本局职业特征】与【模组时代背景、气候环境】，为主角【重新设计一整套贴合职业定位的专属服饰、配色与装备细节】"
+                "（彻底摆脱原人格固定穿搭与千篇一律的黑金长袍风格，同时调整模组内身份切入点与卷入本案的原因；若玩家给出了手动微调指令则优先按玩家要求造型）。\n"
+            )
         system_prompt = (
-            "你是资深 TRPG 守秘人与人设本地化顾问。现在要把一个已关联 Bot 本体人格的主角放入一部新模组中。\n"
-            f"当前规则：{rule_system_label(character.rule_system)}。\n"
-            "请在不改变主角姓名、核心性格与天生生理外貌特征（发色、瞳色、大致发型与容貌气质）的前提下，"
-            "严格结合【主角本局职业特征】与【模组时代背景、气候环境】，为主角【重新设计一整套贴合职业定位的专属服饰、配色与装备细节】"
-            "（彻底摆脱原人格固定穿搭与千篇一律的黑金长袍风格，同时调整模组内身份切入点与卷入本案的原因；若玩家给出了手动微调指令则优先按玩家要求造型）。\n"
+            f"{role_intro}"
             "若当前角色卡中仍残留与模组时代/规则冲突的现代衣物、画图 tag 句式或网络/群聊黑话，请在本次适配中一并清理并本地化转译！\n\n"
             f"{localization_guide}\n\n"
             "严格只输出一个 JSON 对象：\n"
             "- occupation: 适配模组后的简短身份/职业（保留原职业内核或温和调整，12字以内）\n"
             "- appearance: 50~140字重设后的外貌与职业装束描写（保留天生发色/瞳色/容貌气质 + 按本局职业特征与模组时代气候全新设计的服饰剪裁、材质与鲜明配色，绝不回流现代词或画图词条，避免千篇一律黑金长袍）\n"
-            "- background: 70~150字适配后的入场背景（说明主角为何来到此地，贴合模组世界观，禁写“群友/摸鱼/搭子”等出戏词）\n"
-            "- adaptation_note: 30~70字简明换装与入戏说明（向群友展示主角按职业与本模组换上的新装扮与身份切入）\n"
+            "- background: 70~150字适配后的入场背景（说明为何来到此地，贴合模组世界观，禁写“群友/摸鱼/搭子”等出戏词）\n"
+            "- adaptation_note: 30~70字简明换装与入戏说明\n"
             "- bonus_item: 可选，1件贴合该模组的随身小道具名称（不需要则填空字符串）"
         )
+        persona_ref_block = (
+            ""
+            if is_companion
+            else (
+                f"关联人格：{character.persona_name or '无'}\n"
+                f"原人格灵魂参考（严禁把其中的现代穿搭、画图词条或聊天群设定照抄回模组）：\n"
+                f"{character.persona_prompt[:1200] if character.persona_prompt else '无'}\n"
+            )
+        )
         user_prompt = (
-            f"【主角当前设定】\n"
+            f"【{'随行队友' if is_companion else '主角'}当前设定】\n"
             f"姓名：{character.name}｜种族：{character.race}｜职业：{character.occupation}\n"
-            f"关联人格：{character.persona_name or '无'}\n"
+            f"{persona_ref_block}"
             f"当前外貌：{character.appearance or '未特别注明'}\n"
             f"性格：{character.personality}\n"
-            f"背景：{character.background}\n"
-            f"原人格灵魂参考（严禁把其中的现代穿搭、画图词条或聊天群设定照抄回模组）：\n"
-            f"{character.persona_prompt[:1200] if character.persona_prompt else '无'}\n\n"
+            f"背景：{character.background}\n\n"
             f"【即将游玩的模组】\n"
             f"标题：《{scenario_title}》\n"
             + (f"时代与画风基调：{era_style.strip()}\n" if era_style.strip() else "")

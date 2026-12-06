@@ -272,11 +272,18 @@ class TurnMixin:
                 f"随行队友【{comp_char_name}】({user_name})" if is_companion else f"[{user_name}]"
             )
 
-            if was_empty:
+            need_start_collect = (
+                was_empty
+                or campaign.phase != CampaignPhase.COLLECTING
+                or self._remaining_collect_seconds(group_umo) is None
+            )
+
+            if need_start_collect:
                 campaign.phase = CampaignPhase.COLLECTING
                 await self._storage.save_campaign(campaign)
                 wake_prefix = "🔥 已从休眠存档唤醒跑团！\n" if woke_from_pause else ""
                 if count >= self._config.max_whispers_per_turn:
+                    self._cancel_collect_task(group_umo)
                     trigger_now = True
                     reply = ReplyPayload(
                         text=f"{wake_prefix}🌀 收到 {speaker_tag} 的行动指令{cast_banner}，小队立刻行动……"
@@ -314,8 +321,8 @@ class TurnMixin:
                         text=f"💭 {speaker_tag} {action_word}{kind_word}（当前共 {count} 条声音{rem_tip}）。{cast_banner}"
                     )
 
-        if trigger_now:
-            await self.resolve_turn(group_umo)
+            if trigger_now:
+                await self._resolve_turn_with_tracking(group_umo)
         return reply
 
     async def retract_whisper(self, group_umo: str, *, user_id: str) -> ReplyPayload:
@@ -441,9 +448,33 @@ class TurnMixin:
             if not bucket:
                 autonomous = True
             self._cancel_all_timers(group_umo)
-
-        await self.resolve_turn(group_umo, autonomous=autonomous)
+            await self._resolve_turn_with_tracking(group_umo, autonomous=autonomous)
         return None
+
+    async def _resolve_turn_with_tracking(
+        self,
+        group_umo: str,
+        *,
+        autonomous: bool = False,
+        scheduled_wake: bool = False,
+    ) -> None:
+        """在已持有群锁的情况下追踪活跃结算任务并执行回合结算。"""
+        if self._closing or not self._storage.is_initialized:
+            return
+        if scheduled_wake:
+            autonomous = True
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_resolve_tasks.add(current_task)
+        try:
+            await self._resolve_turn_locked(
+                group_umo,
+                autonomous=autonomous,
+                scheduled_wake=scheduled_wake,
+            )
+        finally:
+            if current_task is not None:
+                self._active_resolve_tasks.discard(current_task)
 
     async def resolve_turn(
         self,
@@ -455,30 +486,24 @@ class TurnMixin:
         """执行完整回合结算（POV 整合或自主抉择 -> DM 裁定 -> 真随机检定 -> DM 演绎 -> 生成下轮预设 -> 定时推进）。"""
         if self._closing or not self._storage.is_initialized:
             return
-        if scheduled_wake:
-            autonomous = True
-        current_task = asyncio.current_task()
-        if current_task is not None:
-            self._active_resolve_tasks.add(current_task)
-        try:
-            await self._resolve_turn_inner(
+        async with self._get_lock(group_umo):
+            await self._resolve_turn_with_tracking(
                 group_umo,
                 autonomous=autonomous,
                 scheduled_wake=scheduled_wake,
             )
-        finally:
-            if current_task is not None:
-                self._active_resolve_tasks.discard(current_task)
 
-    async def _resolve_turn_inner(
+    async def _resolve_turn_locked(
         self,
         group_umo: str,
         *,
         autonomous: bool = False,
         scheduled_wake: bool = False,
     ) -> None:
-        async with self._get_lock(group_umo):
+        if True:
             if self._closing or not self._storage.is_initialized:
+                return
+            if not await self._storage.is_group_bound(group_umo):
                 return
             campaign = await self._storage.get_active_campaign(group_umo)
             if campaign is None:
@@ -486,9 +511,7 @@ class TurnMixin:
 
             bucket = self._pending_whispers.get(group_umo) or {}
             if scheduled_wake:
-                # 工作日定时推进：仅在群仍绑定、团仍处于暂停态且尚未收到群友新低语时执行单次推进
-                if not await self._storage.is_group_bound(group_umo):
-                    return
+                # 工作日定时推进：仅在团仍处于暂停态且尚未收到群友新低语时执行单次推进
                 if campaign.phase != CampaignPhase.PAUSED or bucket:
                     return
             elif autonomous:
@@ -540,6 +563,7 @@ class TurnMixin:
             self._cancel_all_timers(group_umo)
 
             pre_snapshot = build_snapshot(character, campaign, all_party_members)
+            campaign.world_state.pre_resolve_phase = campaign.phase.value
             campaign.phase = CampaignPhase.RESOLVING
             await self._storage.save_campaign(campaign)
 
@@ -547,6 +571,7 @@ class TurnMixin:
                 int(campaign.id or 0), limit=self._config.recent_turns_window
             )
 
+            committed = False
             try:
                 turn_segments: list[ForwardSegment] = []
 
@@ -752,8 +777,6 @@ class TurnMixin:
                         out_of_combat_logs.append(
                             f"⚡ {caster.name} 施放【{ab.name}】({'、'.join(sub_notes) or ab.kind_label_zh})"
                         )
-                    # 非战斗回合顺便让此前已进入冷却的技能推进 1 轮
-                    tick_ability_cooldowns(all_party, skip_keys=out_of_combat_casts)
                     if out_of_combat_logs:
                         turn_segments.append(
                             ForwardSegment(
@@ -811,8 +834,10 @@ class TurnMixin:
                 in_active_combat = bool(
                     campaign.world_state.combat is not None and campaign.world_state.combat.active
                 )
+                ran_combat_round = False
 
                 if adj.need_check and in_active_combat:
+                    ran_combat_round = True
                     assert campaign.world_state.combat is not None
                     # 战斗防呆兜底：若玩家已通过 `/w 用 <技能名>` 明确锁定技能但 DM 阶段 1 漏填 ability_name，自动补全绑定
                     planned_actions = list(adj.combat_actions)
@@ -833,7 +858,7 @@ class TurnMixin:
                             if caster is None or caster.hp <= 0:
                                 continue
                             ab = find_character_ability(caster, ab_name, include_locked=False)
-                            if ab is None:
+                            if ab is None or (caster.name, ab.name) in out_of_combat_casts:
                                 continue
                             existing_spec = next(
                                 (
@@ -1156,6 +1181,58 @@ class TurnMixin:
                         clear_combat_temp_buffs([character, *active_companions])
                         combat_ended_notice = "🏳️ 战局平息，已退出战斗轮。"
 
+                # 3.5 非战斗回合统一结算未进战斗的进攻/控场技能消耗与全队冷却推进（含自主回合）
+                if not ran_combat_round:
+                    all_party_ooc = [character, *active_companions]
+                    for ch in all_party_ooc:
+                        ensure_character_abilities(ch)
+                    if whispers:
+                        for w in whispers:
+                            m_cast = _CAST_MARKER_RE.search(w.content)
+                            if not m_cast:
+                                continue
+                            ab_name = m_cast.group(1).strip()
+                            caster = (
+                                next(
+                                    (c for c in active_companions if c.owner_user_id == w.user_id),
+                                    None,
+                                )
+                                if w.is_companion
+                                else character
+                            )
+                            if (
+                                caster is None
+                                or caster.hp <= 0
+                                or not rule_supports_abilities(caster.rule_system)
+                            ):
+                                continue
+                            ab = find_character_ability(caster, ab_name, include_locked=False)
+                            if (
+                                ab is None
+                                or (caster.name, ab.name) in out_of_combat_casts
+                                or ab.cd_left > 0
+                                or caster.mp < ab.mp_cost
+                                or (ab.san_cost > 0 and caster.san < ab.san_cost)
+                            ):
+                                continue
+                            caster.mp = max(0, caster.mp - ab.mp_cost)
+                            if ab.san_cost > 0:
+                                caster.san = max(0, caster.san - ab.san_cost)
+                            if ab.cooldown > 0:
+                                ab.cd_left = ab.cooldown
+                            out_of_combat_casts.add((caster.name, ab.name))
+                            prefix = f"[{caster.name}] " if caster.name != character.name else ""
+                            if ab.mp_cost > 0:
+                                combat_changes.append(
+                                    f"{prefix}✨ MP -{ab.mp_cost}({caster.mp}/{caster.mp_max})（{ab.name}）"
+                                )
+                            if ab.san_cost > 0:
+                                lbl = "SAN" if caster.rule_system == RuleSystem.COC7_LITE else "精神"
+                                combat_changes.append(
+                                    f"{prefix}🧠 {lbl} -{ab.san_cost}({caster.san}/{caster.san_max})（{ab.name}）"
+                                )
+                    tick_ability_cooldowns(all_party_ooc, skip_keys=out_of_combat_casts)
+
                 # 4. 权威状态校验与更新（主角 + 全体随行队友）
                 previous_location = campaign.world_state.scene_location
                 companions_for_patch = [*active_companions, *pending_join_chars]
@@ -1191,13 +1268,15 @@ class TurnMixin:
                         combat_started_summary = new_combat.summary
                         changes.append("⚔️ 遭遇战斗！已掷出全员先攻顺位")
 
-                # 若因环境补丁导致敌人全灭，自动结束战斗并补发战利品经验
+                # 若因环境补丁导致敌人全灭，自动结束战斗、清理临时状态并补发战利品经验
                 if (
                     campaign.world_state.combat is not None
                     and campaign.world_state.combat.active
                     and not campaign.world_state.combat.alive_enemies
                 ):
                     campaign.world_state.combat.active = False
+                    reset_ability_cooldowns([character, *active_companions])
+                    clear_combat_temp_buffs([character, *active_companions])
                     if not combat_ended_notice:
                         combat_ended_notice = "🏆 战斗胜利！全部敌方目标已被击倒，退出战斗轮。"
                     living_after_patch = [
@@ -1220,6 +1299,13 @@ class TurnMixin:
                         )
                 if combat_ended_notice:
                     changes.append(combat_ended_notice)
+
+                # 兜底统一清理：若本回合结束时已脱离战斗，确保全队临时 Buff 与冷却均已重置
+                if (in_combat_before or combat_started_this_turn) and (
+                    campaign.world_state.combat is None or not campaign.world_state.combat.active
+                ):
+                    reset_ability_cooldowns([character, *companions_for_patch])
+                    clear_combat_temp_buffs([character, *companions_for_patch])
 
                 # 若插件在 LLM 等待期间已触发卸载/热重载，直接静默中止，避免写入已关闭的数据库
                 if self._closing or not self._storage.is_initialized:
@@ -1378,6 +1464,15 @@ class TurnMixin:
                 else:
                     self._consecutive_auto_turns.pop(group_umo, None)
 
+                # 提交前再次确认未关停且群仍处于绑定状态
+                if (
+                    self._closing
+                    or not self._storage.is_initialized
+                    or not await self._storage.is_group_bound(group_umo)
+                ):
+                    return
+
+                campaign.world_state.pre_resolve_phase = ""
                 await self._storage.commit_turn_resolution(
                     campaign=campaign,
                     character=character,
@@ -1385,11 +1480,15 @@ class TurnMixin:
                     companions=companions_for_patch,
                     party_members=updated_party_members,
                 )
+                committed = True
                 if not ended and not auto_limit_hit and not scheduled_wake:
                     auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
                 if ended:
                     # 严格一团一卡：剧情自然完结或主角阵亡/失智后自动归档本局全部存活角色卡
-                    await self._archive_session_characters(group_umo)
+                    try:
+                        await self._archive_session_characters(group_umo)
+                    except Exception as arch_exc:
+                        logger.warning("结团自动归档角色卡异常（本回合已落库）: %s", arch_exc)
 
                 # 5. 将整回合（主角决策 + 骰点 + DM演绎 + 状态变动 + 下轮预设 + 可选战报）合并为 1 条多分段聊天记录推送
                 scene_payload = self._build_scene_payload(
@@ -1463,7 +1562,10 @@ class TurnMixin:
                         )
                     )
 
-                await self._messenger.send(group_umo, ReplyPayload(segments=turn_segments))
+                try:
+                    await self._messenger.send(group_umo, ReplyPayload(segments=turn_segments))
+                except Exception as send_exc:
+                    logger.warning("回合结果已原子落库，但群聊主动推送失败: %s", send_exc)
 
                 # 5.5 若命中关键节点，后台异步补发日系场景 CG（不阻塞文字回合）
                 if will_draw_cg:
@@ -1483,10 +1585,10 @@ class TurnMixin:
                     and campaign.turn_count > 0
                     and campaign.turn_count % self._config.summary_interval_turns == 0
                 ):
-                    latest_chunk = await self._storage.get_recent_turns(
-                        int(campaign.id or 0), limit=self._config.summary_interval_turns
-                    )
                     try:
+                        latest_chunk = await self._storage.get_recent_turns(
+                            int(campaign.id or 0), limit=self._config.summary_interval_turns
+                        )
                         campaign.story_summary = await self._llm.summarize_story(
                             umo=group_umo,
                             existing_summary=campaign.story_summary,
@@ -1501,6 +1603,9 @@ class TurnMixin:
 
             except Exception as exc:
                 err_desc = format_llm_error(exc)
+                if committed:
+                    logger.exception("回合已提交落库，提交后副效应处理异常（不会回滚状态）: %s", err_desc)
+                    return
                 if self._closing or not self._storage.is_initialized:
                     logger.info("插件正在关闭，已中止未完成的回合结算（%s）", err_desc)
                     return
@@ -1511,9 +1616,11 @@ class TurnMixin:
                 )
                 try:
                     fresh_campaign = await self._storage.get_active_campaign(group_umo)
-                    target_campaign = fresh_campaign if fresh_campaign is not None else campaign
-                    target_campaign.phase = restore_phase
-                    await self._storage.save_campaign(target_campaign)
+                    if fresh_campaign is None:
+                        return
+                    fresh_campaign.world_state.pre_resolve_phase = ""
+                    fresh_campaign.phase = restore_phase
+                    await self._storage.save_campaign(fresh_campaign)
                 except Exception as save_exc:
                     logger.warning("回合异常回滚保存团状态失败: %s", save_exc)
                     return
@@ -1542,10 +1649,13 @@ class TurnMixin:
                             f"🛡️ 本回合汇总的 {len(whispers)} 条低语中存在触发模型内容安全策略的内容（{err_desc}），本回合尚未生效。\n"
                             "🧹 为避免异常内容反复卡住回合，已清空本轮待结算低语队列，请大家换用更温和的表达重新发送 `/w`。"
                         )
-                    await self._messenger.send(
-                        group_umo,
-                        ReplyPayload(text=safety_text),
-                    )
+                    try:
+                        await self._messenger.send(
+                            group_umo,
+                            ReplyPayload(text=safety_text),
+                        )
+                    except Exception as send_exc:
+                        logger.warning("推送风控拦截提示失败: %s", send_exc)
                     return
 
                 logger.exception("跑团回合结算发生异常，自动恢复原阶段(%s): %s", restore_phase.value, err_desc)
@@ -1561,15 +1671,18 @@ class TurnMixin:
                         else "已保留大家的脑内低语，可稍后发送 `/trpg 立即行动` 重试，或发送 `/w 撤回` / 补充新低语。"
                     )
                 )
-                await self._messenger.send(
-                    group_umo,
-                    ReplyPayload(
-                        text=(
-                            f"⚠️ 守秘人信号受到未知干扰（{err_desc}），本回合尚未生效。\n"
-                            f"{hint}"
-                        )
-                    ),
-                )
+                try:
+                    await self._messenger.send(
+                        group_umo,
+                        ReplyPayload(
+                            text=(
+                                f"⚠️ 守秘人信号受到未知干扰（{err_desc}），本回合尚未生效。\n"
+                                f"{hint}"
+                            )
+                        ),
+                    )
+                except Exception as send_exc:
+                    logger.warning("推送回合异常提示失败: %s", send_exc)
 
     def _build_scene_payload(
         self,

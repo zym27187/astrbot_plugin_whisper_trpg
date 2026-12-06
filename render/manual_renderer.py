@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import secrets
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -55,9 +57,9 @@ class ManualRendererMixin:
                 "回合节奏与主动技能",
                 "随时可插手 · 不刷屏",
                 [
-                    "• 首条 /w 触发 35 秒汇总（/trpg 立即行动 可秒推）；120 秒无人干预主角自动推进，连 3 轮无人自动休眠。",
+                    "• 首条 /w 默认 35 秒汇总（/trpg 立即行动 可秒推）；默认 120 秒无人干预自动推进，连 3 轮无人自动休眠。",
                     "• D&D/CoC 职业自带招牌技与高阶觉醒：/trpg 技能 查看，/w 用 <技能名> 释放；Freeform 按特质自由发挥。",
-                    "• 战斗濒死留 2 回合抢救窗口；非战斗可发 /trpg 休整 回血回蓝清冷却。",
+                    "• 战斗濒死留 2 回合抢救窗口；非战斗可发 /trpg 休整 回血回蓝清冷却（长休有冷却与次数上限）。",
                 ],
             ),
         ]
@@ -92,14 +94,14 @@ class ManualRendererMixin:
                     ("/trpg 选团 <模组/主题> [规则]", "选定本局剧本（选团 取消 清空）", True),
                     ("/trpg 车卡 随机 [职业]", "按模组世界观本地化随机车卡", True),
                     ("/trpg 车卡 定制 <描述>", "结合当前人格与模组定制主角卡", False),
-                    ("/trpg 车卡 向导", "2 步交互车卡（支持答 继承）", False),
+                    ("/trpg 车卡 向导", "2 步交互车卡（/trpg 车卡 答 <内容> / 继承 / 取消）", False),
                     ("/trpg 车卡 确认", "锁定本局主角卡并异步画立绘", True),
                     ("/trpg 微调 <描述>", "手动微调主角外貌、服饰或身份", False),
                 ],
             ),
             (
                 "群友队友与组队（支持 @TA 代操作）",
-                "单团最多 5 人 · 在线自操 / 离线托管",
+                "默认单团最多 5 人 · 在线自操 / 离线托管",
                 [
                     ("/trpg 队友卡 [@TA] 随机 [职业]", "随机车队友卡并自动润色外貌背景", True),
                     ("/trpg 队友卡 [@TA] 定制 <描述>", "按自然语言定制独立随行队友", False),
@@ -114,7 +116,7 @@ class ManualRendererMixin:
             ),
             (
                 "实况跑团与互动查询",
-                "低语 35 秒汇总 · 遇敌自动先攻战斗 · 濒死 2 回合抢救",
+                "默认 35 秒汇总 · 遇敌自动先攻战斗 · 濒死 2 回合抢救",
                 [
                     ("/w 1~3 或 /w 用 <技能名>", "低语/队友行动或施放技能（/w 撤回 可撤回本人待结算低语）", True),
                     ("/trpg 技能 [@TA / 主角]", "查看职业招牌技、蓝耗冷却与高阶技觉醒条件", True),
@@ -123,7 +125,7 @@ class ManualRendererMixin:
                     ("/trpg 状态", "查进度、战斗先攻/敌方血条、倒计时与全队状态", True),
                     ("/trpg 队伍", "查全队成员血量、编制与在队状态", True),
                     ("/trpg 角色卡 / 队友卡 [@TA]", "查看主角或群友最新角色卡图片与主动技", False),
-                    ("/trpg 休整 [短休/长休]", "扎营回血回蓝清 CD，长休结算成长与觉醒", False),
+                    ("/trpg 休整 [短休/长休]", "扎营回血回蓝清 CD，长休结算成长（管理/在队队友可用）", False),
                     ("/trpg 等级 [@TA / 主角]", "查看 D&D 冒险等级、XP 进度与下级预告（升级自动加点）", False),
                     ("/trpg 掷骰 [1d100 / 技能]", "自由娱乐掷骰或自主过检定（别名 检定/r）", False),
                     ("/trpg 画图 [补充视角]", "随时为当前剧情补画一张场景 CG", False),
@@ -187,11 +189,9 @@ class ManualRendererMixin:
             f_sub = self._load_font(17)
             f_sec = self._load_font(22, bold=True)
             f_sec_sub = self._load_font(15)
-            f_hot_cmd = self._load_font(20, bold=True)
             f_hot_desc = self._load_font(15)
             f_badge = self._load_font(13, bold=True)
             f_step_no = self._load_font(14, bold=True)
-            f_step_cmd = self._load_font(16, bold=True)
             f_step_desc = self._load_font(14)
             f_cat_title = self._load_font(20, bold=True)
             f_cmd = self._load_font(16, bold=True)
@@ -438,11 +438,14 @@ class ManualRendererMixin:
                     radius=3,
                     fill=accent_bright,
                 )
-                # 指令名（亮金加粗）
-                draw.text((cx + 22, hy + 13), cmd_text, fill=accent_bright, font=f_hot_cmd)
-                # 右上角功能角标
+                # 右上角功能角标（先算角标宽度，避免长指令名撞上角标）
                 tb = draw.textbbox((0, 0), tag_text, font=f_badge)
                 tw = (tb[2] - tb[0]) + 16
+                cmd_max_w = max(80, hot_card_w - 22 - 12 - tw - 10)
+                fitted_cmd, hot_cmd_font = self._fit_text(
+                    draw, cmd_text, cmd_max_w, size=18, min_size=13, bold=True
+                )
+                draw.text((cx + 22, hy + 13), fitted_cmd, fill=accent_bright, font=hot_cmd_font)
                 draw.rounded_rectangle(
                     (cx + hot_card_w - 12 - tw, hy + 13, cx + hot_card_w - 12, hy + 36),
                     radius=8,
@@ -484,8 +487,14 @@ class ManualRendererMixin:
                 width=1,
             )
             draw.text((sx + 12, sy + 9), st_no, fill=accent, font=f_step_no)
-            draw.text((sx + 12, sy + 30), st_cmd, fill=text_primary, font=f_step_cmd)
-            draw.text((sx + 12, sy + 53), st_desc, fill=text_muted, font=f_step_desc)
+            fitted_st_cmd, st_cmd_font = self._fit_text(
+                draw, st_cmd, step_w - 24, size=16, min_size=12, bold=True
+            )
+            draw.text((sx + 12, sy + 30), fitted_st_cmd, fill=text_primary, font=st_cmd_font)
+            fitted_st_desc, st_desc_font = self._fit_text(
+                draw, st_desc, step_w - 24, size=13, min_size=11
+            )
+            draw.text((sx + 12, sy + 53), fitted_st_desc, fill=text_muted, font=st_desc_font)
             if idx < 3:
                 ax = sx + step_w + 2
                 draw.text((ax, sy + 24), "→", fill=accent, font=f_sec)
@@ -509,9 +518,12 @@ class ManualRendererMixin:
             iy = py + 76
             for cmd, d_lines, is_hot, row_h in rows:
                 if is_hot:
-                    # 常用命令在完整列表里加浅金底胶囊提示
+                    # 常用命令在完整列表里加浅金底胶囊提示（同步限制文字与胶囊宽度）
                     cmd_label = f"★ {cmd}"
-                    cb = draw.textbbox((0, 0), cmd_label, font=f_cmd)
+                    fitted_lbl, lbl_font = self._fit_text(
+                        draw, cmd_label, cat_col_w - 58, size=17, min_size=13, bold=True
+                    )
+                    cb = draw.textbbox((0, 0), fitted_lbl, font=lbl_font)
                     cw = min(cat_col_w - 40, (cb[2] - cb[0]) + 18)
                     draw.rounded_rectangle(
                         (px + 18, iy - 4, px + 18 + cw, iy + 24),
@@ -520,9 +532,12 @@ class ManualRendererMixin:
                         outline=(152, 112, 62),
                         width=1,
                     )
-                    draw.text((px + 26, iy), cmd_label, fill=accent_bright, font=f_cmd)
+                    draw.text((px + 26, iy), fitted_lbl, fill=accent_bright, font=lbl_font)
                 else:
-                    draw.text((px + 22, iy), cmd, fill=text_primary, font=f_cmd)
+                    fitted_cmd, cmd_font = self._fit_text(
+                        draw, cmd, cat_col_w - 44, size=17, min_size=13, bold=True
+                    )
+                    draw.text((px + 22, iy), fitted_cmd, fill=text_primary, font=cmd_font)
                 dy = iy + 28
                 for line in d_lines:
                     draw.text((px + 22, dy), line, fill=text_secondary, font=f_cmd_desc)
@@ -554,5 +569,15 @@ class ManualRendererMixin:
                 except OSError:
                     pass
 
-        img.save(out_path, format="PNG", optimize=True)
+        tmp_path = out_path.with_name(f".{out_path.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            img.save(tmp_path, format="PNG", optimize=True)
+            os.replace(tmp_path, out_path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
         return out_path

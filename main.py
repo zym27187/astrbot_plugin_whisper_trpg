@@ -34,6 +34,8 @@ from .render.image_gen import (
     AstrBotGptImageBackend,
     _download_bytes,
     _safe_b64decode,
+    read_local_image_bytes_safe,
+    resolve_file_uri_to_path,
 )
 
 
@@ -41,7 +43,7 @@ from .render.image_gen import (
     "astrbot_plugin_whisper_trpg",
     "zym27187",
     "以 Bot 为第一视角主角、DM LLM 主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
-    "0.3.17",
+    "0.3.18",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
@@ -85,6 +87,7 @@ class WhisperTrpgPlugin(Star):
         raw_idle = config.get("idle_auto_advance_seconds", 120)
         raw_auto_limit = config.get("max_consecutive_auto_turns", 3)
         raw_party_size = config.get("max_party_size", 5)
+        raw_reroll = config.get("max_reroll_count", 3)
         orch_cfg = OrchestratorConfig(
             pov_mode=str(config.get("pov_mode", "dual_llm") or "dual_llm"),
             default_rule_system=parse_rule_system(
@@ -158,7 +161,9 @@ class WhisperTrpgPlugin(Star):
             recent_turns_window=max(
                 2, int(config.get("recent_turns_window", 6) or 6)
             ),
-            max_reroll_count=max(0, int(config.get("max_reroll_count", 3) or 3)),
+            max_reroll_count=max(
+                0, min(10, int(3 if raw_reroll is None else raw_reroll))
+            ),
             max_archived_characters=max(
                 0,
                 int(
@@ -238,8 +243,20 @@ class WhisperTrpgPlugin(Star):
         components: list[Any] = []
         if payload.text:
             components.append(Plain(payload.text))
-        if payload.image_path is not None and payload.image_path.is_file():
-            components.append(Image.fromFileSystem(str(payload.image_path)))
+        seen_imgs: set[str] = set()
+        img_candidates: list[Path] = []
+        if payload.segments:
+            for seg in payload.segments:
+                if seg.image_path is not None and seg.image_path.is_file():
+                    img_candidates.append(seg.image_path)
+        elif payload.image_path is not None and payload.image_path.is_file():
+            img_candidates.append(payload.image_path)
+        for img_p in img_candidates:
+            key = str(img_p)
+            if key in seen_imgs:
+                continue
+            seen_imgs.add(key)
+            components.append(Image.fromFileSystem(key))
         if not components:
             return event.plain_result("（无内容）")
         return event.chain_result(components).use_t2i(False)
@@ -252,8 +269,10 @@ class WhisperTrpgPlugin(Star):
         )
 
     def _extract_command_args(self, raw_msg: str, prefixes: tuple[str, ...]) -> str:
-        """从原始消息文本中剥离命令名，保留完整参数字符串。"""
+        """从原始消息文本中剥离前导 @ 占位符与命令名，保留完整参数字符串。"""
         text = raw_msg.strip()
+        # 兼容 OneBot 先 `@Bot /trpg ...` 时序列化的前导 [At:xxx] / [CQ:at,...] 占位符
+        text = re.sub(r"^(?:\[(?:At|CQ:at)[^\]]*\]\s*)+", "", text, flags=re.IGNORECASE).strip()
         if text.startswith("/"):
             text = text[1:].strip()
         for prefix in prefixes:
@@ -329,6 +348,12 @@ class WhisperTrpgPlugin(Star):
                 "custom",
                 "查看",
                 "show",
+                "改名",
+                "重命名",
+                "rename",
+                "微调",
+                "tweak",
+                "adapt",
             }
             if (
                 has_at_segment
@@ -366,19 +391,25 @@ class WhisperTrpgPlugin(Star):
                 data = await _download_bytes(source)
                 if data:
                     return data
-            elif source.startswith("file:///"):
-                p = Path(source[8:])
-                if p.is_file():
-                    return p.read_bytes()
-            elif source and Path(source).is_file():
-                return Path(source).read_bytes()
+            elif source.startswith("file://"):
+                p = resolve_file_uri_to_path(source)
+                if p is not None:
+                    data = read_local_image_bytes_safe(p)
+                    if data:
+                        return data
+            elif source:
+                data = read_local_image_bytes_safe(Path(source))
+                if data:
+                    return data
 
             converter = getattr(img_seg, "convert_to_file_path", None)
             if callable(converter):
                 try:
                     local = await converter()
-                    if local and Path(local).is_file():
-                        return Path(local).read_bytes()
+                    if local:
+                        data = read_local_image_bytes_safe(Path(local))
+                        if data:
+                            return data
                 except Exception:
                     continue
         return None
@@ -463,13 +494,9 @@ class WhisperTrpgPlugin(Star):
             return self.orchestrator.list_scenarios_payload()
 
         if sub in ("选团", "筹备", "选模组", "建团", "select", "prepare"):
-            if (
-                rest.strip().lower() in ("取消", "清空", "reset", "cancel")
-                and self._restrict_sensitive_commands
-                and not self._is_manager(event)
-            ):
-                return ReplyPayload(text="⚠️ 为防误触清空筹备，仅管理员可执行 `/trpg 选团 取消`。")
-            return await self.orchestrator.select_scenario(umo, rest)
+            return await self.orchestrator.select_scenario(
+                umo, rest, is_admin=self._is_manager(event)
+            )
 
         if sub in ("取消选团", "取消筹备", "cancel_prepare"):
             if self._restrict_sensitive_commands and not self._is_manager(event):
@@ -516,7 +543,9 @@ class WhisperTrpgPlugin(Star):
             )
 
         if sub in ("微调", "tweak", "adapt"):
-            return await self.orchestrator.tweak_character(umo, rest)
+            return await self.orchestrator.tweak_character(
+                umo, rest, is_admin=self._is_manager(event)
+            )
 
         if sub in ("立绘", "主角立绘", "portrait"):
             ref_bytes = await self._extract_event_image_bytes(event)
@@ -525,6 +554,8 @@ class WhisperTrpgPlugin(Star):
                 is_protagonist=True,
                 extra_hint=rest,
                 reference_bytes=ref_bytes,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
             )
 
         if sub in ("设主角立绘", "设置主角立绘"):
@@ -533,6 +564,8 @@ class WhisperTrpgPlugin(Star):
                 umo,
                 is_protagonist=True,
                 raw_bytes=img_bytes,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
             )
 
         if sub in ("队友立绘", "我的立绘"):
@@ -545,6 +578,8 @@ class WhisperTrpgPlugin(Star):
                 user_name=target_name,
                 extra_hint=cleaned_rest,
                 reference_bytes=ref_bytes,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
             )
 
         if sub in ("设立绘", "设置立绘", "上传立绘"):
@@ -556,6 +591,8 @@ class WhisperTrpgPlugin(Star):
                 user_id=target_id,
                 user_name=target_name,
                 raw_bytes=img_bytes,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
             )
 
         if sub in ("画图", "插画", "cg", "看一眼", "draw"):
@@ -570,6 +607,8 @@ class WhisperTrpgPlugin(Star):
                 user_id=target_id,
                 user_name=target_name,
                 operator_name=operator_name,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
                 rest=cleaned_rest,
             )
 
@@ -583,6 +622,8 @@ class WhisperTrpgPlugin(Star):
                 user_name=target_name,
                 new_name=cleaned_rest,
                 operator_name=operator_name,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
             )
 
         if sub in ("入队", "加入", "join"):
@@ -594,6 +635,8 @@ class WhisperTrpgPlugin(Star):
                 user_id=target_id,
                 user_name=target_name,
                 operator_name=operator_name,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
             )
 
         if sub in ("离队", "退队", "退出", "移出", "踢出", "leave", "kick"):
@@ -605,6 +648,8 @@ class WhisperTrpgPlugin(Star):
                 user_id=target_id,
                 user_name=target_name,
                 operator_name=operator_name,
+                operator_id=str(event.get_sender_id()),
+                is_admin=self._is_manager(event),
                 target_query=cleaned_rest,
             )
 
@@ -786,6 +831,8 @@ class WhisperTrpgPlugin(Star):
         user_id: str,
         user_name: str,
         operator_name: str,
+        operator_id: str = "",
+        is_admin: bool = True,
         rest: str,
     ) -> ReplyPayload:
         """分发 `/trpg 我的卡 ...` / `/trpg 队友卡 [@群友] ...` 子命令。"""
@@ -796,6 +843,10 @@ class WhisperTrpgPlugin(Star):
         tokens = rest.split(maxsplit=1)
         action = tokens[0].lower()
         body = tokens[1].strip() if len(tokens) > 1 else ""
+        if action in ("查看", "show"):
+            return await self.orchestrator.get_user_character_payload(
+                group_umo, user_id=user_id, user_name=user_name
+            )
         rule_aliases = {
             "coc",
             "coc7",
@@ -828,6 +879,8 @@ class WhisperTrpgPlugin(Star):
                 rule_text=rule_arg,
                 occupation_hint=occ_arg,
                 operator_name=operator_name,
+                operator_id=operator_id,
+                is_admin=is_admin,
             )
 
         if action in ("定制", "自定义", "custom"):
@@ -843,6 +896,8 @@ class WhisperTrpgPlugin(Star):
                 description=desc,
                 rule_text=rule_arg,
                 operator_name=operator_name,
+                operator_id=operator_id,
+                is_admin=is_admin,
             )
 
         if action in ("改名", "重命名", "rename"):
@@ -852,6 +907,8 @@ class WhisperTrpgPlugin(Star):
                 user_name=user_name,
                 new_name=body,
                 operator_name=operator_name,
+                operator_id=operator_id,
+                is_admin=is_admin,
             )
 
         if action in ("微调", "tweak", "adapt"):
@@ -861,6 +918,8 @@ class WhisperTrpgPlugin(Star):
                 user_name=user_name,
                 instruction=body,
                 operator_name=operator_name,
+                operator_id=operator_id,
+                is_admin=is_admin,
             )
 
         # 允许群友直接 `/trpg 队友卡 [@群友] 扛着大盾的矮人牧师` 快捷定制
@@ -871,6 +930,8 @@ class WhisperTrpgPlugin(Star):
             description=rest,
             rule_text="",
             operator_name=operator_name,
+            operator_id=operator_id,
+            is_admin=is_admin,
         )
 
     @filter.command("w", alias={"低语", "行动", "whisper"})
@@ -932,19 +993,41 @@ class WhisperTrpgPlugin(Star):
 
         captured_content = ""
         if mode == "command_and_at" and self._is_at_bot(event):
-            captured_content = raw_text
+            cleaned_at = re.sub(
+                r"\[(?:At|CQ:at)[^\]]*\]", " ", raw_text, flags=re.IGNORECASE
+            )
+            self_id = str(event.get_self_id() or "").strip()
+            for seg in event.get_messages():
+                if isinstance(seg, At) and str(seg.qq or "").strip() == self_id:
+                    at_name = str(getattr(seg, "name", "") or "").strip().lstrip("@")
+                    for tok in (f"@{at_name}", f"@{self_id}"):
+                        if tok and tok != "@":
+                            cleaned_at = cleaned_at.replace(tok, " ")
+            captured_content = " ".join(cleaned_at.split()).strip()
         elif mode == "prefix_enabled" and raw_text.startswith((">", "＞", "！", "!")):
             captured_content = raw_text[1:].strip()
 
         if not captured_content:
             return
 
-        payload = await self.orchestrator.submit_whisper(
-            group_umo=umo,
-            user_id=str(event.get_sender_id()),
-            user_name=str(event.get_sender_name() or event.get_sender_id()),
-            content=captured_content,
-        )
+        try:
+            payload = await self.orchestrator.submit_whisper(
+                group_umo=umo,
+                user_id=str(event.get_sender_id()),
+                user_name=str(event.get_sender_name() or event.get_sender_id()),
+                content=captured_content,
+            )
+        except Exception as exc:
+            err_desc = format_llm_error(exc)
+            logger.exception("处理群快捷低语异常: %s", err_desc)
+            if self._orch_cfg.suppress_default_chat:
+                event.stop_event()
+            yield self._plain_forward_result(
+                event,
+                f"⚠️ 处理脑内低语时发生异常：{err_desc}\n请稍后重试。",
+                sender="⚠️ Whisper 实况跑团 · 异常提示",
+            )
+            return
         if self._orch_cfg.suppress_default_chat:
             event.stop_event()
         if payload is not None:

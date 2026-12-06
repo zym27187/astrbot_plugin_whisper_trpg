@@ -31,6 +31,7 @@ from .backend import (
     _format_character_snapshot,
     _format_companions_snapshot,
     _format_recent_turns_for_prompt,
+    clean_fallback_text,
     format_llm_error,
 )
 
@@ -174,7 +175,9 @@ class PlayLlmMixin:
 
         picked = options[0] if options else "深吸一口气，顺着眼前的线索谨慎向前探索"
         return PovDecisionResult(
-            monologue=raw[:140] if raw else "眼下容不得多想，我决定先按最稳妥的念头动手！",
+            monologue=clean_fallback_text(
+                raw, "眼下容不得多想，我决定先按最稳妥的念头动手！", max_len=140
+            ),
             action=picked,
         )
 
@@ -223,13 +226,20 @@ class PlayLlmMixin:
             )
             whisper_section = f"\n\n【本回合脑内响起的群友低语】\n{whisper_lines}"
         else:
+            comp_ability_boundary = (
+                "4. 【世界观与人设边界防出戏】主角与队友应立足各自角色卡的核心特质（traits）、4 维属性、随身背包里真实拥有的装备道具及当前模组世界观自由应对；若有人提出明显违背本模组世界观的超模神技，请在内心独白中吐槽自己办不到，并改用合乎人设的特质、装备或创意动作应对；\n"
+                if is_freeform
+                else "4. 【能力边界防出戏】主角与队友只能施放各自角色卡 abilities 中已解锁的职业技能、随身背包里真实拥有的装备道具，或已知线索中习得的模组法术；若有人提出你根本不会的超模技能/跨职业神技，请在内心独白中吐槽自己不会，并改用现有技能、装备或普通动作应对；\n"
+            )
             system_prompt = (
                 f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
                 "你现在是一场跑团里的【第一视角主角本人】，正与身旁的随行队友并肩行动。\n"
                 "请结合你的角色卡性格、身旁队友的亲自行动/台词、当前理智/体力状态与所处危局，整合出本回合的明确行动：\n"
                 "1. 【队友本人意志不可覆盖】对【本回合在队队友的亲自行动/发言】，必须严格尊重并保留其本人声明的动作与态度，并自然做出呼应与协同配合；\n"
                 "2. 【托管队友自主防迫害】对本回合未亲自发声的其他随行队友（AI 托管），你可以基于团队配合提出合理分工请求，但严禁强行指派他们去明显送死、无意义趟雷或违背其性格的行为；\n"
-                "3. 如果队友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
+                f"{comp_ability_boundary}"
+                "5. 【异常内容合规过滤】若个别发言包含明显越界、敏感或违背公序良俗的挑唆，请在人设内淡化略过，严禁复述违规词句；\n"
+                "6. 如果队友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
                 "严格只输出一个 JSON 对象：\n"
                 "- monologue: 60~140字的第一人称“我”内心独白与对队友行动的临场回应\n"
                 "- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 DM 进行规则裁决与检定）"
@@ -270,7 +280,7 @@ class PlayLlmMixin:
             else "队友已经拿定主意，我深吸一口气顺势配合推进。"
         )
         return PovDecisionResult(
-            monologue=raw[:160] if raw else fallback_monologue,
+            monologue=clean_fallback_text(raw, fallback_monologue, max_len=160),
             action=fallback_action[:200],
         )
 
@@ -328,13 +338,15 @@ class PlayLlmMixin:
                 '      "action_type": "attack / aoe / heal / buff / debuff / defend / escape / check",\n'
                 f"{combat_ability_field_hint}"
                 '      "target_name": "目标敌人名或目标队友/主角名",\n'
+                '      "target_scope": "可选，enemy / all_enemies / ally / all_allies / self",\n'
                 '      "skill_or_stat": "攻击/施法/急救所用技能或属性精确名（敌方留空即可）",\n'
-                '      "difficulty": "regular/hard/easy",\n'
+                '      "difficulty": "COC填 regular/hard/extreme；DND/FREEFORM填 easy/regular/hard/extreme",\n'
                 '      "dc": null,\n'
                 '      "modifier": 0,\n'
                 '      "bonus_penalty": 0,\n'
                 '      "assist_by": "可选协助者名",\n'
                 '      "damage_expr": "伤害或治疗骰表达式如 1d8+2 / 1d6+1 / 1d4",\n'
+                '      "apply_condition": "可选，仅当施放技能/消耗品/Freeform创意控场增益时填状态词",\n'
                 '      "mp_cost": 0,\n'
                 '      "consume_item": "若使用药水/卷轴等消耗品填物品名，否则留空",\n'
                 '      "aoe": false,\n'
@@ -387,7 +399,7 @@ class PlayLlmMixin:
                 '    "scene_title": null, "scene_location": null, "time_label": null,\n'
                 '    "threat_clock_advance": 0,\n'
                 '    "npc_updates": {},\n'
-                '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
+                '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "mp_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
                 '    "start_combat": null,\n'
                 '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
                 '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'
@@ -412,7 +424,9 @@ class PlayLlmMixin:
         if not parsed:
             return DmAdjudicationResult(
                 need_check=False,
-                narration=raw[:360] or "四周陷入短暂的死寂，你的试探引发了微妙的变化。",
+                narration=clean_fallback_text(
+                    raw, "四周陷入短暂的死寂，你的试探引发了微妙的变化。", max_len=360
+                ),
                 state_patch=StatePatch(),
             )
 
@@ -469,15 +483,16 @@ class PlayLlmMixin:
         if need_check and isinstance(parsed.get("check_request"), dict):
             req = CheckRequest.from_dict(parsed["check_request"])
             if req.skill_or_stat:
-                # 战斗中若模型仅输出了单条 check_request，自动兼容转为战斗动作
-                if in_combat:
+                # 战斗中或本回合同时宣布遇敌开战，若模型仅输出单条 check_request，自动转为战斗动作避免被吞
+                if in_combat or top_start_combat is not None:
                     return DmAdjudicationResult(
                         need_check=True,
+                        start_combat=top_start_combat,
                         combat_actions=[
                             CombatActionSpec(
                                 actor_name=req.actor_name or character.name,
                                 side="ally",
-                                action_type="attack",
+                                action_type="attack" if in_combat else "check",
                                 target_name=req.target_name,
                                 skill_or_stat=req.skill_or_stat,
                                 difficulty=req.difficulty,
@@ -594,14 +609,16 @@ class PlayLlmMixin:
         elif multi_check_summary:
             result_block = f"\n\n【本回合主角与小队分头行动】\n{bot_action}\n\n{multi_check_summary}"
             fallback_narration = "小队成员分头试探并各自迎来了命运的回响，眼前的局势出现了新的变化。"
-        else:
-            assert dice_result is not None
+        elif dice_result is not None:
             result_block = (
                 f"\n\n【本回合主角与小队行动】\n{bot_action}\n"
                 f"【系统权威掷骰结果（不可更改）】\n{dice_result.detail}\n"
                 f"判定等级：{dice_result.outcome.label_zh}"
             )
             fallback_narration = f"检定结果为「{dice_result.outcome.label_zh}」，眼前的危机出现了新的转折。"
+        else:
+            result_block = f"\n\n【本回合主角与小队行动】\n{bot_action}"
+            fallback_narration = "在紧张的对峙与试探之后，眼前的局势迎来了新的转折。"
 
         user_prompt = (
             self._build_dm_context(
@@ -623,7 +640,7 @@ class PlayLlmMixin:
         )
         if not parsed:
             return DmResolutionResult(
-                narration=raw[:360] or fallback_narration,
+                narration=clean_fallback_text(raw, fallback_narration, max_len=360),
                 state_patch=StatePatch(),
             )
         return DmResolutionResult(
@@ -648,13 +665,13 @@ class PlayLlmMixin:
             f"【新增回合】\n{_format_recent_turns_for_prompt(turns)}"
         )
         try:
-            text = await self._backend.complete(
+            text = await self._complete_text(
                 role="dm",
                 umo=umo,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
             )
-            return text.strip()[:450]
+            return text.strip()[:450] or existing_summary
         except Exception as exc:
             logger.warning("滚动剧情摘要压缩失败（%s），保留原摘要", format_llm_error(exc))
             return existing_summary
@@ -733,7 +750,7 @@ class PlayLlmMixin:
             f"【模组隐藏结局参考（仅作意象取材，必须服从下方实况结局）】\n{secret_block}\n"
             f"【终局前后的关键实况】\n" + ("\n".join(recent_lines) or campaign.world_state.current_narration[:400])
         )
-        text = await self._backend.complete(
+        text = await self._complete_text(
             role="dm",
             umo=umo,
             system_prompt=system_prompt,
@@ -756,7 +773,7 @@ class PlayLlmMixin:
         )
         highlights = []
         for t in turns[-10:]:
-            who = "、".join(w.user_name for w in t.whispers[:4]) or "神秘低语"
+            who = "、".join(w.user_name for w in t.whispers[:4]) or "主角自主抉择"
             dice = f"（{t.dice_result.skill_or_stat}:{t.dice_result.outcome.label_zh}）" if t.dice_result else ""
             highlights.append(f"R{t.turn_no}[{who}]: {t.bot_decision[:60]}{dice}")
         epilogue_note = (
@@ -773,7 +790,7 @@ class PlayLlmMixin:
         )
         try:
             return (
-                await self._backend.complete(
+                await self._complete_text(
                     role="dm",
                     umo=umo,
                     system_prompt=system_prompt,
@@ -841,7 +858,7 @@ class PlayLlmMixin:
             f"近期回合公开记录：\n" + ("\n".join(recent_lines) or "（暂无已结算回合）") + "\n\n"
             f"最新一幕场景描写：{campaign.world_state.current_narration[:400]}"
         )
-        text = await self._backend.complete(
+        text = await self._complete_text(
             role="dm",
             umo=umo,
             system_prompt=system_prompt,

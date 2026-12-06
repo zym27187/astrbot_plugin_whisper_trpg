@@ -220,8 +220,61 @@ def _detect_response_safety_block(resp: Any) -> str:
     return ""
 
 
+_SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "sk-***"),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1***"),
+    (re.compile(r"(?i)([?&](?:api_?key|key|token|secret)=)[^&\s'\"]+"), r"\1***"),
+    (re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1***:***@"),
+    (
+        re.compile(
+            r"\b(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+            r"192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?\b"
+        ),
+        "[内网地址]",
+    ),
+)
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+
+
+def _sanitize_error_detail(text: str) -> str:
+    """对异常文本中的潜在 API Key、代理凭据与内网地址脱敏，避免泄露到群聊。"""
+    cleaned = text.strip()
+    for pat, repl in _SENSITIVE_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    return cleaned
+
+
+def strip_thinking_blocks(raw_text: str) -> str:
+    """剥离推理模型输出中的 <think>...</think> 思考块。"""
+    if not raw_text:
+        return ""
+    stripped = _THINK_BLOCK_RE.sub("", raw_text).strip()
+    # 若存在未闭合的 <think> 块，仅在外部还有有效正文时清理
+    if "<think>" in stripped.lower():
+        before = re.split(r"<think>", stripped, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+        if before:
+            stripped = before
+    return stripped
+
+
+def clean_fallback_text(raw_text: str, default: str, *, max_len: int = 240) -> str:
+    """当 JSON 解析失败需要兜底时，过滤畸形 JSON 源码/代码围栏/思考标签，避免把源码发进群聊。"""
+    cleaned = strip_thinking_blocks(raw_text or "")
+    if not cleaned:
+        return default
+    # 检测疑似畸形 JSON、代码围栏或未闭合结构，直接采用安全中文兜底
+    if (
+        cleaned.startswith(("{", "[", "```"))
+        or "```" in cleaned
+        or re.search(r'"\s*(?:narration|monologue|action|state_patch|need_check)\s*"\s*:', cleaned)
+    ):
+        return default
+    return cleaned[:max_len]
+
+
 def format_llm_error(exc: BaseException) -> str:
-    """将 LLM 调用异常格式化为人类可读的简明原因（避免裸 TimeoutError 为空串）。
+    """将 LLM 调用异常格式化为脱敏且人类可读的简明原因（避免裸 TimeoutError 为空串或泄露凭据）。
 
     Args:
         exc: 捕获到的异常对象。
@@ -234,7 +287,7 @@ def format_llm_error(exc: BaseException) -> str:
             return f"模型内容安全策略拦截（role={exc.role}）"
         return "模型内容安全策略拦截"
     err_type = type(exc).__name__
-    detail = str(exc).strip()
+    detail = _sanitize_error_detail(str(exc))
     is_timeout = isinstance(exc, TimeoutError) or "timeout" in err_type.lower()
     if is_timeout:
         if not detail:
@@ -288,21 +341,61 @@ class AstrBotLlmBackend:
         self._pov_provider_id = pov_provider_id.strip()
         self._timeout_seconds = max(15, int(timeout_seconds))
 
-    def _resolve_provider_id(self, role: str, umo: str) -> str:
-        configured = self._dm_provider_id if role == "dm" else self._pov_provider_id
-        if configured:
-            return configured
+    def _list_available_provider_ids(self) -> list[str]:
+        try:
+            providers = self._context.get_all_providers() or []
+        except Exception:
+            return []
+        ids: list[str] = []
+        for prov in providers:
+            try:
+                meta = prov.meta()
+                pid = str(meta.id).strip()
+                if pid:
+                    ids.append(pid)
+            except Exception:
+                continue
+        return ids
+
+    def _resolve_provider_candidates(self, role: str, umo: str) -> list[str]:
+        available = self._list_available_provider_ids()
+        available_set = set(available)
+
+        primary = self._dm_provider_id if role == "dm" else self._pov_provider_id
+        secondary = self._pov_provider_id if role == "dm" else self._dm_provider_id
+
+        raw_order: list[str] = []
+        if primary:
+            raw_order.append(primary)
+        if secondary and secondary != primary:
+            raw_order.append(secondary)
         try:
             current = self._context.get_current_chat_provider_id(umo)
             if current:
-                return str(current)
+                raw_order.append(str(current).strip())
         except Exception:
             pass
-        providers = self._context.get_all_providers()
-        if providers:
-            meta = providers[0].meta()
-            return str(meta.id)
-        raise RuntimeError("未找到可用的 AstrBot LLM Provider，请先在 WebUI 配置聊天模型。")
+        if available:
+            raw_order.append(available[0])
+
+        candidates: list[str] = []
+        for pid in raw_order:
+            if not pid or pid in candidates:
+                continue
+            if available_set and pid not in available_set:
+                logger.warning("配置的 LLM Provider `%s` 不在当前可用列表中，已跳过并尝试回退", pid)
+                continue
+            candidates.append(pid)
+
+        if not candidates:
+            if available:
+                candidates.append(available[0])
+            else:
+                raise RuntimeError("未找到可用的 AstrBot LLM Provider，请先在 WebUI 配置聊天模型。")
+        return candidates
+
+    def _resolve_provider_id(self, role: str, umo: str) -> str:
+        return self._resolve_provider_candidates(role, umo)[0]
 
     async def complete(
         self,
@@ -312,79 +405,94 @@ class AstrBotLlmBackend:
         system_prompt: str,
         user_prompt: str,
     ) -> str:
-        provider_id = self._resolve_provider_id(role, umo)
-        coro = self._context.llm_generate(
-            chat_provider_id=provider_id,
-            system_prompt=system_prompt,
-            prompt=user_prompt,
-        )
-        try:
-            resp = await asyncio.wait_for(coro, timeout=self._timeout_seconds)
-        except TimeoutError as exc:
-            msg = (
-                f"LLM 调用超时（>{self._timeout_seconds}s，role={role}，provider={provider_id}）"
+        candidates = self._resolve_provider_candidates(role, umo)
+        last_exc: Exception | None = None
+        for idx, provider_id in enumerate(candidates):
+            coro = self._context.llm_generate(
+                chat_provider_id=provider_id,
+                system_prompt=system_prompt,
+                prompt=user_prompt,
             )
-            logger.warning(msg)
-            raise TimeoutError(msg) from exc
-        except Exception as exc:
-            if is_safety_error(exc):
-                msg = f"模型内容安全策略拦截（role={role}，provider={provider_id}）"
-                logger.warning("%s: %s", msg, str(exc)[:200])
+            try:
+                resp = await asyncio.wait_for(coro, timeout=self._timeout_seconds)
+            except TimeoutError as exc:
+                msg = (
+                    f"LLM 调用超时（>{self._timeout_seconds}s，role={role}，provider={provider_id}）"
+                )
+                logger.warning("%s", msg)
+                last_exc = TimeoutError(msg)
+                if idx + 1 < len(candidates):
+                    logger.warning("将自动回退至备用 LLM Provider 重试（role=%s）", role)
+                    continue
+                raise last_exc from exc
+            except Exception as exc:
+                if is_safety_error(exc):
+                    msg = f"模型内容安全策略拦截（role={role}）"
+                    logger.warning("%s [provider=%s]: %s", msg, provider_id, _sanitize_error_detail(str(exc))[:200])
+                    raise LlmSafetyBlockedError(
+                        msg,
+                        role=role,
+                        provider_id=provider_id,
+                        reason=_sanitize_error_detail(str(exc))[:160],
+                    ) from exc
+                last_exc = exc
+                if idx + 1 < len(candidates):
+                    logger.warning(
+                        "LLM Provider `%s` 调用失败（%s），自动回退至备用 Provider（role=%s）",
+                        provider_id,
+                        format_llm_error(exc),
+                        role,
+                    )
+                    continue
+                raise
+            block_reason = _detect_response_safety_block(resp)
+            if block_reason:
+                msg = f"模型内容安全策略拦截（role={role}，{block_reason}）"
+                logger.warning("%s [provider=%s]", msg, provider_id)
                 raise LlmSafetyBlockedError(
                     msg,
                     role=role,
                     provider_id=provider_id,
-                    reason=str(exc)[:160],
-                ) from exc
-            raise
-        block_reason = _detect_response_safety_block(resp)
-        if block_reason:
-            msg = (
-                f"模型内容安全策略拦截（role={role}，provider={provider_id}，{block_reason}）"
-            )
-            logger.warning(msg)
-            raise LlmSafetyBlockedError(
-                msg,
-                role=role,
-                provider_id=provider_id,
-                reason=block_reason,
-            )
-        text = getattr(resp, "completion_text", None)
-        if text is None:
-            return str(resp)
-        return str(text).strip()
+                    reason=block_reason,
+                )
+            text = getattr(resp, "completion_text", None)
+            if text is None:
+                return str(resp)
+            return str(text).strip()
+        assert last_exc is not None
+        raise last_exc
 
 
-def extract_json_object(raw_text: str) -> dict[str, Any] | None:
-    """从 LLM 输出中尽可能稳健地提取第一个 JSON 对象。
-
-    Args:
-        raw_text: 模型原始输出文本。
-
-    Returns:
-        成功返回解析后的 dict；无法解析返回 None。
-    """
-    if not raw_text:
-        return None
-    text = raw_text.strip()
-
-    # 1. 优先尝试直接解析
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-
-    # 2. 尝试解析 markdown code fence 中的内容
-    for match in _CODE_FENCE_RE.finditer(text):
-        candidate = match.group(1).strip()
+def _loads_json_dict_lenient(candidate: str) -> dict[str, Any] | None:
+    """依次尝试严格模式、允许未转义换行、以及清理尾逗号后解析 JSON 对象。"""
+    for s, strict in (
+        (candidate, True),
+        (candidate, False),
+        (_TRAILING_COMMA_RE.sub(r"\1", candidate), False),
+    ):
         try:
-            parsed = json.loads(candidate)
+            parsed = json.loads(s, strict=strict)
             if isinstance(parsed, dict):
                 return parsed
         except json.JSONDecodeError:
             continue
+    return None
+
+
+def _extract_json_from_text(text: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    # 1. 优先尝试直接解析
+    parsed = _loads_json_dict_lenient(text)
+    if parsed is not None:
+        return parsed
+
+    # 2. 尝试解析 markdown code fence 中的内容
+    for match in _CODE_FENCE_RE.finditer(text):
+        candidate = match.group(1).strip()
+        parsed = _loads_json_dict_lenient(candidate)
+        if parsed is not None:
+            return parsed
 
     # 3. 扫描最外层平衡大括号
     start = text.find("{")
@@ -411,15 +519,32 @@ def extract_json_object(raw_text: str) -> dict[str, Any] | None:
                 depth -= 1
                 if depth == 0:
                     candidate = text[start : idx + 1]
-                    try:
-                        parsed = json.loads(candidate)
-                        if isinstance(parsed, dict):
-                            return parsed
-                    except json.JSONDecodeError:
-                        break
+                    parsed = _loads_json_dict_lenient(candidate)
+                    if parsed is not None:
+                        return parsed
+                    break
         start = text.find("{", start + 1)
 
     return None
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    """从 LLM 输出中尽可能稳健地提取 JSON 对象（优先忽略推理模型的 <think> 思考块）。
+
+    Args:
+        raw_text: 模型原始输出文本。
+
+    Returns:
+        成功返回解析后的 dict；无法解析返回 None。
+    """
+    if not raw_text:
+        return None
+    stripped = strip_thinking_blocks(raw_text)
+    if stripped:
+        parsed = _extract_json_from_text(stripped)
+        if parsed is not None:
+            return parsed
+    return _extract_json_from_text(raw_text.strip())
 
 
 # 符合跑团叙事规律的多周目扭曲词缀池（仅作方向引导，由 DM 开团前重写为完全自洽的本局大纲）

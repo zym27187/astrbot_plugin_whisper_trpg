@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from ..core.abilities import ensure_character_abilities
 from ..core.models import (
     BotPersonaProfile,
+    CampaignPhase,
     CampaignPreparation,
     CharacterSheet,
     CharacterStatus,
@@ -27,6 +29,11 @@ try:
     from astrbot.api import logger
 except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时兜底
     logger = logging.getLogger(__name__)
+
+
+CANCEL_PREP_KEYWORDS: frozenset[str] = frozenset(
+    {"取消", "清空", "退出", "cancel", "clear", "reset"}
+)
 
 
 class CreationMixin:
@@ -300,13 +307,21 @@ class CreationMixin:
         await self.auto_prune_archived_characters(group_umo)
         return archived_count
 
-    async def select_scenario(self, group_umo: str, topic: str = "") -> ReplyPayload:
+    async def select_scenario(
+        self,
+        group_umo: str,
+        topic: str = "",
+        *,
+        is_admin: bool = True,
+    ) -> ReplyPayload:
         """选定本局要游玩的模组或自定义主题并进入筹备态（先选团，再车卡）。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
 
         raw = topic.strip()
-        if raw.lower() in ("取消", "清空", "退出", "cancel", "clear"):
+        if raw.lower() in CANCEL_PREP_KEYWORDS:
+            if self._config.restrict_sensitive_commands and not is_admin:
+                return ReplyPayload(text="⚠️ 为防误触清空筹备，仅管理员可执行 `/trpg 选团 取消`。")
             return await self.cancel_preparation(group_umo)
 
         async with self._get_lock(group_umo):
@@ -388,6 +403,13 @@ class CreationMixin:
                 or existing_prep.scenario_slug != prep.scenario_slug
                 or existing_prep.rule_system != prep.rule_system
             )
+            if switched and self._config.restrict_sensitive_commands and not is_admin:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ 当前已选定筹备模组《{existing_prep.title}》，"
+                        "为防误触清空全群筹备角色卡与集结队列，仅管理员可切换更换模组。"
+                    )
+                )
             reset_note = ""
             if switched or existing_prep is None:
                 discarded_drafts = await self._discard_unreferenced_drafts(group_umo)
@@ -404,6 +426,8 @@ class CreationMixin:
                     reset_note = f"\n🧹 已按【一团一卡】自动归档先前的 {archived} 张筹备/旧角色卡并清空待集结队列，请为新模组重新车卡。"
                 elif discarded_drafts > 0:
                     reset_note = f"\n🧹 已清理先前的 {discarded_drafts} 张未确认草稿卡并清空待集结队列，请为新模组重新车卡。"
+            elif existing_prep is not None:
+                prep.reroll_count = existing_prep.reroll_count
 
             await self._storage.save_preparation(prep)
             past_runs = await self._storage.count_campaigns_by_title(group_umo, prep.title)
@@ -512,17 +536,24 @@ class CreationMixin:
             existing_draft = await self._storage.get_latest_character(
                 group_umo, CharacterStatus.DRAFT
             )
-            reroll_count = 0
-            if existing_draft is not None:
-                reroll_count = existing_draft.reroll_count + 1
-                if reroll_count > self._config.max_reroll_count:
-                    img = self._render_card_if_enabled(existing_draft)
-                    header = (
-                        f"⚠️ 已达到最大重投次数（{self._config.max_reroll_count} 次），"
-                        "保留当前草稿卡！发送 `/trpg 车卡 确认` 锁定主角，或使用 `/trpg 车卡 定制 <描述>`。"
-                    )
-                    return self._build_card_payload(header, existing_draft, img)
-                await self._discard_unreferenced_drafts(group_umo)
+            existing_active = await self._storage.get_latest_character(
+                group_umo, CharacterStatus.ACTIVE
+            )
+            has_prior_card = existing_draft is not None or existing_active is not None
+            prev_rerolls = max(
+                int(prep.reroll_count),
+                int(existing_draft.reroll_count) if existing_draft is not None else 0,
+            )
+            reroll_count = (prev_rerolls + 1) if has_prior_card else prev_rerolls
+            if has_prior_card and reroll_count > self._config.max_reroll_count:
+                display_card = existing_draft or existing_active
+                assert display_card is not None
+                img = await asyncio.to_thread(self._render_card_if_enabled, display_card)
+                header = (
+                    f"⚠️ 已达到最大重投次数（{self._config.max_reroll_count} 次），"
+                    "保留当前角色卡！发送 `/trpg 车卡 确认` 锁定主角，或使用 `/trpg 车卡 定制 <描述>`。"
+                )
+                return self._build_card_payload(header, display_card, img)
 
             scenario = self._resolve_scenario_definition(prep.scenario_slug, prep.title)
             sheet = generate_random_character(
@@ -543,12 +574,17 @@ class CreationMixin:
                     prep=prep,
                     scenario=scenario,
                 )
-                if persona_error and existing_draft is not None:
+                if persona_error and has_prior_card:
                     # 人格提炼超时或失败时不白白消耗玩家重投机会
-                    reroll_count = existing_draft.reroll_count
+                    reroll_count = prev_rerolls
                     sheet.reroll_count = reroll_count
+            if existing_draft is not None:
+                await self._discard_unreferenced_drafts(group_umo)
             sheet = await self._storage.save_character(sheet)
-            img = self._render_card_if_enabled(sheet)
+            if reroll_count != prep.reroll_count:
+                prep.reroll_count = reroll_count
+                await self._storage.save_preparation(prep)
+            img = await asyncio.to_thread(self._render_card_if_enabled, sheet)
             remain = max(0, self._config.max_reroll_count - reroll_count)
             warning_prefix = ""
             if persona_error:
@@ -581,88 +617,112 @@ class CreationMixin:
             )
 
         async with self._get_lock(group_umo):
-            prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
-            if err_payload is not None or prep is None:
-                return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
+            return await self._create_custom_character_locked(group_umo, description, rule_text)
 
-            rule_system = prep.rule_system
-            rule_notice = ""
-            if rule_text.strip():
-                req_rule = parse_rule_system(rule_text, default=rule_system)
-                if req_rule != rule_system:
-                    rule_notice = (
-                        f"ℹ️ 当前已选定《{prep.title}》，已自动锁定规则为 {rule_system_label(rule_system)}。\n"
-                    )
+    async def _create_custom_character_locked(
+        self,
+        group_umo: str,
+        description: str,
+        rule_text: str = "",
+    ) -> ReplyPayload:
+        prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
+        if err_payload is not None or prep is None:
+            return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
 
-            scenario = self._resolve_scenario_definition(prep.scenario_slug, prep.title)
-            persona = await self._resolve_persona(group_umo)
-            llm_error: str | None = None
-            try:
-                raw_data = await self._llm.generate_custom_character(
-                    umo=group_umo,
-                    rule_system=rule_system,
-                    description=description.strip(),
-                    persona=persona,
-                    scenario_title=prep.title,
-                    scenario_summary=prep.summary,
-                    opening_scene=prep.opening_scene,
-                    era_style=scenario.era_style if scenario else "",
-                    recommended_occupations=(
-                        [t.name for t in scenario.occupations]
-                        if scenario and scenario.occupations
-                        else None
-                    ),
+        rule_system = prep.rule_system
+        rule_notice = ""
+        if rule_text.strip():
+            req_rule = parse_rule_system(rule_text, default=rule_system)
+            if req_rule != rule_system:
+                rule_notice = (
+                    f"ℹ️ 当前已选定《{prep.title}》，已自动锁定规则为 {rule_system_label(rule_system)}。\n"
                 )
-                if not raw_data:
-                    llm_error = "模型未返回有效 JSON 格式的角色设定"
-                    logger.warning("定制车卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
-            except Exception as exc:
-                llm_error = format_llm_error(exc)
-                logger.warning("定制车卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
-                raw_data = {}
 
-            await self._discard_unreferenced_drafts(group_umo)
-            sheet = sanitize_custom_character(
-                group_umo=group_umo,
+        scenario = self._resolve_scenario_definition(prep.scenario_slug, prep.title)
+        persona = await self._resolve_persona(group_umo)
+        llm_error: str | None = None
+        try:
+            raw_data = await self._llm.generate_custom_character(
+                umo=group_umo,
                 rule_system=rule_system,
-                raw_data=raw_data,
-                fallback_description=description.strip(),
-                scenario=scenario,
+                description=description.strip(),
+                persona=persona,
+                scenario_title=prep.title,
+                scenario_summary=prep.summary,
+                opening_scene=prep.opening_scene,
+                era_style=scenario.era_style if scenario else "",
+                recommended_occupations=(
+                    [t.name for t in scenario.occupations]
+                    if scenario and scenario.occupations
+                    else None
+                ),
             )
-            if persona is not None:
-                sheet.persona_name = persona.name[:30]
-                sheet.persona_prompt = persona.system_prompt.strip()[:3000]
-            sheet = await self._storage.save_character(sheet)
-            img = self._render_card_if_enabled(sheet)
-            persona_tip = f"｜基于人格「{sheet.persona_name}」" if sheet.persona_name else ""
-            warning_prefix = (
-                f"⚠️ 定制车卡 LLM 调用失败：{llm_error}\n"
-                "已自动回退为随机规则底稿，请检查 DM 模型状态或稍后重新 `/trpg 车卡 定制` / `/trpg 微调 <描述>`。\n\n"
-                if llm_error
-                else ""
-            )
-            header = (
-                f"{warning_prefix}{rule_notice}"
-                f"✨ 定制车卡完成（本局《{prep.title}》）：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
-                "数值已按规则点数上限校验。发送 `/trpg 车卡 确认` 锁定此主角，或 `/trpg 微调 <描述>` 继续微调。"
-            )
-            return self._build_card_payload(header, sheet, img)
+            if not raw_data:
+                llm_error = "模型未返回有效 JSON 格式的角色设定"
+                logger.warning("定制车卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
+        except Exception as exc:
+            llm_error = format_llm_error(exc)
+            logger.warning("定制车卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
+            raw_data = {}
 
-    async def tweak_character(self, group_umo: str, instruction: str) -> ReplyPayload:
+        await self._discard_unreferenced_drafts(group_umo)
+        sheet = sanitize_custom_character(
+            group_umo=group_umo,
+            rule_system=rule_system,
+            raw_data=raw_data,
+            fallback_description=description.strip(),
+            scenario=scenario,
+        )
+        sheet.reroll_count = int(prep.reroll_count)
+        if persona is not None:
+            sheet.persona_name = persona.name[:30]
+            sheet.persona_prompt = persona.system_prompt.strip()[:3000]
+        sheet = await self._storage.save_character(sheet)
+        img = await asyncio.to_thread(self._render_card_if_enabled, sheet)
+        persona_tip = f"｜基于人格「{sheet.persona_name}」" if sheet.persona_name else ""
+        warning_prefix = (
+            f"⚠️ 定制车卡 LLM 调用失败：{llm_error}\n"
+            "已自动回退为随机规则底稿，请检查 DM 模型状态或稍后重新 `/trpg 车卡 定制` / `/trpg 微调 <描述>`。\n\n"
+            if llm_error
+            else ""
+        )
+        header = (
+            f"{warning_prefix}{rule_notice}"
+            f"✨ 定制车卡完成（本局《{prep.title}》）：{sheet.name}（{sheet.occupation}｜{rule_system_label(sheet.rule_system)}{persona_tip}）\n"
+            "数值已按规则点数上限校验。发送 `/trpg 车卡 确认` 锁定此主角，或 `/trpg 微调 <描述>` 继续微调。"
+        )
+        return self._build_card_payload(header, sheet, img)
+
+    async def tweak_character(
+        self,
+        group_umo: str,
+        instruction: str,
+        *,
+        is_admin: bool = True,
+    ) -> ReplyPayload:
         """按群友或模组需求，手动微调当前主角（草稿或活跃）的外貌、身份或背景（保留核心数值与人格）。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
         if not instruction.strip():
             return ReplyPayload(
                 text="请提供微调说明，例如：`/trpg 微调 换上复古侦探风衣，随身带一把黄铜手电`"
             )
 
         async with self._get_lock(group_umo):
-            char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
-            if char is None:
-                char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
+            active_camp = await self._storage.get_active_campaign(group_umo)
+            if active_camp is not None:
+                if active_camp.phase == CampaignPhase.RESOLVING:
+                    return ReplyPayload(text="⏳ 当前回合正在 DM 结算中，请等结算完成后再微调主角设定。")
+                if self._config.restrict_sensitive_commands and not is_admin:
+                    return ReplyPayload(text="⚠️ 为防跑团中途篡改主角设定，开团后仅管理员可执行 `/trpg 微调`。")
+                char = await self._storage.get_character_by_id(active_camp.character_id)
+            else:
+                char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
+                if char is None:
+                    char = await self._storage.get_latest_character(group_umo, CharacterStatus.ACTIVE)
             if char is None:
                 return ReplyPayload(text="⚠️ 暂无可微调的角色卡，请先 `/trpg 车卡 随机`。")
 
-            active_camp = await self._storage.get_active_campaign(group_umo)
             prep = await self._storage.get_preparation(group_umo) if active_camp is None else None
             tweak_sc = (
                 self._resolve_scenario_definition(title=active_camp.title)
@@ -694,7 +754,8 @@ class CreationMixin:
                     text=f"⚠️ 角色设定微调失败：{err_desc}\n原角色卡未改动，请稍后重试 `/trpg 微调 <描述>`。"
                 )
             if adapted:
-                if adapted.get("occupation"):
+                # 开团进行中仅允许外貌/背景润色，禁止中途更改职业或通过微调无限刷入背包物品
+                if active_camp is None and adapted.get("occupation"):
                     char.occupation = str(adapted["occupation"]).strip()[:20]
                 if adapted.get("appearance"):
                     char.appearance = str(adapted["appearance"]).strip()[:180]
@@ -702,14 +763,16 @@ class CreationMixin:
                     char.background = str(adapted["background"]).strip()[:240]
                 note = str(adapted.get("adaptation_note", "")).strip()[:140]
                 char.scenario_adaptation = note or instruction.strip()[:120]
-                bonus_item = str(adapted.get("bonus_item", "")).strip()[:24]
-                if bonus_item and bonus_item not in char.inventory and len(char.inventory) < 16:
-                    char.inventory.append(bonus_item)
+                if active_camp is None:
+                    bonus_item = str(adapted.get("bonus_item", "")).strip()[:24]
+                    if bonus_item and bonus_item not in char.inventory and len(char.inventory) < 16:
+                        char.inventory.append(bonus_item)
             else:
                 char.scenario_adaptation = instruction.strip()[:120]
 
             await self._storage.save_character(char)
-            img = self._render_card_if_enabled(char)
+            self._progress_brief_cache.pop(group_umo, None)
+            img = await asyncio.to_thread(self._render_card_if_enabled, char)
             header = (
                 f"🎨 已完成主角设定微调：{char.name}（{char.occupation}）\n"
                 f"微调备注：{char.scenario_adaptation}"
@@ -718,82 +781,87 @@ class CreationMixin:
 
     async def start_wizard(self, group_umo: str) -> ReplyPayload:
         """为当前已选定模组开启交互式向导车卡（自动锁定模组规则，2 步完成）。"""
-        prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
-        if err_payload is not None or prep is None:
-            return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
+        async with self._get_lock(group_umo):
+            prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
+            if err_payload is not None or prep is None:
+                return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
 
-        self._wizards[group_umo] = CreationWizardState(
-            step=2, rule_system=prep.rule_system
-        )
-        persona = await self._resolve_persona(group_umo)
-        inherit_hint = (
-            f"\n（检测到当前人格「{persona.name}」，也可直接回复 `/trpg 车卡 答 继承` 按《{prep.title}》世界观本地化继承）"
-            if persona is not None
-            else ""
-        )
-        return ReplyPayload(
-            text=(
-                f"🧭 已为《{prep.title}》开启【交互式车卡向导】（已锁定规则：{rule_system_label(prep.rule_system)}，共 2 步，随时可发 `/trpg 车卡 取消` 退出）：\n"
-                "第 1 步：请发 `/trpg 车卡 答 <姓名> <职业> <一句话性格>`\n"
-                f"例如：`/trpg 车卡 答 林深 游荡者 嘴硬心软但好奇心过剩`{inherit_hint}"
+            self._wizards[group_umo] = CreationWizardState(
+                step=2, rule_system=prep.rule_system
             )
-        )
+            persona = await self._resolve_persona(group_umo)
+            inherit_hint = (
+                f"\n（检测到当前人格「{persona.name}」，也可直接回复 `/trpg 车卡 答 继承` 按《{prep.title}》世界观本地化继承）"
+                if persona is not None
+                else ""
+            )
+            return ReplyPayload(
+                text=(
+                    f"🧭 已为《{prep.title}》开启【交互式车卡向导】（已锁定规则：{rule_system_label(prep.rule_system)}，共 2 步，随时可发 `/trpg 车卡 取消` 退出）：\n"
+                    "第 1 步：请发 `/trpg 车卡 答 <姓名> <职业> <一句话性格>`\n"
+                    f"例如：`/trpg 车卡 答 林深 游荡者 嘴硬心软但好奇心过剩`{inherit_hint}"
+                )
+            )
 
     async def cancel_wizard(self, group_umo: str) -> ReplyPayload:
         """取消向导车卡。"""
-        if self._wizards.pop(group_umo, None) is None:
-            return ReplyPayload(text="ℹ️ 当前没有进行中的车卡向导。")
-        return ReplyPayload(text="已退出车卡向导。")
+        async with self._get_lock(group_umo):
+            if self._wizards.pop(group_umo, None) is None:
+                return ReplyPayload(text="ℹ️ 当前没有进行中的车卡向导。")
+            return ReplyPayload(text="已退出车卡向导。")
 
     async def handle_wizard_answer(self, group_umo: str, answer: str) -> ReplyPayload:
         """推进交互式向导车卡的下一步。"""
-        wiz = self._wizards.get(group_umo)
-        if wiz is None:
-            return ReplyPayload(text="ℹ️ 当前未开启车卡向导，发送 `/trpg 车卡 向导` 开始。")
-
         ans = answer.strip()
         if not ans:
             return ReplyPayload(text="请在 `/trpg 车卡 答` 后输入你的回答。")
 
-        if wiz.step == 2:
-            if ans in ("继承", "默认", "人格"):
-                persona = await self._resolve_persona(group_umo)
-                wiz.name = persona.name[:20] if persona else ""
-                wiz.occupation = ""
-                wiz.personality = ""
+        async with self._get_lock(group_umo):
+            wiz = self._wizards.get(group_umo)
+            if wiz is None:
+                return ReplyPayload(text="ℹ️ 当前未开启车卡向导，发送 `/trpg 车卡 向导` 开始。")
+
+            if wiz.step == 2:
+                if ans in ("继承", "默认", "人格"):
+                    persona = await self._resolve_persona(group_umo)
+                    wiz.name = persona.name[:20] if persona else ""
+                    wiz.occupation = ""
+                    wiz.personality = ""
+                    wiz.inherit_persona = True
+                    wiz.step = 3
+                    return ReplyPayload(
+                        text=(
+                            f"✅ 将基于当前人格「{wiz.name or '默认人格'}」按本局模组世界观本地化建卡！\n"
+                            "第 2 步：请发 `/trpg 车卡 答 <针对模组的补充/微调>`（或填 `自动` 直接完成建卡）"
+                        )
+                    )
+                parts = ans.split(maxsplit=2)
+                wiz.name = parts[0][:20]
+                wiz.occupation = parts[1][:20] if len(parts) >= 2 else "自由调查员"
+                wiz.personality = parts[2][:80] if len(parts) >= 3 else "吐槽役、容易被脑内低语带偏"
+                wiz.inherit_persona = False
                 wiz.step = 3
                 return ReplyPayload(
                     text=(
-                        f"✅ 将基于当前人格「{wiz.name or '默认人格'}」按本局模组世界观本地化建卡！\n"
-                        "第 2 步：请发 `/trpg 车卡 答 <针对模组的补充/微调>`（或填 `自动` 直接完成建卡）"
+                        f"✅ 已记录主角：{wiz.name}（{wiz.occupation}｜{wiz.personality}）\n"
+                        "第 2 步：请发 `/trpg 车卡 答 <背景与擅长方向>`（或填 `自动` 由引擎生成），完成最终建卡！"
                     )
                 )
-            parts = ans.split(maxsplit=2)
-            wiz.name = parts[0][:20]
-            wiz.occupation = parts[1][:20] if len(parts) >= 2 else "自由调查员"
-            wiz.personality = parts[2][:80] if len(parts) >= 3 else "吐槽役、容易被脑内低语带偏"
-            wiz.step = 3
-            return ReplyPayload(
-                text=(
-                    f"✅ 已记录主角：{wiz.name}（{wiz.occupation}｜{wiz.personality}）\n"
-                    "第 2 步：请发 `/trpg 车卡 答 <背景与擅长方向>`（或填 `自动` 由引擎生成），完成最终建卡！"
-                )
-            )
 
-        # Step 3: 生成并锁定草稿
-        self._wizards.pop(group_umo, None)
-        if ans in ("自动", "跳过", "skip"):
-            async with self._get_lock(group_umo):
-                prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
-                if err_payload is not None or prep is None:
-                    return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
-                await self._discard_unreferenced_drafts(group_umo)
+            # Step 3: 校验筹备态后再消费向导状态，避免失败丢进度
+            prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
+            if err_payload is not None or prep is None:
+                return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
+
+            self._wizards.pop(group_umo, None)
+            if ans in ("自动", "跳过", "skip"):
                 scenario = self._resolve_scenario_definition(prep.scenario_slug, prep.title)
                 sheet = generate_random_character(
                     group_umo=group_umo,
                     rule_system=prep.rule_system,
                     name_hint=wiz.name,
                     occupation_hint=wiz.occupation,
+                    reroll_count=int(prep.reroll_count),
                     scenario=scenario,
                 )
                 persona = await self._resolve_persona(group_umo)
@@ -807,12 +875,13 @@ class CreationMixin:
                         prep=prep,
                         scenario=scenario,
                     )
-                    if wiz.name and wiz.name != persona.name:
+                    if wiz.name and not wiz.inherit_persona:
                         sheet.name = wiz.name
                 if wiz.personality:
                     sheet.personality = wiz.personality
+                await self._discard_unreferenced_drafts(group_umo)
                 sheet = await self._storage.save_character(sheet)
-                img = self._render_card_if_enabled(sheet)
+                img = await asyncio.to_thread(self._render_card_if_enabled, sheet)
                 warning_prefix = (
                     f"⚠️ 关联人格「{sheet.persona_name or (persona.name if persona else '当前人格')}」提炼设定失败：{persona_error}\n"
                     "已降级使用基础随机模板完成建卡，稍后可用 `/trpg 微调 <描述>` 补充。\n\n"
@@ -826,8 +895,8 @@ class CreationMixin:
                 )
                 return self._build_card_payload(header, sheet, img)
 
-        desc = f"姓名：{wiz.name}；职业：{wiz.occupation}；性格：{wiz.personality}；补充设定：{ans}"
-        return await self.create_custom_character(group_umo, desc, wiz.rule_system.value)
+            desc = f"姓名：{wiz.name}；职业：{wiz.occupation}；性格：{wiz.personality}；补充设定：{ans}"
+            return await self._create_custom_character_locked(group_umo, desc, wiz.rule_system.value)
 
     async def confirm_character(self, group_umo: str) -> ReplyPayload:
         """确认当前草稿角色卡为本局活跃主角卡。"""
@@ -887,8 +956,13 @@ class CreationMixin:
             char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
         if char is None:
             return ReplyPayload(text="ℹ️ 本群尚未创建角色卡，发送 `/trpg 车卡 随机` 即可快速开卡。")
-        if ensure_character_abilities(char):
-            await self._storage.save_character(char)
-        img = self._render_card_if_enabled(char)
+        if ensure_character_abilities(char) and char.id is not None:
+            async with self._get_lock(group_umo):
+                fresh = await self._storage.get_character_by_id(int(char.id))
+                if fresh is not None:
+                    if ensure_character_abilities(fresh):
+                        await self._storage.save_character(fresh)
+                    char = fresh
+        img = await asyncio.to_thread(self._render_card_if_enabled, char)
         header = f"📜 当前主角档案：{self._format_short_member_bar(char)}"
         return self._build_card_payload(header, char, img)

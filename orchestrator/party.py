@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from typing import Any
 
 from ..core.abilities import (
     ensure_character_abilities,
@@ -65,6 +67,87 @@ class PartyMixin:
             )
         return None
 
+    async def _ensure_character_abilities_locked(
+        self, group_umo: str, char: CharacterSheet
+    ) -> CharacterSheet:
+        """若需惰性补齐旧存档主动技能，加群锁重读后持久化，避免无锁写库冲撞事务。"""
+        if not ensure_character_abilities(char) or char.id is None:
+            return char
+        async with self._get_lock(group_umo):
+            fresh = await self._storage.get_character_by_id(int(char.id))
+            if fresh is not None:
+                if ensure_character_abilities(fresh):
+                    await self._storage.save_character(fresh)
+                return fresh
+        return char
+
+    async def _is_user_in_active_campaign_party(
+        self, group_umo: str, user_id: str
+    ) -> tuple[bool, str]:
+        """判断指定用户是否已处于当前进行中跑团的随行小队（含候补与待离队）。"""
+        campaign = await self._storage.get_active_campaign(group_umo)
+        if campaign is None:
+            return False, ""
+        members = await self._storage.list_party_members(
+            group_umo,
+            campaign_id=int(campaign.id or 0),
+            statuses=(
+                PartyMemberStatus.ACTIVE,
+                PartyMemberStatus.PENDING_JOIN,
+                PartyMemberStatus.PENDING_LEAVE,
+            ),
+            with_characters=True,
+        )
+        for m in members:
+            if m.owner_user_id == user_id:
+                cname = m.character.name if m.character is not None else (m.owner_name or user_id)
+                return True, cname
+        return False, ""
+
+    async def _collect_party_occupied_names(
+        self,
+        group_umo: str,
+        *,
+        campaign: Any = None,
+        exclude_char_id: int | None = None,
+    ) -> set[str]:
+        """收集当前筹备队列或活跃团中已占用的角色名（小写集合），用于入队/改名防重名。"""
+        occupied_names: set[str] = set()
+        if campaign is not None:
+            protag = await self._storage.get_character_by_id(campaign.character_id)
+            if protag is not None and protag.id != exclude_char_id:
+                occupied_names.add(protag.name.strip().lower())
+            members = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=int(campaign.id or 0),
+                statuses=(
+                    PartyMemberStatus.ACTIVE,
+                    PartyMemberStatus.PENDING_JOIN,
+                    PartyMemberStatus.PENDING_LEAVE,
+                ),
+                with_characters=True,
+            )
+            for m in members:
+                if m.character is not None and m.character.id != exclude_char_id:
+                    occupied_names.add(m.character.name.strip().lower())
+        else:
+            for st in (CharacterStatus.ACTIVE, CharacterStatus.DRAFT):
+                protag = await self._storage.get_latest_character(
+                    group_umo, st, role_type=CharacterRole.PROTAGONIST
+                )
+                if protag is not None and protag.id != exclude_char_id:
+                    occupied_names.add(protag.name.strip().lower())
+            waiting = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=None,
+                statuses=(PartyMemberStatus.READY,),
+                with_characters=True,
+            )
+            for m in waiting:
+                if m.character is not None and m.character.id != exclude_char_id:
+                    occupied_names.add(m.character.name.strip().lower())
+        return occupied_names
+
     async def create_user_random_character(
         self,
         group_umo: str,
@@ -73,12 +156,30 @@ class PartyMixin:
         rule_text: str = "",
         occupation_hint: str = "",
         operator_name: str = "",
+        operator_id: str = "",
+        is_admin: bool = True,
     ) -> ReplyPayload:
-        """群友为自己（或代其他群友）按当前已选/进行中模组随机车一张队友角色卡。"""
+        """群友为自己（或由管理员代其他群友）按当前已选/进行中模组随机车一张队友角色卡。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        if (
+            self._config.restrict_sensitive_commands
+            and not is_admin
+            and operator_id
+            and operator_id != user_id
+        ):
+            return ReplyPayload(text="⚠️ 为防篡改他人角色卡，仅本人或管理员可代其他群友车卡。")
 
         async with self._get_lock(group_umo):
+            in_party, cur_name = await self._is_user_in_active_campaign_party(group_umo, user_id)
+            if in_party:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ [{user_name}] 的队友【{cur_name}】正在本局冒险小队中，不可中途重车覆盖！\n"
+                        "如需调整外貌或姓名请使用 `/trpg 队友卡 微调` 或 `/trpg 队友卡 改名`；"
+                        "如需彻底换角请先 `/trpg 离队` 待体面退场后再重车。"
+                    )
+                )
             ctx = await self._resolve_companion_context(group_umo)
             if ctx is None:
                 return ReplyPayload(
@@ -88,12 +189,6 @@ class PartyMixin:
                     )
                 )
             rule_system, scenario_title, scenario_summary, opening_scene, scenario = ctx
-            await self._storage.archive_characters_by_status(
-                group_umo,
-                CharacterStatus.ACTIVE,
-                role_type=CharacterRole.COMPANION,
-                owner_user_id=user_id,
-            )
             sheet = generate_random_character(
                 group_umo=group_umo,
                 rule_system=rule_system,
@@ -177,6 +272,12 @@ class PartyMixin:
                 if isinstance(raw_items, list) and raw_items:
                     sheet.inventory = [str(x).strip()[:24] for x in raw_items if str(x).strip()][:6]
 
+            await self._storage.archive_characters_by_status(
+                group_umo,
+                CharacterStatus.ACTIVE,
+                role_type=CharacterRole.COMPANION,
+                owner_user_id=user_id,
+            )
             sheet = await self._storage.save_character(sheet)
 
             # 若该群友已在开团前集结队列，同步刷新其绑定角色卡 ID
@@ -193,7 +294,7 @@ class PartyMixin:
                     await self._storage.save_party_member(member)
             await self.auto_prune_archived_characters(group_umo)
 
-            img = self._render_card_if_enabled(sheet)
+            img = await asyncio.to_thread(self._render_card_if_enabled, sheet)
             by_prefix = (
                 f"🎲 [{operator_name}] 已帮 [{sheet.owner_name}] 为《{scenario_title}》随机车好队友卡："
                 if operator_name and operator_name != sheet.owner_name
@@ -219,16 +320,34 @@ class PartyMixin:
         description: str,
         rule_text: str = "",
         operator_name: str = "",
+        operator_id: str = "",
+        is_admin: bool = True,
     ) -> ReplyPayload:
-        """群友为自己（或代其他群友）按当前已选/进行中模组通过自然语言定制队友角色卡。"""
+        """群友为自己（或由管理员代其他群友）按当前已选/进行中模组通过自然语言定制队友角色卡。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        if (
+            self._config.restrict_sensitive_commands
+            and not is_admin
+            and operator_id
+            and operator_id != user_id
+        ):
+            return ReplyPayload(text="⚠️ 为防篡改他人角色卡，仅本人或管理员可代其他群友定制队友卡。")
         if not description.strip():
             return ReplyPayload(
                 text="请附上队友设定，例如：`/trpg 队友卡 [@群友] 定制 扛着大盾的社恐矮人牧师，特别会急救`"
             )
 
         async with self._get_lock(group_umo):
+            in_party, cur_name = await self._is_user_in_active_campaign_party(group_umo, user_id)
+            if in_party:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ [{user_name}] 的队友【{cur_name}】正在本局冒险小队中，不可中途重车覆盖！\n"
+                        "如需调整外貌或姓名请使用 `/trpg 队友卡 微调` 或 `/trpg 队友卡 改名`；"
+                        "如需彻底换角请先 `/trpg 离队` 待体面退场后再重车。"
+                    )
+                )
             ctx = await self._resolve_companion_context(group_umo)
             if ctx is None:
                 return ReplyPayload(
@@ -296,7 +415,7 @@ class PartyMixin:
                     await self._storage.save_party_member(member)
             await self.auto_prune_archived_characters(group_umo)
 
-            img = self._render_card_if_enabled(sheet)
+            img = await asyncio.to_thread(self._render_card_if_enabled, sheet)
             by_prefix = (
                 f"✨ [{operator_name}] 已帮 [{sheet.owner_name}] 为《{scenario_title}》定制好队友卡："
                 if operator_name and operator_name != sheet.owner_name
@@ -332,9 +451,8 @@ class PartyMixin:
                     "发送 `/trpg 队友卡 [@TA] 随机` 或 `/trpg 队友卡 [@TA] 定制 <设定描述>` 即可快速车卡，车好后发 `/trpg 入队` 加入小队！"
                 )
             )
-        if ensure_character_abilities(char):
-            await self._storage.save_character(char)
-        img = self._render_card_if_enabled(char)
+        char = await self._ensure_character_abilities_locked(group_umo, char)
+        img = await asyncio.to_thread(self._render_card_if_enabled, char)
         header = f"📜 [{user_name}] 的队友档案：{self._format_short_member_bar(char)}"
         return self._build_card_payload(header, char, img)
 
@@ -376,8 +494,7 @@ class PartyMixin:
                 return ReplyPayload(
                     text=f"ℹ️ [{target_user_name}] 当前尚未拥有活跃队友角色卡，无法查看主动技能栏。"
                 )
-            if ensure_character_abilities(comp):
-                await self._storage.save_character(comp)
+            comp = await self._ensure_character_abilities_locked(group_umo, comp)
             sender_lbl = (
                 f"⚡ 技能栏 · {comp.name}"
                 if rule_supports_abilities(comp.rule_system)
@@ -398,8 +515,7 @@ class PartyMixin:
                 return ReplyPayload(
                     text="ℹ️ 本群尚无主角角色卡，请先 `/trpg 选团` 并 `/trpg 车卡 随机`。"
                 )
-            if ensure_character_abilities(protag):
-                await self._storage.save_character(protag)
+            protag = await self._ensure_character_abilities_locked(group_umo, protag)
             sender_lbl = (
                 f"⚡ 主角技能栏 · {protag.name}"
                 if rule_supports_abilities(protag.rule_system)
@@ -431,8 +547,7 @@ class PartyMixin:
                 None,
             )
             if matched is not None:
-                if ensure_character_abilities(matched):
-                    await self._storage.save_character(matched)
+                matched = await self._ensure_character_abilities_locked(group_umo, matched)
                 sender_lbl = (
                     f"⚡ 技能栏 · {matched.name}"
                     if rule_supports_abilities(matched.rule_system)
@@ -456,8 +571,7 @@ class PartyMixin:
         )
         segments: list[ForwardSegment] = []
         if self_comp is not None:
-            if ensure_character_abilities(self_comp):
-                await self._storage.save_character(self_comp)
+            self_comp = await self._ensure_character_abilities_locked(group_umo, self_comp)
             sender_lbl = (
                 f"⚡ 我的队友技能栏 · {self_comp.name}"
                 if rule_supports_abilities(self_comp.rule_system)
@@ -470,8 +584,7 @@ class PartyMixin:
                 )
             )
         if protag is not None:
-            if ensure_character_abilities(protag):
-                await self._storage.save_character(protag)
+            protag = await self._ensure_character_abilities_locked(group_umo, protag)
             sender_lbl = (
                 f"👑 主角技能栏 · {protag.name}"
                 if rule_supports_abilities(protag.rule_system)
@@ -496,10 +609,19 @@ class PartyMixin:
         user_name: str,
         new_name: str,
         operator_name: str = "",
+        operator_id: str = "",
+        is_admin: bool = True,
     ) -> ReplyPayload:
         """为群友的队友卡单独改名（不修改主角名，保留全部属性、队伍绑定与立绘）。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        if (
+            self._config.restrict_sensitive_commands
+            and not is_admin
+            and operator_id
+            and operator_id != user_id
+        ):
+            return ReplyPayload(text="⚠️ 为防篡改他人角色卡，仅本人或管理员可修改他人队友名。")
 
         cleaned_name = " ".join(new_name.strip().split())
         if not cleaned_name:
@@ -596,6 +718,20 @@ class PartyMixin:
             char.name = cleaned_name
             char = await self._storage.save_character(char)
 
+            # 若处于活跃战斗中，同步更新先攻表里的角色名，避免面板显示旧名及下轮重掷先攻
+            if (
+                campaign is not None
+                and campaign.world_state.combat is not None
+                and campaign.world_state.combat.active
+            ):
+                combat_updated = False
+                for entry in campaign.world_state.combat.initiative_order:
+                    if entry.get("side") == "ally" and entry.get("name") == old_name:
+                        entry["name"] = cleaned_name
+                        combat_updated = True
+                if combat_updated:
+                    await self._storage.save_campaign(campaign)
+
             # 若该玩家在本回合 COLLECTING 阶段已有待结算队友发言，顺手同步新角色名
             pending_bucket = self._pending_whispers.get(group_umo)
             if pending_bucket and user_id in pending_bucket:
@@ -604,7 +740,7 @@ class PartyMixin:
                     w.character_name = cleaned_name
             self._progress_brief_cache.pop(group_umo, None)
 
-            img = self._render_card_if_enabled(char)
+            img = await asyncio.to_thread(self._render_card_if_enabled, char)
             is_proxy = bool(operator_name and operator_name != (char.owner_name or user_name))
             who_prefix = (
                 f"[{operator_name}] 已帮 [{char.owner_name or user_name}] 将队友卡"
@@ -624,10 +760,19 @@ class PartyMixin:
         user_name: str,
         instruction: str,
         operator_name: str = "",
+        operator_id: str = "",
+        is_admin: bool = True,
     ) -> ReplyPayload:
         """微调群友队友卡的外貌装扮、性格细节或背景设定（不改动属性、技能、名字与立绘）。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        if (
+            self._config.restrict_sensitive_commands
+            and not is_admin
+            and operator_id
+            and operator_id != user_id
+        ):
+            return ReplyPayload(text="⚠️ 为防篡改他人角色卡，仅本人或管理员可微调他人队友卡。")
         cleaned_inst = instruction.strip()
         if not cleaned_inst:
             return ReplyPayload(
@@ -689,10 +834,9 @@ class PartyMixin:
                     character=char,
                     scenario_title=scenario_title,
                     scenario_summary=scenario_summary,
-                    user_instruction=(
-                        f"（注意：这是独立随行队友，不要写主角专属的脑内低语）{cleaned_inst}"
-                    ),
+                    user_instruction=cleaned_inst,
                     era_style=tweak_sc.era_style if tweak_sc else "",
+                    is_companion=True,
                 )
                 if not adapted:
                     raise ValueError("模型未返回有效微调 JSON")
@@ -703,20 +847,22 @@ class PartyMixin:
                     text=f"⚠️ 队友卡微调失败：{err_desc}\n当前队友卡未改动，请稍后重试。"
                 )
 
-            if adapted.get("occupation"):
+            # 开团进行中仅允许外观/背景润色，禁止中途改职业或无限刷入 bonus_item
+            if campaign is None and adapted.get("occupation"):
                 char.occupation = str(adapted["occupation"]).strip()[:20]
             if adapted.get("appearance"):
                 char.appearance = str(adapted["appearance"]).strip()[:180]
             if adapted.get("background"):
                 char.background = str(adapted["background"]).strip()[:240]
-            bonus_item = str(adapted.get("bonus_item", "")).strip()[:24]
-            if bonus_item and bonus_item not in char.inventory and len(char.inventory) < 16:
-                char.inventory.append(bonus_item)
+            if campaign is None:
+                bonus_item = str(adapted.get("bonus_item", "")).strip()[:24]
+                if bonus_item and bonus_item not in char.inventory and len(char.inventory) < 16:
+                    char.inventory.append(bonus_item)
             note = str(adapted.get("adaptation_note", "")).strip()[:100]
 
             char = await self._storage.save_character(char)
             self._progress_brief_cache.pop(group_umo, None)
-            img = self._render_card_if_enabled(char)
+            img = await asyncio.to_thread(self._render_card_if_enabled, char)
             is_proxy = bool(operator_name and operator_name != (char.owner_name or user_name))
             who_prefix = (
                 f"[{operator_name}] 已帮 [{char.owner_name or user_name}] 微调队友【{char.name}】"
@@ -733,10 +879,19 @@ class PartyMixin:
         user_id: str,
         user_name: str,
         operator_name: str = "",
+        operator_id: str = "",
+        is_admin: bool = True,
     ) -> ReplyPayload:
-        """群友携个人卡（或由他人代为拉入）加入当前小队。"""
+        """群友携个人卡（或由管理员代为拉入）加入当前小队。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="⚠️ 本群尚未绑定跑团，请先由管理员发送 `/trpg 绑定`。")
+        if (
+            self._config.restrict_sensitive_commands
+            and not is_admin
+            and operator_id
+            and operator_id != user_id
+        ):
+            return ReplyPayload(text="⚠️ 为防未经同意代拉入队，仅本人或管理员可代其他群友执行 `/trpg 入队`。")
 
         is_proxy = bool(operator_name and operator_name != user_name)
         who_prefix = f"[{operator_name}] 已帮 [{user_name}] 的" if is_proxy else f"[{user_name}] 的"
@@ -795,6 +950,17 @@ class PartyMixin:
                         )
                     )
 
+                occupied_names = await self._collect_party_occupied_names(
+                    group_umo, campaign=None, exclude_char_id=char.id
+                )
+                if char.name.strip().lower() in occupied_names:
+                    return ReplyPayload(
+                        text=(
+                            f"⚠️ 队内已存在名为【{char.name}】的角色（含主角或已集结队友）。\n"
+                            "为避免战斗先攻表与状态补丁串台，请先发 `/trpg 队友卡 改名 <新名字>` 后再入队。"
+                        )
+                    )
+
                 await self._storage.save_party_member(
                     PartyMember(
                         group_umo=group_umo,
@@ -819,10 +985,13 @@ class PartyMixin:
 
             # 2. 开团中：校验锁队、规则一致与人数上限，走「候补待剧情合流」
             if campaign.party_locked:
+                at_hint = (
+                    " 或 `@我`" if self._config.whisper_capture_mode == "command_and_at" else ""
+                )
                 return ReplyPayload(
                     text=(
                         "🔒 管理员已锁定本局小队，暂不开放中途入队。\n"
-                        "你依然可以通过 `/w <建议>` 或 `@我` 作为脑内低语参谋团指挥主角！"
+                        f"你依然可以通过 `/w <建议>`{at_hint} 作为脑内低语参谋团指挥主角！"
                     )
                 )
 
@@ -845,9 +1014,22 @@ class PartyMixin:
                 ),
                 with_characters=False,
             )
+            effective_max = min(campaign.max_players, self._config.max_party_size)
+            occupied = sum(
+                1
+                for m in current_members
+                if m.status in (PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN)
+            )
             for m in current_members:
                 if m.owner_user_id == user_id:
                     if m.status == PartyMemberStatus.PENDING_LEAVE:
+                        if 1 + occupied >= effective_max:
+                            return ReplyPayload(
+                                text=(
+                                    f"⚠️ 小队名额已被新候补占满（当前 {1 + occupied}/{effective_max} 人），"
+                                    "无法撤销本次离队申请。"
+                                )
+                            )
                         m.status = PartyMemberStatus.ACTIVE
                         await self._storage.save_party_member(m)
                         return ReplyPayload(
@@ -856,17 +1038,22 @@ class PartyMixin:
                     st = "已在队同行" if m.status == PartyMemberStatus.ACTIVE else "已登记候补，将在下一回合剧情合流"
                     return ReplyPayload(text=f"ℹ️ [{user_name}] 的队友【{char.name}】{st}。")
 
-            effective_max = min(campaign.max_players, self._config.max_party_size)
-            occupied = sum(
-                1
-                for m in current_members
-                if m.status in (PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN)
-            )
             if 1 + occupied >= effective_max:
                 return ReplyPayload(
                     text=(
                         f"⚠️ 本局小队人数已满（当前 {1 + occupied}/{effective_max} 人，受本模组与全局上限限制）。\n"
                         "你依然可以随时发 `/w <建议>` 作为脑内低语参谋团左右主角命运！"
+                    )
+                )
+
+            occupied_names = await self._collect_party_occupied_names(
+                group_umo, campaign=campaign, exclude_char_id=char.id
+            )
+            if char.name.strip().lower() in occupied_names:
+                return ReplyPayload(
+                    text=(
+                        f"⚠️ 队内已存在名为【{char.name}】的角色（含主角或队友）。\n"
+                        "为避免战斗先攻表与状态补丁串台，请先发 `/trpg 队友卡 改名 <新名字>` 后再入队。"
                     )
                 )
 
@@ -899,10 +1086,25 @@ class PartyMixin:
         user_name: str,
         *,
         operator_name: str = "",
+        operator_id: str = "",
+        is_admin: bool = True,
         target_query: str = "",
     ) -> ReplyPayload:
-        """群友退出当前小队（开团前直接移出，支持本人/@群友/角色名退队；开团中登记下回合体面退场）。"""
+        """群友退出当前小队（开团前直接移出；开团中登记下回合体面退场；移出他人需管理员权限）。"""
         query = target_query.strip().lstrip("@")
+
+        def _check_proxy_permission(member_owner_id: str) -> ReplyPayload | None:
+            if (
+                self._config.restrict_sensitive_commands
+                and not is_admin
+                and operator_id
+                and member_owner_id
+                and operator_id != member_owner_id
+            ):
+                return ReplyPayload(
+                    text="⚠️ 为防大群误踢队友，仅本人或管理员可将其他群友的队友移出小队。"
+                )
+            return None
 
         def _match_member(members: list[PartyMember]) -> PartyMember | None:
             if query:
@@ -929,6 +1131,9 @@ class PartyMixin:
                 )
                 matched = _match_member(waiting)
                 if matched is not None and matched.id is not None:
+                    denied = _check_proxy_permission(matched.owner_user_id)
+                    if denied is not None:
+                        return denied
                     await self._storage.delete_party_member(matched.id)
                     cname = matched.character.name if matched.character else matched.owner_name
                     owner_label = matched.owner_name or matched.owner_user_id
@@ -960,6 +1165,9 @@ class PartyMixin:
             )
             matched = _match_member(members)
             if matched is not None:
+                denied = _check_proxy_permission(matched.owner_user_id)
+                if denied is not None:
+                    return denied
                 cname = matched.character.name if matched.character else matched.owner_name
                 if matched.status == PartyMemberStatus.PENDING_JOIN:
                     matched.status = PartyMemberStatus.LEFT
@@ -1110,7 +1318,7 @@ class PartyMixin:
         explicit_target: bool = False,
         is_admin: bool = False,
     ) -> ReplyPayload:
-        """查看 D&D 5e 等级/XP 成长面板，或为指定角色分配升级获得的自由属性点（ASI）。"""
+        """查看 D&D 5e 等级/XP 成长面板（升级属性点已自动按职业主属性分配，并自动结算历史遗留点数）。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="ℹ️ 本群尚未绑定跑团，发送 `/trpg 绑定` 即可启用。")
 
@@ -1178,13 +1386,23 @@ class PartyMixin:
                     settled_notes = auto_notes
 
             panel_text = format_dnd_progression_text(target_char)
+            extra_heads: list[str] = []
             if settled_notes:
-                panel_text = (
+                extra_heads.append(
                     "✨ 已自动结算历史遗留属性点：\n"
                     + "\n".join(f"• {n}" for n in settled_notes)
-                    + "\n\n"
-                    + panel_text
                 )
+            elif raw_args and raw_args.split(maxsplit=1)[0].lower() not in (
+                "主角",
+                "protag",
+                "bot",
+                "主卡",
+            ):
+                extra_heads.append(
+                    "ℹ️ D&D 5e 升级获得的属性提升（ASI）已改为自动按职业主属性优先级分配，无需手动加点。"
+                )
+            if extra_heads:
+                panel_text = "\n\n".join(extra_heads) + "\n\n" + panel_text
             return ReplyPayload(
                 segments=[
                     ForwardSegment(

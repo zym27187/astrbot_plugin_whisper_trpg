@@ -288,7 +288,7 @@ occupations:
         description: 点燃浸油箭簇连珠射出，灼烧并压制袭来的冰原怪物。
   - name: 维京叛逃盾卫
     base_occupation: 退伍军人
-    aliases: [盾卫, 维京人, 战士, 斧手]
+    aliases: [盾卫, 维京人, 维京战士, 斧手]
     skills: [格斗, 生存, 侦查, 攀爬, 聆听, 话术]
     inventory: [维京战斧, 彩绘圆盾, 狼毛披肩, 蜂蜜酒皮囊]
     background_hint: 因厌倦血腥掠夺而投奔英格兰、熟知维京习俗与古斯堪的那维亚语的流亡盾卫
@@ -323,7 +323,7 @@ occupations:
         description: 怒吼挥斧横扫四周敌阵，撕裂防线并对敌群附加流血。
   - name: 修道院抄经士
     base_occupation: 图书管理员
-    aliases: [抄经士, 抄经员, 学者, 馆员]
+    aliases: [抄经士, 抄经员, 文献学者, 馆员]
     skills: [图书馆使用, 历史, 外语, 侦查, 神秘学, 聆听]
     inventory: [手抄古地图卷, 羽毛笔与骨刀, 铜制放大镜片, 干燥火绒盒]
     background_hint: 长期抄录北海航海志与远古残卷、一眼能识破异常古文字的年轻抄经士
@@ -372,7 +372,7 @@ occupations:
         description: 抛出真假难辨的筹码与威慑话术，扰乱对手心神削弱攻势。
       - name: 珍藏烈酒应急
         kind: heal
-        mp_cost: 1
+        mp_cost: 2
         cooldown: 2
         skill_or_stat: 生存
         damage_expr: 1d4+2
@@ -385,7 +385,7 @@ occupations:
         mp_cost: 2
         cooldown: 3
         skill_or_stat: 侦查
-        damage_expr: 1d6+2
+        damage_expr: 1d6+1
         apply_condition: 虚弱
         target_scope: enemy
         description: 凭借老辣眼力识破敌方器物与甲胄缺陷，狠砸要害并使其虚弱。
