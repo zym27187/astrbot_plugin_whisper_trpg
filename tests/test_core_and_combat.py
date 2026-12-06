@@ -199,6 +199,19 @@ def test_builtin_scenarios_load() -> None:
     assert len(sheep.secret_outline.get("preset_enemies", [])) >= 4
     assert repo.find_scenario("wild_sheep_chase") is not None
 
+    winter = repo.find_scenario("永冬之岛")
+    assert winter is not None
+    assert winter.slug == "isle_of_eternal_winter"
+    assert winter.title == "永冬之岛"
+    assert winter.rule_system == RuleSystem.COC7_LITE
+    assert winter.min_players == 2
+    assert winter.max_players == 5
+    assert len(winter.suggested_actions) == 3
+    assert "core_truth" in winter.secret_outline
+    assert "chapters_and_locations" in winter.secret_outline
+    assert len(winter.secret_outline.get("preset_enemies", [])) >= 4
+    assert repo.find_scenario("isle_of_eternal_winter") is not None
+
 
 @pytest.mark.asyncio
 async def test_storage_migrates_legacy_v01_schema_safely(tmp_path: Path) -> None:
