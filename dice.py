@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import math
 import re
 import secrets
 from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
-from .models import CharacterSheet, CheckOutcome, CheckRequest, DiceResult, RuleSystem
+from .models import (
+    CharacterSheet,
+    CheckOutcome,
+    CheckRequest,
+    CombatActionSpec,
+    CombatEnemy,
+    CombatState,
+    DiceResult,
+    RuleSystem,
+)
 
 _RNG = secrets.SystemRandom()
 _DICE_EXPR_RE = re.compile(r"^\s*(\d+)d(\d+)\s*([+-]\s*\d+)?\s*$", re.IGNORECASE)
@@ -379,6 +391,574 @@ def format_dice_broadcast(
     if reason:
         lines.append(f"意图：{reason}")
     lines.append(result.detail)
+    return "\n".join(lines)
+
+
+def _is_hit_outcome(outcome: CheckOutcome) -> bool:
+    """判断检定等级是否命中/成功。"""
+    return outcome in (
+        CheckOutcome.CRITICAL_SUCCESS,
+        CheckOutcome.EXTREME_SUCCESS,
+        CheckOutcome.HARD_SUCCESS,
+        CheckOutcome.SUCCESS,
+        CheckOutcome.PARTIAL_SUCCESS,
+    )
+
+
+def roll_initiative(character: CharacterSheet, bonus: int = 0) -> int:
+    """按当前规则体系为角色真随机掷先攻值。"""
+    if character.rule_system == RuleSystem.DND5E_LITE:
+        dex = character.attributes.get("DEX", 10)
+        return roll_die(20) + dnd_ability_modifier(dex) + bonus
+    if character.rule_system == RuleSystem.COC7_LITE:
+        dex = character.attributes.get("DEX", 50)
+        return dex + roll_die(10) + bonus
+    agility = character.attributes.get("机敏", 0)
+    return sum(roll_ndm(2, 6)) + agility + bonus
+
+
+def roll_enemy_initiative(rule_system: RuleSystem, bonus: int = 0) -> int:
+    """按当前规则体系为敌方单位真随机掷先攻值。"""
+    if rule_system == RuleSystem.DND5E_LITE:
+        return roll_die(20) + max(-3, min(6, bonus))
+    if rule_system == RuleSystem.COC7_LITE:
+        base = max(25, min(80, 45 + bonus * 4))
+        return base + roll_die(10)
+    return sum(roll_ndm(2, 6)) + max(-2, min(3, bonus))
+
+
+def _default_damage_expr(rule_system: RuleSystem, *, is_heal: bool = False) -> str:
+    if is_heal:
+        if rule_system == RuleSystem.FREEFORM:
+            return "1d3+1"
+        return "1d6+2"
+    if rule_system == RuleSystem.DND5E_LITE:
+        return "1d8+2"
+    if rule_system == RuleSystem.COC7_LITE:
+        return "1d6+1"
+    return "1d3"
+
+
+def roll_damage(
+    expr: str,
+    *,
+    rule_system: RuleSystem,
+    critical: bool = False,
+    partial: bool = False,
+    is_heal: bool = False,
+) -> tuple[int, str]:
+    """安全投掷武器/法术伤害或治疗骰（暴击自动翻倍骰子数，非法表达式自动兜底）。"""
+    cleaned = expr.strip()
+    match = _DICE_EXPR_RE.match(cleaned)
+    if not match:
+        cleaned = _default_damage_expr(rule_system, is_heal=is_heal)
+        match = _DICE_EXPR_RE.match(cleaned)
+    assert match is not None
+
+    count = max(1, min(6, int(match.group(1))))
+    sides = max(2, min(20, int(match.group(2))))
+    mod = int(match.group(3).replace(" ", "")) if match.group(3) else 0
+    mod = max(-3, min(10, mod))
+
+    eff_count = min(10, count * 2) if critical else count
+    rolls = roll_ndm(eff_count, sides)
+    raw_total = max(1, sum(rolls) + mod)
+    final_total = max(1, math.ceil(raw_total / 2)) if (partial and not critical) else raw_total
+
+    mod_str = f"{mod:+d}" if mod != 0 else ""
+    rolls_str = "+".join(str(r) for r in rolls)
+    expr_label = f"{eff_count}d{sides}{mod_str}"
+    tag = "💥暴击 " if critical else ("半伤 " if partial else "")
+    detail = f"{tag}{expr_label}({rolls_str}{mod_str}) = {final_total}"
+    return final_total, detail
+
+
+def initialize_combat_state(
+    raw_combat: dict[str, Any] | None,
+    *,
+    rule_system: RuleSystem,
+    character: CharacterSheet,
+    companions: list[CharacterSheet] | None = None,
+) -> CombatState | None:
+    """从 DM 的 start_combat 描述初始化结构化战斗状态并真随机掷全员先攻。"""
+    if not isinstance(raw_combat, dict):
+        return None
+    raw_enemies = raw_combat.get("enemies")
+    if not isinstance(raw_enemies, list) or not raw_enemies:
+        return None
+
+    enemies: list[CombatEnemy] = []
+    used_names: dict[str, int] = {}
+    for item in raw_enemies[:6]:
+        if not isinstance(item, dict):
+            continue
+        enemy = CombatEnemy.from_dict(item)
+        # 避免同名敌人导致目标匹配歧义
+        base_name = enemy.name
+        cnt = used_names.get(base_name, 0) + 1
+        used_names[base_name] = cnt
+        if cnt > 1:
+            enemy.name = f"{base_name[:20]}{chr(64 + cnt)}"
+        if enemy.hp <= 0:
+            enemy.hp = enemy.hp_max
+        if enemy.initiative <= 0:
+            init_bonus = (enemy.attack_bonus // 2) if rule_system == RuleSystem.DND5E_LITE else 0
+            enemy.initiative = roll_enemy_initiative(rule_system, bonus=init_bonus)
+        enemies.append(enemy)
+
+    if not enemies:
+        return None
+
+    combat = CombatState(
+        active=True,
+        round_no=0,
+        summary=str(raw_combat.get("summary", "")).strip()[:120],
+        enemies=enemies,
+        initiative_order=[],
+    )
+    sync_combat_initiative(
+        combat,
+        rule_system=rule_system,
+        character=character,
+        companions=companions,
+    )
+    return combat
+
+
+def sync_combat_initiative(
+    combat: CombatState,
+    *,
+    rule_system: RuleSystem,
+    character: CharacterSheet,
+    companions: list[CharacterSheet] | None = None,
+) -> None:
+    """确保主角、当前在队队友及全部敌人均在先攻表中，并按先攻降序排列（同值我方优先）。"""
+    existing = {
+        (entry["side"], entry["name"]): int(entry.get("initiative", 0))
+        for entry in combat.initiative_order
+        if entry.get("name")
+    }
+    order: list[dict[str, Any]] = []
+    allies = [character, *(companions or [])]
+    seen_ally: set[str] = set()
+    for ally in allies:
+        if ally.name in seen_ally:
+            continue
+        seen_ally.add(ally.name)
+        init_val = existing.get(("ally", ally.name))
+        if init_val is None:
+            init_val = roll_initiative(ally)
+        order.append({"name": ally.name, "side": "ally", "initiative": init_val})
+
+    for enemy in combat.enemies:
+        init_val = existing.get(("enemy", enemy.name))
+        if init_val is None:
+            init_val = enemy.initiative if enemy.initiative > 0 else roll_enemy_initiative(rule_system)
+        enemy.initiative = init_val
+        order.append({"name": enemy.name, "side": "enemy", "initiative": init_val})
+
+    order.sort(key=lambda x: (int(x["initiative"]), 1 if x["side"] == "ally" else 0), reverse=True)
+    combat.initiative_order = order
+
+
+@dataclass
+class CombatRoundOutcome:
+    """单轮半战术先攻结算的权威结果。"""
+
+    round_no: int
+    log_lines: list[str] = field(default_factory=list)
+    changes: list[str] = field(default_factory=list)
+    primary_dice_result: DiceResult | None = None
+    all_enemies_defeated: bool = False
+    escaped: bool = False
+
+    def build_broadcast_text(self, combat: CombatState) -> str:
+        """构建发往群聊的先攻逐条结算播报。"""
+        order_str = " → ".join(
+            f"{'🛡️' if e['side'] == 'ally' else '⚔️'}{e['name']}({e['initiative']})"
+            for e in combat.initiative_order
+        )
+        lines = [
+            f"⚔️ 半战术先攻结算 · 第 {self.round_no} 战斗轮",
+            f"⚡ 先攻顺位：{order_str}",
+            "─" * 24,
+        ]
+        lines.extend(self.log_lines or ["（本轮双方互相试探，未产生直接伤害）"])
+        return "\n".join(lines)
+
+    def build_prompt_summary(self, combat: CombatState) -> str:
+        """构建喂给 DM 阶段 2 的权威战果事实（严禁 DM 篡改已扣血量）。"""
+        enemy_lines = [
+            f"- {e.name}: HP {e.hp}/{e.hp_max} ({'已倒地' if not e.is_alive else f'存活, AC {e.ac}'})"
+            for e in combat.enemies
+        ]
+        return (
+            f"【第 {self.round_no} 战斗轮 · 引擎按先攻顺位权威结算结果（以下伤害与倒地均已直接生效，严禁重复扣血或复活已击倒敌人）】\n"
+            + "\n".join(self.log_lines)
+            + "\n\n【本轮结束后敌方最新血量】\n"
+            + "\n".join(enemy_lines)
+        )
+
+
+def _match_ally(name: str, allies: list[CharacterSheet]) -> CharacterSheet | None:
+    if not name:
+        return None
+    for ch in allies:
+        if ch.name == name or name in ch.name or (ch.owner_name and ch.owner_name == name):
+            return ch
+    return None
+
+
+def _match_enemy(name: str, enemies: list[CombatEnemy], *, alive_only: bool = True) -> CombatEnemy | None:
+    pool = [e for e in enemies if e.is_alive] if alive_only else enemies
+    if not pool:
+        return None
+    if name:
+        for e in pool:
+            if e.name == name or name in e.name or e.name in name:
+                return e
+    return pool[0]
+
+
+def _roll_enemy_attack(
+    enemy: CombatEnemy,
+    target: CharacterSheet,
+    *,
+    rule_system: RuleSystem,
+    target_defending: bool,
+) -> tuple[bool, bool, str]:
+    """执行敌方攻击真随机检定，返回 (是否命中, 是否暴击, 明细文本)。"""
+    if rule_system == RuleSystem.DND5E_LITE:
+        atk_bonus = max(-2, min(10, enemy.attack_bonus))
+        if target_defending:
+            rolls = roll_ndm(2, 20)
+            d20 = min(rolls)
+            expr = f"2d20kl1{atk_bonus:+d}"
+        else:
+            rolls = roll_ndm(1, 20)
+            d20 = rolls[0]
+            expr = f"1d20{atk_bonus:+d}"
+        total = d20 + atk_bonus
+        target_ac = max(8, target.ac)
+        crit = d20 == 20
+        hit = crit or (d20 != 1 and total >= target_ac)
+        verdict = "💥暴击命中" if crit else ("命中" if hit else "未命中")
+        return hit, crit, f"{expr} = {total} vs AC {target_ac} → {verdict}"
+
+    if rule_system == RuleSystem.COC7_LITE:
+        skill = enemy.attack_bonus if enemy.attack_bonus >= 15 else 45
+        skill = max(20, min(80, skill))
+        ones = _RNG.randint(0, 9)
+        tens_pool = [_RNG.randint(0, 9) for _ in range(2 if target_defending else 1)]
+        chosen_tens = max(tens_pool) if target_defending else tens_pool[0]
+        roll_val = 100 if (chosen_tens == 0 and ones == 0) else chosen_tens * 10 + ones
+        crit = roll_val <= 5
+        hit = roll_val <= skill
+        tag = "(目标防御·惩罚骰)" if target_defending else ""
+        verdict = "💥极难/暴击命中" if crit else ("命中" if hit else "被闪避/落空")
+        return hit, crit, f"1d100{tag} = {roll_val} / ≤{skill} → {verdict}"
+
+    # FREEFORM 2d6
+    mod = max(-1, min(2, enemy.attack_bonus if enemy.attack_bonus <= 3 else 1))
+    if target_defending:
+        mod -= 1
+    rolls = roll_ndm(2, 6)
+    total = sum(rolls) + mod
+    crit = total >= 12
+    hit = total >= 8
+    verdict = "💥重击命中" if crit else ("命中" if hit else "被格挡/闪开")
+    return hit, crit, f"2d6{mod:+d} = {total} (≥8命中) → {verdict}"
+
+
+def resolve_combat_round(
+    *,
+    rule_system: RuleSystem,
+    combat: CombatState,
+    character: CharacterSheet,
+    companions: list[CharacterSheet] | None,
+    planned_actions: list[CombatActionSpec],
+) -> CombatRoundOutcome:
+    """严格按先攻顺位逐个真随机掷骰结算敌我攻防、治疗与防御姿态。"""
+    allies = [character, *(companions or [])]
+    sync_combat_initiative(
+        combat,
+        rule_system=rule_system,
+        character=character,
+        companions=companions,
+    )
+    combat.round_no += 1
+    outcome = CombatRoundOutcome(round_no=combat.round_no)
+
+    # 索引本轮规划动作（我方按角色名索引；敌方按敌人名索引）
+    ally_specs: dict[str, CombatActionSpec] = {}
+    enemy_specs: dict[str, CombatActionSpec] = {}
+    for spec in planned_actions:
+        if spec.side == "enemy":
+            matched_e = _match_enemy(spec.actor_name, combat.enemies, alive_only=False)
+            if matched_e is not None and matched_e.name not in enemy_specs:
+                enemy_specs[matched_e.name] = spec
+        else:
+            matched_a = _match_ally(spec.actor_name, allies) or character
+            if matched_a.name not in ally_specs:
+                ally_specs[matched_a.name] = spec
+
+    # 若 DM 未给任何我方角色规划动作，默认主角发起一次常规攻击
+    if not ally_specs and combat.alive_enemies:
+        ally_specs[character.name] = CombatActionSpec(
+            actor_name=character.name,
+            side="ally",
+            action_type="attack",
+            target_name=combat.alive_enemies[0].name,
+            skill_or_stat="力量" if rule_system == RuleSystem.DND5E_LITE else ("斗殴" if rule_system == RuleSystem.COC7_LITE else "体魄"),
+            reason="迎战眼前敌人",
+        )
+
+    defending_allies: set[str] = set()
+    max_enemy_dmg = 4 if rule_system == RuleSystem.FREEFORM else 10
+    step_no = 0
+
+    for entry in combat.initiative_order:
+        name = entry["name"]
+        side = entry["side"]
+        init_val = entry["initiative"]
+
+        if side == "ally":
+            actor = _match_ally(name, allies)
+            if actor is None:
+                continue
+            spec = ally_specs.get(actor.name)
+            if actor.hp <= 0:
+                step_no += 1
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] 🩸 {actor.name} 濒死倒地，无法主动进攻（等待队友抢救）"
+                )
+                continue
+            if spec is None:
+                continue
+
+            step_no += 1
+            if spec.action_type == "attack":
+                target_enemy = _match_enemy(spec.target_name, combat.enemies, alive_only=True)
+                if target_enemy is None:
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name}：敌方已全数倒地，收势警戒"
+                    )
+                    continue
+                eff_dc = spec.dc
+                if rule_system == RuleSystem.DND5E_LITE and eff_dc is None:
+                    eff_dc = target_enemy.ac
+                req = CheckRequest(
+                    skill_or_stat=spec.skill_or_stat or ("力量" if rule_system == RuleSystem.DND5E_LITE else "斗殴"),
+                    difficulty=spec.difficulty,
+                    dc=eff_dc,
+                    modifier=spec.modifier,
+                    bonus_penalty=spec.bonus_penalty,
+                    reason=spec.reason or f"攻击 {target_enemy.name}",
+                    actor_name=actor.name,
+                    assist_by=spec.assist_by,
+                )
+                res = perform_check(actor, req)
+                if outcome.primary_dice_result is None or actor.name == character.name:
+                    outcome.primary_dice_result = res
+                assist_tag = f"（🤝{spec.assist_by}协助）" if spec.assist_by else ""
+                if _is_hit_outcome(res.outcome):
+                    dmg, dmg_detail = roll_damage(
+                        spec.damage_expr,
+                        rule_system=rule_system,
+                        critical=res.outcome == CheckOutcome.CRITICAL_SUCCESS,
+                        partial=res.outcome == CheckOutcome.PARTIAL_SUCCESS,
+                    )
+                    old_hp = target_enemy.hp
+                    target_enemy.hp = max(0, target_enemy.hp - dmg)
+                    ko_tag = " → 💀击倒！" if target_enemy.hp <= 0 else f"（剩 {target_enemy.hp}/{target_enemy.hp_max}）"
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name}{assist_tag} 攻击【{target_enemy.name}】｜{res.detail}｜伤害 {dmg_detail}｜敌HP {old_hp}→{target_enemy.hp}{ko_tag}"
+                    )
+                    outcome.changes.append(
+                        f"⚔️ {target_enemy.name} -{dmg}HP" + ("(击倒)" if target_enemy.hp <= 0 else "")
+                    )
+                else:
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name}{assist_tag} 攻击【{target_enemy.name}】｜{res.detail}｜未能破防"
+                    )
+
+            elif spec.action_type == "heal":
+                # 优先抢救指定目标或濒死成员
+                target_ally = _match_ally(spec.target_name, allies)
+                if target_ally is None:
+                    dying = [a for a in allies if a.hp <= 0]
+                    target_ally = dying[0] if dying else min(allies, key=lambda a: a.hp / max(1, a.hp_max))
+                req = CheckRequest(
+                    skill_or_stat=spec.skill_or_stat or ("医药" if rule_system == RuleSystem.DND5E_LITE else "急救"),
+                    difficulty=spec.difficulty,
+                    dc=spec.dc or (11 if rule_system == RuleSystem.DND5E_LITE else None),
+                    modifier=spec.modifier,
+                    bonus_penalty=spec.bonus_penalty,
+                    reason=spec.reason or f"抢救/治疗 {target_ally.name}",
+                    actor_name=actor.name,
+                    assist_by=spec.assist_by,
+                )
+                res = perform_check(actor, req)
+                if outcome.primary_dice_result is None or actor.name == character.name:
+                    outcome.primary_dice_result = res
+                if _is_hit_outcome(res.outcome):
+                    heal_amt, heal_detail = roll_damage(
+                        spec.damage_expr,
+                        rule_system=rule_system,
+                        critical=res.outcome == CheckOutcome.CRITICAL_SUCCESS,
+                        partial=res.outcome == CheckOutcome.PARTIAL_SUCCESS,
+                        is_heal=True,
+                    )
+                    old_hp = target_ally.hp
+                    was_dying = old_hp <= 0
+                    target_ally.hp = min(target_ally.hp_max, target_ally.hp + heal_amt)
+                    revive_tag = " → 💚脱离濒死！" if (was_dying and target_ally.hp > 0) else ""
+                    if was_dying and target_ally.hp > 0 and "濒死" in target_ally.conditions:
+                        target_ally.conditions.remove("濒死")
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 💚 {actor.name} 治疗【{target_ally.name}】｜{res.detail}｜回复 {heal_detail}｜HP {old_hp}→{target_ally.hp}{revive_tag}"
+                    )
+                    outcome.changes.append(f"💚 {target_ally.name} HP {old_hp}→{target_ally.hp}")
+                else:
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 🩺 {actor.name} 尝试治疗【{target_ally.name}】｜{res.detail}｜未能止血"
+                    )
+
+            elif spec.action_type == "defend":
+                defending_allies.add(actor.name)
+                if spec.target_name:
+                    protected = _match_ally(spec.target_name, allies)
+                    if protected is not None:
+                        defending_allies.add(protected.name)
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] 🔰 {actor.name} 采取防御掩护姿态（本轮受击附加敌方劣势/减伤）"
+                )
+
+            else:
+                req = CheckRequest(
+                    skill_or_stat=spec.skill_or_stat or ("敏捷" if spec.action_type == "escape" else "察觉"),
+                    difficulty=spec.difficulty,
+                    dc=spec.dc,
+                    modifier=spec.modifier,
+                    bonus_penalty=spec.bonus_penalty,
+                    reason=spec.reason or ("战术撤退" if spec.action_type == "escape" else "战术行动"),
+                    actor_name=actor.name,
+                    assist_by=spec.assist_by,
+                )
+                res = perform_check(actor, req)
+                if outcome.primary_dice_result is None or actor.name == character.name:
+                    outcome.primary_dice_result = res
+                if spec.action_type == "escape" and _is_hit_outcome(res.outcome):
+                    outcome.escaped = True
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] 🎯 {actor.name}（{req.reason}）｜{res.detail}"
+                )
+
+        else:
+            # 敌方顺位
+            enemy = _match_enemy(name, combat.enemies, alive_only=False)
+            if enemy is None:
+                continue
+            step_no += 1
+            if not enemy.is_alive:
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] ☠️ {enemy.name} 已被先手击倒，无法行动"
+                )
+                continue
+
+            living_allies = [a for a in allies if a.hp > 0]
+            if not living_allies:
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] ⚔️ {enemy.name} 虎视眈眈（我方已无站立目标）"
+                )
+                continue
+
+            spec = enemy_specs.get(enemy.name)
+            target_ally = (
+                _match_ally(spec.target_name, living_allies)
+                if spec and spec.target_name
+                else None
+            )
+            if target_ally is None:
+                target_ally = _RNG.choice(living_allies)
+
+            is_def = target_ally.name in defending_allies
+            hit, crit, atk_detail = _roll_enemy_attack(
+                enemy,
+                target_ally,
+                rule_system=rule_system,
+                target_defending=is_def,
+            )
+            if hit:
+                dmg_expr = (spec.damage_expr if spec and spec.damage_expr else enemy.damage_expr)
+                raw_dmg, dmg_detail = roll_damage(
+                    dmg_expr,
+                    rule_system=rule_system,
+                    critical=crit,
+                )
+                if is_def:
+                    raw_dmg = max(1, raw_dmg - 2)
+                dmg = min(max_enemy_dmg, raw_dmg)
+                old_hp = target_ally.hp
+                target_ally.hp = max(0, target_ally.hp - dmg)
+                dying_tag = ""
+                if target_ally.hp <= 0:
+                    if "濒死" not in target_ally.conditions:
+                        target_ally.conditions.append("濒死")
+                    dying_tag = " → 🩸重伤濒死！"
+                def_note = "（防御减伤）" if is_def else ""
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] 👹 {enemy.name} 袭击【{target_ally.name}】｜{atk_detail}｜伤害 {dmg_detail}{def_note}｜HP {old_hp}→{target_ally.hp}{dying_tag}"
+                )
+                prefix = f"[{target_ally.name}] " if target_ally.name != character.name else ""
+                outcome.changes.append(f"{prefix}❤️ HP {old_hp}→{target_ally.hp} (-{dmg})")
+            else:
+                outcome.log_lines.append(
+                    f"{step_no}. [先攻 {init_val}] 👹 {enemy.name} 袭击【{target_ally.name}】｜{atk_detail}"
+                )
+
+    outcome.all_enemies_defeated = len(combat.alive_enemies) == 0
+    return outcome
+
+
+def _render_hp_bar(hp: int, hp_max: int, width: int = 10) -> str:
+    """生成紧凑可视化 ASCII 血条。"""
+    if hp_max <= 0:
+        return "░" * width
+    ratio = max(0.0, min(1.0, hp / hp_max))
+    filled = round(ratio * width)
+    if hp > 0 and filled == 0:
+        filled = 1
+    return "█" * filled + "░" * (width - filled)
+
+
+def format_combat_panel(combat: CombatState) -> str:
+    """格式化当前半战术战斗面板（先攻顺位 + 敌方血条/AC/意图）。"""
+    lines = [f"⚔️ 【战斗态势 · 第 {max(1, combat.round_no)} 轮】" + (f" {combat.summary}" if combat.summary else "")]
+    if combat.initiative_order:
+        alive_enemy_names = {e.name for e in combat.alive_enemies}
+        order_parts = []
+        for entry in combat.initiative_order:
+            n = entry["name"]
+            iv = entry["initiative"]
+            if entry["side"] == "enemy" and n not in alive_enemy_names:
+                order_parts.append(f"☠️{n}({iv})")
+            elif entry["side"] == "enemy":
+                order_parts.append(f"👹{n}({iv})")
+            else:
+                order_parts.append(f"🛡️{n}({iv})")
+        lines.append("⚡ 先攻顺位：" + " → ".join(order_parts))
+
+    for enemy in combat.enemies:
+        if enemy.is_alive:
+            bar = _render_hp_bar(enemy.hp, enemy.hp_max)
+            cond_txt = f"｜状态：{'、'.join(enemy.conditions)}" if enemy.conditions else ""
+            intent_txt = f"｜意图：{enemy.intent}" if enemy.intent else ""
+            lines.append(
+                f"  👹 {enemy.name}：[{bar}] HP {enemy.hp}/{enemy.hp_max}｜AC {enemy.ac}｜伤害 {enemy.damage_expr}{cond_txt}{intent_txt}"
+            )
+        else:
+            lines.append(f"  ☠️ {enemy.name}：已击倒 (0/{enemy.hp_max})")
     return "\n".join(lines)
 
 

@@ -640,6 +640,9 @@ def _apply_character_deltas(
     if target.hp <= 0 and "濒死" not in target.conditions:
         target.conditions.append("濒死")
         changes.append(f"{tag}💀 陷入濒死重伤！")
+    elif target.hp > 0 and "濒死" in target.conditions:
+        target.conditions.remove("濒死")
+        changes.append(f"{tag}💚 脱离濒死状态！")
     if target.rule_system == RuleSystem.COC7_LITE and target.san <= 0:
         if "永久疯狂" not in target.conditions:
             target.conditions.append("永久疯狂")
@@ -702,6 +705,34 @@ def apply_state_patch(
             world.npcs[npc_name[:20]] = desc[:80]
     if patch.suggested_actions:
         world.suggested_actions = patch.suggested_actions[:3]
+
+    # 战斗中的额外敌方血量补丁（如陷阱/毒火等环境伤害）与显式离战
+    if world.combat and world.combat.active:
+        if patch.enemy_hp_deltas:
+            max_step = 4 if character.rule_system == RuleSystem.FREEFORM else 12
+            for ename, raw_delta in patch.enemy_hp_deltas.items():
+                delta = max(-max_step, min(max_step, raw_delta))
+                if delta == 0:
+                    continue
+                enemy = next(
+                    (
+                        e
+                        for e in world.combat.enemies
+                        if e.name == ename or ename in e.name or e.name in ename
+                    ),
+                    None,
+                )
+                if enemy is None:
+                    continue
+                old_hp = enemy.hp
+                enemy.hp = max(0, min(enemy.hp_max, enemy.hp + delta))
+                actual = enemy.hp - old_hp
+                if actual != 0:
+                    ko = "(击倒)" if enemy.hp <= 0 else ""
+                    changes.append(f"⚔️ {enemy.name} HP {old_hp}→{enemy.hp} ({actual:+d}){ko}")
+        if patch.end_combat:
+            world.combat.active = False
+            changes.append("🏳️ 已脱离战斗状态")
 
     return changes
 

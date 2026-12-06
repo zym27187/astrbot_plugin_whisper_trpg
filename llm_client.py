@@ -6,15 +6,16 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .dice import pick_random
+from .dice import format_combat_panel, pick_random
 from .models import (
     BotPersonaProfile,
     CampaignState,
     CharacterSheet,
     CheckRequest,
+    CombatActionSpec,
     DiceResult,
     RuleSystem,
     StatePatch,
@@ -271,10 +272,13 @@ class PovDecisionResult:
 
 @dataclass
 class DmAdjudicationResult:
-    """DM 阶段 1 判定结果：要么要求检定，要么直接结算。"""
+    """DM 阶段 1 判定结果：要么要求单次检定/半战术先攻战斗动作清单，要么直接结算。"""
 
     need_check: bool
     check_request: CheckRequest | None = None
+    combat_actions: list[CombatActionSpec] = field(default_factory=list)
+    start_combat: dict[str, Any] | None = None
+    end_combat: bool = False
     narration: str = ""
     state_patch: StatePatch | None = None
 
@@ -877,10 +881,20 @@ class TrpgLlmService:
             "}"
         )
         mood_seed = pick_random(_POV_MOOD_SEEDS)
+        combat_note = ""
+        if campaign.world_state.combat and campaign.world_state.combat.active:
+            combat_note = f"\n【当前战斗态势（请围绕攻防、集火、急救、防御或撤退拟定战术选项）】\n{format_combat_panel(campaign.world_state.combat)}\n"
+        dying_note = ""
+        if campaign.world_state.protag_dying_turns > 0 or character.hp <= 0:
+            dying_note = (
+                f"\n【紧急濒死警报】你已重伤倒地，仅剩 {max(1, campaign.world_state.protag_dying_turns)} 回合抢救窗口！"
+                "请优先构思呼救让队友急救/灌药、掩护撤离或绝境自救方案。\n"
+            )
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
             f"【你的精神与生理状态】{character.mental_state_hint}\n"
-            f"【本回合临场心境倾向（仅作细微灵感参考，不要违背核心人格）】{mood_seed}\n\n"
+            f"【本回合临场心境倾向（仅作细微灵感参考，不要违背核心人格）】{mood_seed}\n"
+            f"{combat_note}{dying_note}\n"
             f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{scene_narration}\n\n"
@@ -1047,43 +1061,80 @@ class TrpgLlmService:
         pending_join: list[CharacterSheet] | None = None,
         pending_leave: list[CharacterSheet] | None = None,
     ) -> DmAdjudicationResult:
-        """DM 阶段 1：判断主角/小队行动是否需要掷骰检定；不需要时直接结算。"""
-        system_prompt = (
-            "你是严谨、有镜头感、守规矩的 TRPG 守秘人（DM）。\n"
-            "【铁律】你绝对不可以自己编造骰子点数或跳过风险检定！\n"
-            "- 当行动存在不确定性、危险、对抗、侦查隐藏线索、交涉说服、理智冲击时，必须设 need_check=true，仅返回检定请求，等待系统引擎真随机掷骰。\n"
-            "- 如果小队中有随行队友负责主操作，可将 check_request.actor_name 设为该队友的精确名字；若另有队友或主角从旁配合，可填 assist_by 以提供协助优势/奖励骰。\n"
-            "- 【队友自主意志铁律】每位随行队友都拥有独立性格、弱点与自保本能；若托管中的队友被要求去明显送死、无意义趟雷或严重违背其性格，DM 应让该队友自主拒绝、反吐槽或提出稳妥替代方案，绝不机械服从送人头。\n"
-            "- 只有当行动完全安全、纯对话或无需检定时，才设 need_check=false，并直接给出 narration 和 state_patch。\n"
-            "- 若本回合有【候补待合流队友】或【申请离队队友】，请在最终 narration 中为他们安排自然合理的剧情登场或体面退场！\n"
-            "严格只输出一个 JSON 对象：\n"
-            "{\n"
-            '  "need_check": true/false,\n'
-            '  "check_request": {\n'
-            '    "actor_name": "留空默认主角执行；若由某位在队队友主检定则填该队友角色名",\n'
-            '    "assist_by": "可选，从旁协助的队友或主角名（非空将自动获得优势/奖励骰）",\n'
-            '    "skill_or_stat": "优先从执行者已有技能或属性中选一个精确名称",\n'
-            '    "difficulty": "COC填 regular/hard/extreme；DND填 easy/regular/hard/extreme；FREEFORM填 easy/normal/hard",\n'
-            '    "dc": null或整数(仅DND需要,如12~18),\n'
-            '    "modifier": 0,\n'
-            '    "bonus_penalty": 0,\n'
-            '    "reason": "为什么要做这次检定（一句话）"\n'
-            "  },\n"
-            '  "narration": "仅当 need_check=false 时填写，150~300字第二人称沉浸描写（自然涵盖随行队友互动）",\n'
-            '  "state_patch": {\n'
-            '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
-            '    "add_items": [], "remove_items": [],\n'
-            '    "add_conditions": [], "remove_conditions": [],\n'
-            '    "add_clues": [],\n'
-            '    "scene_title": null, "scene_location": null, "time_label": null,\n'
-            '    "npc_updates": {},\n'
-            '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
-            '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
-            '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'
-            '    "campaign_ended": false, "ending_type": ""\n'
-            "  }\n"
-            "}"
-        )
+        """DM 阶段 1：判断行动是否需要检定；战斗中则输出按先攻逐条结算的动作清单。"""
+        in_combat = bool(campaign.world_state.combat and campaign.world_state.combat.active)
+        if in_combat:
+            system_prompt = (
+                "你是严谨、节奏紧凑、守规矩的 TRPG 守秘人（DM）。当前正处于【半战术先攻战斗轮】！\n"
+                "【铁律】你绝对不可以自己编造骰子点数、命中结果或伤害数值！所有敌我攻防与急救都必须交给引擎按先攻顺位真随机掷骰。\n"
+                "- 请为本回合参与出手的【主角、各主动配合的随行队友】以及【每个存活敌人】各自规划一条 combat_actions 规格；\n"
+                "- 如果主角或队友处于濒死倒地，队友可用 action_type='heal' 发起急救/治疗抢救；想要扛伤掩护可用 action_type='defend'；想要脱战可用 action_type='escape'；\n"
+                "- 只有当双方和平停战/剧情直接脱离战斗无需掷骰时，才设 need_check=false 且 state_patch.end_combat=true。\n"
+                "严格只输出一个 JSON 对象：\n"
+                "{\n"
+                '  "need_check": true,\n'
+                '  "combat_actions": [\n'
+                "    {\n"
+                '      "actor_name": "精确角色名或敌人名",\n'
+                '      "side": "ally 或 enemy",\n'
+                '      "action_type": "attack / heal / defend / escape / check",\n'
+                '      "target_name": "目标敌人名或目标队友/主角名",\n'
+                '      "skill_or_stat": "攻击/施法/急救所用技能或属性精确名（敌方留空即可）",\n'
+                '      "difficulty": "regular/hard/easy",\n'
+                '      "dc": null,\n'
+                '      "modifier": 0,\n'
+                '      "bonus_penalty": 0,\n'
+                '      "assist_by": "可选协助者名",\n'
+                '      "damage_expr": "伤害或治疗骰表达式如 1d8+2 / 1d6+1 / 1d4",\n'
+                '      "reason": "一句话动作描述"\n'
+                "    }\n"
+                "  ],\n"
+                '  "narration": "仅当 need_check=false 时填写",\n'
+                '  "state_patch": {"end_combat": false}\n'
+                "}"
+            )
+        else:
+            system_prompt = (
+                "你是严谨、有镜头感、守规矩的 TRPG 守秘人（DM）。\n"
+                "【铁律】你绝对不可以自己编造骰子点数或跳过风险检定！\n"
+                "- 当行动存在不确定性、危险、对抗、侦查隐藏线索、交涉说服、理智冲击时，必须设 need_check=true，仅返回检定请求，等待系统引擎真随机掷骰。\n"
+                "- 如果小队中有随行队友负责主操作，可将 check_request.actor_name 设为该队友的精确名字；若另有队友或主角从旁配合，可填 assist_by 以提供协助优势/奖励骰。\n"
+                "- 【遇敌开战机制】如果本回合遭遇敌对生物/反派突袭或小队主动发起战斗，请在 state_patch.start_combat（或顶层 start_combat）填入结构化敌人列表，系统会自动掷先攻并进入半战术战斗面板！\n"
+                "  start_combat 格式：{\"summary\": \"遭遇简述\", \"enemies\": [{\"name\": \"敌人名\", \"hp\": 16, \"ac\": 13, \"attack_bonus\": 4, \"damage_expr\": \"1d6+2\", \"intent\": \"下轮意图\"}]}（敌人最多 4~6 个，按小队人数动态平衡难度）。\n"
+                "- 【队友自主意志铁律】每位随行队友都拥有独立性格、弱点与自保本能；若托管中的队友被要求去明显送死、无意义趟雷或严重违背其性格，DM 应让该队友自主拒绝、反吐槽或提出稳妥替代方案，绝不机械服从送人头。\n"
+                "- 只有当行动完全安全、纯对话或无需检定时，才设 need_check=false，并直接给出 narration 和 state_patch。\n"
+                "- 若本回合有【候补待合流队友】或【申请离队队友】，请在最终 narration 中为他们安排自然合理的剧情登场或体面退场！\n"
+                "严格只输出一个 JSON 对象：\n"
+                "{\n"
+                '  "need_check": true/false,\n'
+                '  "start_combat": null或遇敌对象(若玩家先手开打并希望本轮立刻先攻结算可同时给 combat_actions),\n'
+                '  "combat_actions": [],\n'
+                '  "check_request": {\n'
+                '    "actor_name": "留空默认主角执行；若由某位在队队友主检定则填该队友角色名",\n'
+                '    "assist_by": "可选，从旁协助的队友或主角名（非空将自动获得优势/奖励骰）",\n'
+                '    "skill_or_stat": "优先从执行者已有技能或属性中选一个精确名称",\n'
+                '    "difficulty": "COC填 regular/hard/extreme；DND填 easy/regular/hard/extreme；FREEFORM填 easy/normal/hard",\n'
+                '    "dc": null或整数(仅DND需要,如12~18),\n'
+                '    "modifier": 0,\n'
+                '    "bonus_penalty": 0,\n'
+                '    "reason": "为什么要做这次检定（一句话）"\n'
+                "  },\n"
+                '  "narration": "仅当 need_check=false 时填写，150~300字第二人称沉浸描写（自然涵盖随行队友互动）",\n'
+                '  "state_patch": {\n'
+                '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
+                '    "add_items": [], "remove_items": [],\n'
+                '    "add_conditions": [], "remove_conditions": [],\n'
+                '    "add_clues": [],\n'
+                '    "scene_title": null, "scene_location": null, "time_label": null,\n'
+                '    "npc_updates": {},\n'
+                '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
+                '    "start_combat": null,\n'
+                '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
+                '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'
+                '    "campaign_ended": false, "ending_type": ""\n'
+                "  }\n"
+                "}"
+            )
         user_prompt = self._build_dm_context(
             character,
             campaign,
@@ -1105,16 +1156,70 @@ class TrpgLlmService:
                 state_patch=StatePatch(),
             )
 
+        patch = StatePatch.from_dict(parsed.get("state_patch"))
+        top_start_combat = (
+            dict(parsed["start_combat"])
+            if isinstance(parsed.get("start_combat"), dict)
+            else patch.start_combat
+        )
+        raw_actions = parsed.get("combat_actions")
+        combat_actions = (
+            [CombatActionSpec.from_dict(item) for item in raw_actions if isinstance(item, dict)]
+            if isinstance(raw_actions, list)
+            else []
+        )
         need_check = bool(parsed.get("need_check", False))
+        end_combat_flag = bool(parsed.get("end_combat", False) or patch.end_combat)
+
+        # 战斗轮或遇敌即刻开打：优先走半战术先攻动作清单
+        if (in_combat or top_start_combat is not None) and combat_actions and need_check:
+            return DmAdjudicationResult(
+                need_check=True,
+                combat_actions=combat_actions,
+                start_combat=top_start_combat,
+                end_combat=end_combat_flag,
+            )
+
         if need_check and isinstance(parsed.get("check_request"), dict):
             req = CheckRequest.from_dict(parsed["check_request"])
             if req.skill_or_stat:
-                return DmAdjudicationResult(need_check=True, check_request=req)
+                # 战斗中若模型仅输出了单条 check_request，自动兼容转为战斗动作
+                if in_combat:
+                    return DmAdjudicationResult(
+                        need_check=True,
+                        combat_actions=[
+                            CombatActionSpec(
+                                actor_name=req.actor_name or character.name,
+                                side="ally",
+                                action_type="attack",
+                                target_name=req.target_name,
+                                skill_or_stat=req.skill_or_stat,
+                                difficulty=req.difficulty,
+                                dc=req.dc,
+                                modifier=req.modifier,
+                                bonus_penalty=req.bonus_penalty,
+                                assist_by=req.assist_by,
+                                damage_expr=req.damage_expr,
+                                reason=req.reason,
+                            )
+                        ],
+                    )
+                return DmAdjudicationResult(
+                    need_check=True,
+                    check_request=req,
+                    start_combat=top_start_combat,
+                )
+
+        # 战斗中模型没给 combat_actions 但也没要求停战，自动进入默认先攻交锋防止卡死
+        if in_combat and need_check and not end_combat_flag:
+            return DmAdjudicationResult(need_check=True, combat_actions=[])
 
         return DmAdjudicationResult(
             need_check=False,
+            start_combat=top_start_combat,
+            end_combat=end_combat_flag,
             narration=str(parsed.get("narration", "")).strip() or "时间悄然向前推进，新的局势正在展开。",
-            state_patch=StatePatch.from_dict(parsed.get("state_patch")),
+            state_patch=patch,
         )
 
     async def dm_resolve_checked_action(
@@ -1124,26 +1229,40 @@ class TrpgLlmService:
         character: CharacterSheet,
         campaign: CampaignState,
         bot_action: str,
-        dice_result: DiceResult,
+        dice_result: DiceResult | None,
         recent_turns: list[TurnRecord],
         companions: list[CharacterSheet] | None = None,
         pending_join: list[CharacterSheet] | None = None,
         pending_leave: list[CharacterSheet] | None = None,
+        combat_summary: str = "",
     ) -> DmResolutionResult:
-        """DM 阶段 2：基于引擎不可篡改的真随机检定结果进行剧情演绎与状态更新。"""
+        """DM 阶段 2：基于引擎不可篡改的真随机检定或半战术先攻战斗结果进行剧情演绎与状态更新。"""
+        if combat_summary:
+            combat_rule = (
+                "【半战术先攻战斗铁律】系统引擎已严格按先攻顺位完成敌我攻防、暴击、治疗与扣血，上述血量变化与击倒均已生效！\n"
+                "- 请严格按照先攻顺位与权威战果写出极具动作镜头感的战斗演绎（180~340字）；\n"
+                "- 严禁在 state_patch.hp_delta 或 companion_patches.*.hp_delta 中重复扣除/回复引擎已经算过的战斗伤害或治疗（无额外环境毒火伤害时务必填 0）！\n"
+                "- 若所有敌人已被击倒或小队成功脱战，请描写战斗收尾；若战斗继续，请在结尾交代存活敌人下一轮动向并给出 3 个有战术差异的选项（如集火、急救濒死队友、防御掩护或撤退）。\n"
+            )
+        else:
+            combat_rule = (
+                "系统引擎已完成真随机掷骰检定，你必须严格尊重该成败等级演绎后果：\n"
+                "- 大成功：超额收获、关键突破或绝佳转机；\n"
+                "- 极难/困难/成功：顺利达成目标并推进线索；\n"
+                "- 部分成功（带代价）：达成目的但付出体力/理智/暴露风险等代价；\n"
+                "- 失败：受挫、遭遇阻碍或小幅损失，同时给出新的出路，不要把剧情写死；\n"
+                "- 大失败：戏剧性惨烈后果或触发重大危机（注意单次扣血/扣SAN合理，避免无趣秒杀）。\n"
+                "- 若本回合触发新遭遇战（敌对怪物现身/埋伏开打），可在 state_patch.start_combat 填入结构化敌方列表以展开先攻面板。\n"
+            )
+
         system_prompt = (
             "你是严谨且富有画面感的 TRPG 守秘人（DM）。\n"
-            "系统引擎已完成真随机掷骰检定，你必须严格尊重该成败等级演绎后果：\n"
-            "- 大成功：超额收获、关键突破或绝佳转机；\n"
-            "- 极难/困难/成功：顺利达成目标并推进线索；\n"
-            "- 部分成功（带代价）：达成目的但付出体力/理智/暴露风险等代价；\n"
-            "- 失败：受挫、遭遇阻碍或小幅损失，同时给出新的出路，不要把剧情写死；\n"
-            "- 大失败：戏剧性惨烈后果或触发重大危机（注意单次扣血/扣SAN合理，避免无趣秒杀）。\n"
+            f"{combat_rule}"
             "- 若本回合有随行队友参与行动、受伤、获得物品或有【候补待合流/申请离队队友】，请在 narration 中生动演绎并在 companion_patches 中同步更新对应队友状态！\n"
             "- 尊重每位随行队友的独立性格与自保本能，不要让未发言的托管队友无脑送死或违背自身人设。\n"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
-            '  "narration": "160~320字第二人称沉浸式场景演绎，自然刻画主角与随行队友的互动，结尾留出抉择张力",\n'
+            '  "narration": "160~340字第二人称沉浸式场景演绎，自然刻画主角与随行队友的互动，结尾留出抉择张力",\n'
             '  "state_patch": {\n'
             '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
             '    "add_items": [], "remove_items": [],\n'
@@ -1152,23 +1271,35 @@ class TrpgLlmService:
             '    "scene_title": null, "scene_location": null, "time_label": null,\n'
             '    "npc_updates": {},\n'
             '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
+            '    "start_combat": null, "end_combat": false, "enemy_hp_deltas": {},\n'
             '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
             '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'
             '    "campaign_ended": false, "ending_type": ""\n'
             "  }\n"
             "}"
         )
-        user_prompt = self._build_dm_context(
-            character,
-            campaign,
-            recent_turns,
-            companions=companions,
-            pending_join=pending_join,
-            pending_leave=pending_leave,
-        ) + (
-            f"\n\n【本回合主角与小队行动】\n{bot_action}\n"
-            f"【系统权威掷骰结果（不可更改）】\n{dice_result.detail}\n"
-            f"判定等级：{dice_result.outcome.label_zh}"
+        if combat_summary:
+            result_block = f"\n\n【本回合主角与小队行动】\n{bot_action}\n\n{combat_summary}"
+            fallback_narration = "刀光与法术在战场上交错，双方的先攻交锋瞬间改写了眼前局势。"
+        else:
+            assert dice_result is not None
+            result_block = (
+                f"\n\n【本回合主角与小队行动】\n{bot_action}\n"
+                f"【系统权威掷骰结果（不可更改）】\n{dice_result.detail}\n"
+                f"判定等级：{dice_result.outcome.label_zh}"
+            )
+            fallback_narration = f"检定结果为「{dice_result.outcome.label_zh}」，眼前的危机出现了新的转折。"
+
+        user_prompt = (
+            self._build_dm_context(
+                character,
+                campaign,
+                recent_turns,
+                companions=companions,
+                pending_join=pending_join,
+                pending_leave=pending_leave,
+            )
+            + result_block
         )
         parsed, raw = await self._complete_json(
             role="dm",
@@ -1178,12 +1309,11 @@ class TrpgLlmService:
         )
         if not parsed:
             return DmResolutionResult(
-                narration=raw[:360] or f"检定结果为「{dice_result.outcome.label_zh}」，局势随之发生变化。",
+                narration=raw[:360] or fallback_narration,
                 state_patch=StatePatch(),
             )
         return DmResolutionResult(
-            narration=str(parsed.get("narration", "")).strip()
-            or f"检定结果为「{dice_result.outcome.label_zh}」，眼前的危机出现了新的转折。",
+            narration=str(parsed.get("narration", "")).strip() or fallback_narration,
             state_patch=StatePatch.from_dict(parsed.get("state_patch")),
         )
 
@@ -1350,12 +1480,24 @@ class TrpgLlmService:
                 + "\n"
             )
 
+        combat_block = ""
+        if campaign.world_state.combat and campaign.world_state.combat.active:
+            combat_block = f"\n【当前半战术战斗态势】\n{format_combat_panel(campaign.world_state.combat)}\n"
+        dying_block = ""
+        if campaign.world_state.protag_dying_turns > 0 or character.hp <= 0:
+            dying_block = (
+                f"\n【主角濒死状态】{character.name} 当前重伤濒死（剩余抢救窗口："
+                f"{campaign.world_state.protag_dying_turns} 回合），需急救/治疗将 HP 拉回 >0。\n"
+            )
+
         return (
             f"【剧本标题】《{campaign.title}》（第 {campaign.turn_count + 1} 回合｜"
             f"当前队伍 {total_party}/{campaign.max_players} 人）\n"
             f"【守秘人隐藏大纲（严禁直接向玩家剧透，仅用于保持主线连贯）】\n"
             f"{json.dumps(campaign.scenario_secret, ensure_ascii=False)}\n"
             f"{difficulty_note}"
+            f"{combat_block}"
+            f"{dying_block}"
             f"\n【主角当前角色卡】\n{_format_character_snapshot(character)}\n\n"
             f"【当前随行群友队友（未发言时请作为活人感 NPC 自然互动，并追踪其独立状态）】\n"
             f"{_format_companions_snapshot(companions)}\n"

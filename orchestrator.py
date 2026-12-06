@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .card_renderer import CharacterCardRenderer
-from .dice import format_dice_broadcast, perform_check
+from .dice import (
+    format_combat_panel,
+    format_dice_broadcast,
+    initialize_combat_state,
+    perform_check,
+    resolve_combat_round,
+    sync_combat_initiative,
+)
 from .image_gen import (
     ImageBackend,
     build_portrait_prompt,
@@ -2619,6 +2626,10 @@ class TrpgOrchestrator:
         team_lines: list[str] = []
         if char:
             team_lines.append("👑 主角：" + self._format_short_member_bar(char))
+        if campaign.world_state.protag_dying_turns > 0:
+            team_lines.append(
+                f"🚨 濒死抢救倒计时：主角仅剩 {campaign.world_state.protag_dying_turns} 回合抢救窗口，请尽快急救/治疗！"
+            )
         party_members = await self._storage.list_party_members(
             group_umo,
             campaign_id=int(campaign.id or 0),
@@ -2646,6 +2657,13 @@ class TrpgOrchestrator:
             )
         if team_lines:
             segments.append(ForwardSegment(sender="📊 小队当前状态", text="\n".join(team_lines)))
+        if campaign.world_state.combat and campaign.world_state.combat.active:
+            segments.append(
+                ForwardSegment(
+                    sender=f"⚔️ 战斗态势 · 第 {max(1, campaign.world_state.combat.round_no)} 轮",
+                    text=format_combat_panel(campaign.world_state.combat),
+                )
+            )
         if campaign.world_state.clues:
             segments.append(
                 ForwardSegment(
@@ -2814,6 +2832,10 @@ class TrpgOrchestrator:
             f"🗺️ 地点：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）",
             f"👑 主角：{self._format_short_member_bar(char)}",
         ]
+        if campaign.world_state.protag_dying_turns > 0:
+            situation_lines.append(
+                f"🚨 濒死抢救警报：主角仅剩 {campaign.world_state.protag_dying_turns} 回合抢救窗口！"
+            )
         if party_members:
             member_desc = "；".join(
                 f"{m.character.name}({'候补合流中' if m.status == PartyMemberStatus.PENDING_JOIN else '申请离队中' if m.status == PartyMemberStatus.PENDING_LEAVE else f'HP {m.character.hp}/{m.character.hp_max}'})"
@@ -2822,6 +2844,8 @@ class TrpgOrchestrator:
             )
             if member_desc:
                 situation_lines.append(f"🛡️ 随行队友：{member_desc}")
+        if campaign.world_state.combat and campaign.world_state.combat.active:
+            situation_lines.append("\n" + format_combat_panel(campaign.world_state.combat))
 
         if campaign.world_state.clues:
             clues_block = "\n".join(f"• {c}" for c in campaign.world_state.clues[-8:])
@@ -3323,7 +3347,10 @@ class TrpgOrchestrator:
                         )
                     )
 
-                # 2. DM 阶段 1：判断是否需要检定（支持指定队友主检定与队友协助）
+                # 2. DM 阶段 1：判断是否需要检定 / 展开或推进半战术先攻战斗轮
+                was_protag_dying = (
+                    character.hp <= 0 or campaign.world_state.protag_dying_turns > 0
+                )
                 adj = await self._llm.dm_adjudicate_action(
                     umo=group_umo,
                     character=character,
@@ -3337,7 +3364,68 @@ class TrpgOrchestrator:
 
                 check_req: CheckRequest | None = None
                 dice_res: DiceResult | None = None
-                if adj.need_check and adj.check_request is not None:
+                combat_changes: list[str] = []
+                combat_ended_notice = ""
+
+                # 若 DM 在阶段 1 宣布遇敌（如玩家先手开打），立刻初始化结构化战斗并掷全员先攻
+                if (
+                    adj.start_combat
+                    and (campaign.world_state.combat is None or not campaign.world_state.combat.active)
+                ):
+                    new_combat = initialize_combat_state(
+                        adj.start_combat,
+                        rule_system=campaign.rule_system,
+                        character=character,
+                        companions=active_companions,
+                    )
+                    if new_combat is not None:
+                        campaign.world_state.combat = new_combat
+                        combat_changes.append("⚔️ 遭遇战斗！已掷出全员先攻顺位")
+
+                in_active_combat = bool(
+                    campaign.world_state.combat is not None and campaign.world_state.combat.active
+                )
+
+                if adj.need_check and in_active_combat:
+                    assert campaign.world_state.combat is not None
+                    combat_outcome = resolve_combat_round(
+                        rule_system=campaign.rule_system,
+                        combat=campaign.world_state.combat,
+                        character=character,
+                        companions=active_companions,
+                        planned_actions=adj.combat_actions,
+                    )
+                    dice_res = combat_outcome.primary_dice_result
+                    combat_changes.extend(combat_outcome.changes)
+                    turn_segments.append(
+                        ForwardSegment(
+                            sender=f"⚔️ 先攻结算 · 第 {combat_outcome.round_no} 战斗轮",
+                            text=combat_outcome.build_broadcast_text(campaign.world_state.combat),
+                        )
+                    )
+                    resolved = await self._llm.dm_resolve_checked_action(
+                        umo=group_umo,
+                        character=character,
+                        campaign=campaign,
+                        bot_action=bot_decision,
+                        dice_result=dice_res,
+                        recent_turns=recent_turns,
+                        companions=active_companions,
+                        pending_join=pending_join_chars,
+                        pending_leave=pending_leave_chars,
+                        combat_summary=combat_outcome.build_prompt_summary(
+                            campaign.world_state.combat
+                        ),
+                    )
+                    dm_narration = resolved.narration
+                    state_patch = resolved.state_patch
+                    if combat_outcome.all_enemies_defeated:
+                        campaign.world_state.combat.active = False
+                        combat_ended_notice = "🏆 战斗胜利！全部敌方目标已被击倒，退出战斗轮。"
+                    elif combat_outcome.escaped:
+                        campaign.world_state.combat.active = False
+                        combat_ended_notice = "🏃 撤退成功！小队顺利脱离战局。"
+                elif adj.need_check and adj.check_request is not None:
                     check_req = adj.check_request
                     actor_char = character
                     if check_req.actor_name:
@@ -3382,18 +3470,49 @@ class TrpgOrchestrator:
                 else:
                     dm_narration = adj.narration
                     state_patch = adj.state_patch or StatePatch()
+                    if adj.end_combat and campaign.world_state.combat is not None:
+                        campaign.world_state.combat.active = False
+                        combat_ended_notice = "🏳️ 战局平息，已退出战斗轮。"
 
                 # 4. 权威状态校验与更新（主角 + 全体随行队友）
                 previous_location = campaign.world_state.scene_location
                 companions_for_patch = [*active_companions, *pending_join_chars]
-                changes = apply_state_patch(
+                patch_changes = apply_state_patch(
                     character,
                     campaign.world_state,
                     state_patch,
                     companions=companions_for_patch,
                 )
+                changes = [*combat_changes, *patch_changes]
                 campaign.world_state.current_narration = dm_narration
                 campaign.turn_count += 1
+
+                # 若 DM 在阶段 2 叙事末尾宣布新遇敌，立即展开结构化战斗与先攻面板
+                if (
+                    state_patch.start_combat
+                    and (campaign.world_state.combat is None or not campaign.world_state.combat.active)
+                ):
+                    new_combat = initialize_combat_state(
+                        state_patch.start_combat,
+                        rule_system=campaign.rule_system,
+                        character=character,
+                        companions=companions_for_patch,
+                    )
+                    if new_combat is not None:
+                        campaign.world_state.combat = new_combat
+                        changes.append("⚔️ 遭遇战斗！已掷出全员先攻顺位")
+
+                # 若因环境补丁导致敌人全灭，自动结束战斗
+                if (
+                    campaign.world_state.combat is not None
+                    and campaign.world_state.combat.active
+                    and not campaign.world_state.combat.alive_enemies
+                ):
+                    campaign.world_state.combat.active = False
+                    if not combat_ended_notice:
+                        combat_ended_notice = "🏆 战斗胜利！全部敌方目标已被击倒，退出战斗轮。"
+                if combat_ended_notice:
+                    changes.append(combat_ended_notice)
 
                 # 落地本回合的剧情合流转正与体面离队
                 joined_names: list[str] = []
@@ -3420,12 +3539,59 @@ class TrpgOrchestrator:
                     if m.status == PartyMemberStatus.ACTIVE and m.character is not None
                 ]
 
-                # 判断是否自然结团或主角阵亡/失智
+                # 若战斗仍在进行且有新队友合流，同步补掷新成员先攻
+                if (
+                    campaign.world_state.combat is not None
+                    and campaign.world_state.combat.active
+                    and joined_names
+                ):
+                    sync_combat_initiative(
+                        campaign.world_state.combat,
+                        rule_system=campaign.rule_system,
+                        character=character,
+                        companions=next_active_companions,
+                    )
+
+                # 判断是否自然结团、主角濒死 2 回合抢救窗口或全队团灭
                 ended = bool(state_patch.campaign_ended)
-                if character.hp <= 0:
-                    character.status = CharacterStatus.DEAD
-                    ended = True
-                elif character.rule_system == RuleSystem.COC7_LITE and character.san <= 0:
+                if character.hp > 0:
+                    if was_protag_dying or campaign.world_state.protag_dying_turns > 0:
+                        campaign.world_state.protag_dying_turns = 0
+                        if "濒死" in character.conditions:
+                            character.conditions.remove("濒死")
+                        if not any("脱离濒死" in c for c in changes):
+                            changes.append(f"💚 {character.name} 被成功拉起，脱离濒死！")
+                else:
+                    if "濒死" not in character.conditions:
+                        character.conditions.append("濒死")
+                    has_living_companion = any(c.hp > 0 for c in next_active_companions)
+                    party_wiped = bool(next_active_companions) and not has_living_companion
+                    if party_wiped:
+                        character.status = CharacterStatus.DEAD
+                        campaign.world_state.protag_dying_turns = 0
+                        ended = True
+                        if not state_patch.ending_type:
+                            state_patch.ending_type = "小队全员濒死团灭"
+                        changes.append("💀 小队全员重伤倒地，冒险遗憾落幕……")
+                    elif not was_protag_dying:
+                        campaign.world_state.protag_dying_turns = 2
+                        changes.append(
+                            f"🚨 {character.name} 重伤濒死倒地！剩余 2 回合抢救窗口（快急救/治疗/灌药）"
+                        )
+                    else:
+                        remaining = max(0, campaign.world_state.protag_dying_turns - 1)
+                        campaign.world_state.protag_dying_turns = remaining
+                        if remaining <= 0:
+                            character.status = CharacterStatus.DEAD
+                            ended = True
+                            if not state_patch.ending_type:
+                                state_patch.ending_type = "主角重伤不治阵亡"
+                            changes.append(f"💀 {character.name} 抢救超时，重伤不治阵亡……")
+                        else:
+                            changes.append(
+                                f"🚨 {character.name} 仍在濒死状态！仅剩 {remaining} 回合抢救机会！"
+                            )
+                if not ended and character.rule_system == RuleSystem.COC7_LITE and character.san <= 0:
                     ended = True
 
                 # 关键节点三层审批（先审批再更新 visited_locations）
@@ -3656,6 +3822,10 @@ class TrpgOrchestrator:
         if changes:
             status_lines.append("📊 本回合变动：" + " ｜ ".join(changes))
         status_lines.append("👑 " + self._format_short_member_bar(character))
+        if ws.protag_dying_turns > 0 and not ended:
+            status_lines.append(
+                f"🚨 【濒死抢救警报】{character.name} 重伤倒地！剩余 {ws.protag_dying_turns} 回合抢救窗口，快发 `/w` 急救/治疗/灌药！"
+            )
         if companions:
             for comp in companions:
                 status_lines.append("🤝 " + self._format_short_member_bar(comp))
@@ -3665,6 +3835,13 @@ class TrpgOrchestrator:
         segments.append(
             ForwardSegment(sender="📊 小队状态面板", text="\n".join(status_lines))
         )
+        if ws.combat and ws.combat.active and not ended:
+            segments.append(
+                ForwardSegment(
+                    sender=f"⚔️ 战斗态势 · 第 {max(1, ws.combat.round_no)} 轮",
+                    text=format_combat_panel(ws.combat),
+                )
+            )
 
         if ended:
             return ReplyPayload(segments=segments)

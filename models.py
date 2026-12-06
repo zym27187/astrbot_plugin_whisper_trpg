@@ -283,6 +283,8 @@ class CheckRequest:
     reason: str = ""
     actor_name: str = ""
     assist_by: str = ""
+    damage_expr: str = ""
+    target_name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -295,6 +297,8 @@ class CheckRequest:
             "reason": self.reason,
             "actor_name": self.actor_name,
             "assist_by": self.assist_by,
+            "damage_expr": self.damage_expr,
+            "target_name": self.target_name,
         }
 
     @classmethod
@@ -310,6 +314,221 @@ class CheckRequest:
             reason=str(data.get("reason", "")),
             actor_name=str(data.get("actor_name", "")).strip(),
             assist_by=str(data.get("assist_by", "")).strip(),
+            damage_expr=str(data.get("damage_expr", "")).strip(),
+            target_name=str(data.get("target_name", "")).strip(),
+        )
+
+
+@dataclass
+class CombatEnemy:
+    """半战术战斗中的单个敌方单位结构化状态。"""
+
+    name: str
+    hp: int
+    hp_max: int
+    ac: int = 12
+    attack_bonus: int = 3
+    damage_expr: str = "1d6"
+    initiative: int = 10
+    conditions: list[str] = field(default_factory=list)
+    intent: str = ""
+
+    @property
+    def is_alive(self) -> bool:
+        """是否仍具战斗力。"""
+        return self.hp > 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "name": self.name,
+            "hp": self.hp,
+            "hp_max": self.hp_max,
+            "ac": self.ac,
+            "attack_bonus": self.attack_bonus,
+            "damage_expr": self.damage_expr,
+            "initiative": self.initiative,
+            "conditions": list(self.conditions),
+            "intent": self.intent,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CombatEnemy:
+        """从字典安全构造敌方单位，自动夹紧合理数值范围。"""
+
+        def _int_val(raw: Any, default: int) -> int:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return default
+
+        hp_max = max(3, min(120, _int_val(data.get("hp_max", data.get("hp", 12)), 12)))
+        hp = max(0, min(hp_max, _int_val(data.get("hp", hp_max), hp_max)))
+        ac = max(6, min(22, _int_val(data.get("ac", 12), 12)))
+        atk = max(-2, min(85, _int_val(data.get("attack_bonus", 3), 3)))
+        init_val = _int_val(data.get("initiative", 0), 0)
+        cond_raw = data.get("conditions")
+        conditions = (
+            [str(x).strip()[:20] for x in cond_raw if str(x).strip()][:6]
+            if isinstance(cond_raw, list)
+            else []
+        )
+        return cls(
+            name=str(data.get("name", "未知敌人")).strip()[:24] or "未知敌人",
+            hp=hp,
+            hp_max=hp_max,
+            ac=ac,
+            attack_bonus=atk,
+            damage_expr=str(data.get("damage_expr", "1d6")).strip()[:16] or "1d6",
+            initiative=init_val,
+            conditions=conditions,
+            intent=str(data.get("intent", "")).strip()[:40],
+        )
+
+
+@dataclass
+class CombatActionSpec:
+    """DM 规划的单个战斗行动规格（按先攻顺位由引擎权威掷骰结算）。"""
+
+    actor_name: str
+    side: str = "ally"  # "ally" | "enemy"
+    action_type: str = "attack"  # "attack" | "heal" | "defend" | "check" | "escape"
+    target_name: str = ""
+    skill_or_stat: str = ""
+    difficulty: str = "regular"
+    dc: int | None = None
+    modifier: int = 0
+    bonus_penalty: int = 0
+    assist_by: str = ""
+    damage_expr: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "actor_name": self.actor_name,
+            "side": self.side,
+            "action_type": self.action_type,
+            "target_name": self.target_name,
+            "skill_or_stat": self.skill_or_stat,
+            "difficulty": self.difficulty,
+            "dc": self.dc,
+            "modifier": self.modifier,
+            "bonus_penalty": self.bonus_penalty,
+            "assist_by": self.assist_by,
+            "damage_expr": self.damage_expr,
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CombatActionSpec:
+        """从字典安全构造战斗行动规格。"""
+
+        def _int_val(raw: Any, default: int = 0) -> int:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return default
+
+        dc_raw = data.get("dc")
+        dc_val = _int_val(dc_raw, 0) if dc_raw is not None and str(dc_raw).strip() != "" else None
+        raw_side = str(data.get("side", "ally")).strip().lower()
+        side = "enemy" if raw_side in ("enemy", "foe", "敌方", "敌人") else "ally"
+        raw_type = str(data.get("action_type", "attack")).strip().lower()
+        type_map = {
+            "attack": "attack",
+            "攻击": "attack",
+            "施法": "attack",
+            "heal": "heal",
+            "治疗": "heal",
+            "急救": "heal",
+            "抢救": "heal",
+            "defend": "defend",
+            "防御": "defend",
+            "掩护": "defend",
+            "escape": "escape",
+            "撤退": "escape",
+            "逃跑": "escape",
+            "check": "check",
+            "检定": "check",
+        }
+        action_type = type_map.get(raw_type, "attack")
+        return cls(
+            actor_name=str(data.get("actor_name", "")).strip()[:24],
+            side=side,
+            action_type=action_type,
+            target_name=str(data.get("target_name", "")).strip()[:24],
+            skill_or_stat=str(data.get("skill_or_stat", "")).strip()[:24],
+            difficulty=str(data.get("difficulty", "regular")).strip() or "regular",
+            dc=dc_val,
+            modifier=_int_val(data.get("modifier", 0)),
+            bonus_penalty=_int_val(data.get("bonus_penalty", 0)),
+            assist_by=str(data.get("assist_by", "")).strip()[:24],
+            damage_expr=str(data.get("damage_expr", "")).strip()[:16],
+            reason=str(data.get("reason", "")).strip()[:60],
+        )
+
+
+@dataclass
+class CombatState:
+    """持久化于 WorldState 的半战术先攻战斗状态。"""
+
+    active: bool = False
+    round_no: int = 0
+    summary: str = ""
+    enemies: list[CombatEnemy] = field(default_factory=list)
+    initiative_order: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def alive_enemies(self) -> list[CombatEnemy]:
+        """当前仍存活的敌人列表。"""
+        return [e for e in self.enemies if e.is_alive]
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为字典。"""
+        return {
+            "active": self.active,
+            "round_no": self.round_no,
+            "summary": self.summary,
+            "enemies": [e.to_dict() for e in self.enemies],
+            "initiative_order": [dict(entry) for entry in self.initiative_order],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> CombatState | None:
+        """从字典反序列化战斗状态；无效或空字典返回 None。"""
+        if not isinstance(data, dict):
+            return None
+        raw_enemies = data.get("enemies")
+        enemies = (
+            [CombatEnemy.from_dict(item) for item in raw_enemies if isinstance(item, dict)]
+            if isinstance(raw_enemies, list)
+            else []
+        )
+        raw_order = data.get("initiative_order")
+        order = (
+            [
+                {
+                    "name": str(item.get("name", "")).strip(),
+                    "side": "enemy" if str(item.get("side", "ally")) == "enemy" else "ally",
+                    "initiative": int(item.get("initiative", 0)),
+                }
+                for item in raw_order
+                if isinstance(item, dict) and str(item.get("name", "")).strip()
+            ]
+            if isinstance(raw_order, list)
+            else []
+        )
+        try:
+            round_no = max(0, int(data.get("round_no", 0)))
+        except (TypeError, ValueError):
+            round_no = 0
+        return cls(
+            active=bool(data.get("active", False)),
+            round_no=round_no,
+            summary=str(data.get("summary", "")).strip()[:120],
+            enemies=enemies,
+            initiative_order=order,
         )
 
 
@@ -376,6 +595,9 @@ class StatePatch:
     cg_prompt_hint: str = ""
     campaign_ended: bool = False
     ending_type: str = ""
+    start_combat: dict[str, Any] | None = None
+    end_combat: bool = False
+    enemy_hp_deltas: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -398,6 +620,9 @@ class StatePatch:
             "cg_prompt_hint": self.cg_prompt_hint,
             "campaign_ended": self.campaign_ended,
             "ending_type": self.ending_type,
+            "start_combat": dict(self.start_combat) if isinstance(self.start_combat, dict) else None,
+            "end_combat": self.end_combat,
+            "enemy_hp_deltas": dict(self.enemy_hp_deltas),
         }
 
     @classmethod
@@ -433,6 +658,18 @@ class StatePatch:
             if isinstance(comp_raw, dict)
             else {}
         )
+        enemy_delta_raw = data.get("enemy_hp_deltas")
+        enemy_hp_deltas = (
+            {
+                str(k).strip(): _safe_int(v)
+                for k, v in enemy_delta_raw.items()
+                if str(k).strip()
+            }
+            if isinstance(enemy_delta_raw, dict)
+            else {}
+        )
+        start_combat_raw = data.get("start_combat")
+        start_combat = dict(start_combat_raw) if isinstance(start_combat_raw, dict) else None
         return cls(
             hp_delta=_safe_int(data.get("hp_delta", 0)),
             san_delta=_safe_int(data.get("san_delta", 0)),
@@ -458,6 +695,9 @@ class StatePatch:
             cg_prompt_hint=str(data.get("cg_prompt_hint", "")).strip()[:160],
             campaign_ended=bool(data.get("campaign_ended", False)),
             ending_type=str(data.get("ending_type", "")).strip(),
+            start_combat=start_combat,
+            end_combat=bool(data.get("end_combat", False)),
+            enemy_hp_deltas=enemy_hp_deltas,
         )
 
 
@@ -476,6 +716,8 @@ class WorldState:
     visited_locations: list[str] = field(default_factory=list)
     auto_cg_count: int = 0
     last_cg_turn: int = -99
+    combat: CombatState | None = None
+    protag_dying_turns: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -491,6 +733,8 @@ class WorldState:
             "visited_locations": list(self.visited_locations),
             "auto_cg_count": self.auto_cg_count,
             "last_cg_turn": self.last_cg_turn,
+            "combat": self.combat.to_dict() if self.combat is not None else None,
+            "protag_dying_turns": self.protag_dying_turns,
         }
 
     @classmethod
@@ -510,6 +754,8 @@ class WorldState:
             visited_locations=[str(x) for x in list(data.get("visited_locations", []))],
             auto_cg_count=int(data.get("auto_cg_count", 0)),
             last_cg_turn=int(data.get("last_cg_turn", -99)),
+            combat=CombatState.from_dict(data.get("combat")),
+            protag_dying_turns=max(0, int(data.get("protag_dying_turns", 0))),
         )
 
 

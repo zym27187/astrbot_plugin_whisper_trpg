@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 from astrbot_plugin_whisper_trpg.card_renderer import CharacterCardRenderer
-from astrbot_plugin_whisper_trpg.dice import perform_check, roll_expression
+from astrbot_plugin_whisper_trpg.dice import (
+    format_combat_panel,
+    initialize_combat_state,
+    perform_check,
+    resolve_combat_round,
+    roll_expression,
+)
 from astrbot_plugin_whisper_trpg.image_gen import evaluate_key_moment
 from astrbot_plugin_whisper_trpg.llm_client import (
     AstrBotLlmBackend,
@@ -24,6 +30,7 @@ from astrbot_plugin_whisper_trpg.models import (
     CharacterStatus,
     CheckOutcome,
     CheckRequest,
+    CombatActionSpec,
     DiceResult,
     RuleSystem,
     StatePatch,
@@ -2102,5 +2109,369 @@ async def test_progress_brief_no_spoiler_cache_and_fallback(tmp_path: Path) -> N
         ended_brief = await orchestrator.get_progress_brief_payload(umo)
         assert ended_brief.segments and "上局回顾" in ended_brief.segments[0].sender
         assert "/trpg 战报" in ended_brief.segments[0].text
+    finally:
+        await orchestrator.shutdown()
+
+
+def test_combat_initiative_engine_kills_skip_counterattack_and_heals() -> None:
+    """验证先攻顺位击杀跳过反击、濒死抢救解除状态、防御姿态及敌人血条面板。"""
+    protag = generate_random_character("g_combat", RuleSystem.DND5E_LITE, name_hint="沈知遥")
+    protag.hp = 0
+    protag.conditions = ["濒死"]
+
+    healer = generate_random_character("g_combat", RuleSystem.DND5E_LITE, name_hint="林野")
+    healer.skills["医药"] = 20  # 确保急救必中
+    healer.skills["力量"] = 20
+
+    striker = generate_random_character("g_combat", RuleSystem.DND5E_LITE, name_hint="铁砧")
+    striker.skills["力量"] = 20  # 确保高先攻必中
+
+    combat = initialize_combat_state(
+        {
+            "summary": "石桥遭遇双狼",
+            "enemies": [
+                {"name": "冰狼", "hp": 5, "ac": 6, "attack_bonus": 4, "damage_expr": "1d6", "intent": "扑咬"},
+                {"name": "冰狼", "hp": 14, "ac": 12, "attack_bonus": 3, "damage_expr": "1d4", "intent": "绕后"},
+            ],
+        },
+        rule_system=RuleSystem.DND5E_LITE,
+        character=protag,
+        companions=[healer, striker],
+    )
+    assert combat is not None
+    # 同名敌人自动区分
+    assert [e.name for e in combat.enemies] == ["冰狼", "冰狼B"]
+
+    # 强制安排确定性先攻顺序：铁砧(25) -> 林野(22) -> 冰狼(18) -> 沈知遥(15) -> 冰狼B(5)
+    combat.initiative_order = [
+        {"name": "铁砧", "side": "ally", "initiative": 25},
+        {"name": "林野", "side": "ally", "initiative": 22},
+        {"name": "冰狼", "side": "enemy", "initiative": 18},
+        {"name": "沈知遥", "side": "ally", "initiative": 15},
+        {"name": "冰狼B", "side": "enemy", "initiative": 5},
+    ]
+
+    outcome = resolve_combat_round(
+        rule_system=RuleSystem.DND5E_LITE,
+        combat=combat,
+        character=protag,
+        companions=[healer, striker],
+        planned_actions=[
+            CombatActionSpec(
+                actor_name="铁砧",
+                side="ally",
+                action_type="attack",
+                target_name="冰狼",
+                skill_or_stat="力量",
+                dc=5,
+                damage_expr="3d6+5",
+                reason="重锤先手砸向冰狼",
+            ),
+            CombatActionSpec(
+                actor_name="林野",
+                side="ally",
+                action_type="heal",
+                target_name="沈知遥",
+                skill_or_stat="医药",
+                dc=5,
+                damage_expr="2d4+2",
+                reason="急救包扎濒死主角",
+            ),
+            CombatActionSpec(
+                actor_name="沈知遥",
+                side="ally",
+                action_type="defend",
+                reason="刚起身立刻举盾稳住阵脚",
+            ),
+        ],
+    )
+    joined_log = "\n".join(outcome.log_lines)
+    # 铁砧先手必杀冰狼，冰狼顺位应直接跳过不反击
+    assert combat.enemies[0].hp == 0
+    assert "冰狼 已被先手击倒，无法行动" in joined_log
+    # 林野先手把濒死主角拉起，解除濒死并让主角随后顺位可执行防御
+    assert protag.hp > 0
+    assert "濒死" not in protag.conditions
+    assert "脱离濒死" in joined_log
+    assert "沈知遥 采取防御掩护姿态" in joined_log
+
+    panel = format_combat_panel(combat)
+    assert "战斗态势 · 第 1 轮" in panel
+    assert "☠️ 冰狼：已击倒" in panel
+    assert "👹 冰狼B" in panel
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_semi_tactical_combat_flow_and_rollback(tmp_path: Path) -> None:
+    """端到端测试：遇敌展开先攻血条面板 -> 多角色先攻结算清场退出战斗 -> 回溯恢复战斗快照。"""
+    storage = TrpgStorage(tmp_path / "combat_flow.db")
+    backend = FakeLlmBackend(
+        [
+            # u1 随机队友卡
+            json.dumps(
+                {
+                    "name": "林野",
+                    "occupation": "游侠",
+                    "appearance": "持弓游侠。",
+                    "personality": "冷静果断",
+                    "background": "寒林猎手。",
+                    "traits": ["精准射击"],
+                    "flaws": ["轻微洁癖"],
+                    "inventory": ["长弓"],
+                },
+                ensure_ascii=False,
+            ),
+            # 第 1 回合：直接结算并触发遇敌 start_combat
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "林间骤然扑出一头霜牙冰狼，堵住了去路！",
+                    "state_patch": {
+                        "scene_title": "冰雾林道",
+                        "scene_location": "镇北冰雾小道",
+                        "start_combat": {
+                            "summary": "林道遭遇霜牙冰狼",
+                            "enemies": [
+                                {
+                                    "name": "霜牙冰狼",
+                                    "hp": 6,
+                                    "ac": 5,
+                                    "attack_bonus": 2,
+                                    "damage_expr": "1d4",
+                                    "intent": "扑咬前排",
+                                }
+                            ],
+                        },
+                        "suggested_actions": ["正面迎战", "游侠远程集火", "举盾防御"],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # 第 2 回合 DM 阶段 1：战斗模式返回多角色 combat_actions
+            json.dumps(
+                {
+                    "need_check": True,
+                    "combat_actions": [
+                        {
+                            "actor_name": "林野",
+                            "side": "ally",
+                            "action_type": "attack",
+                            "target_name": "霜牙冰狼",
+                            "skill_or_stat": "力量",
+                            "dc": 5,
+                            "modifier": 20,
+                            "damage_expr": "3d6+6",
+                            "reason": "精准箭矢直击要害",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            # 第 2 回合 DM 阶段 2：基于引擎先攻战果演绎清场
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "林野的箭矢精准贯穿霜牙冰狼咽喉，恶狼哀嚎倒地，林道重归寂静。",
+                    "state_patch": {
+                        "suggested_actions": ["搜查狼尸", "继续前行", "原地休整"],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            whisper_collect_seconds=60,
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:77804"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        await orchestrator.select_scenario(umo, "星夜庭")
+        await orchestrator.create_random_character(umo)
+        await orchestrator.confirm_character(umo)
+        await orchestrator.create_user_random_character(umo, "u1", "玩家一")
+        await orchestrator.join_party(umo, "u1", "玩家一")
+        await orchestrator.start_campaign(umo)
+
+        # 第 1 回合遇敌
+        await orchestrator.submit_whisper(umo, "u1", "玩家一", "我们往镇北小道走")
+        await orchestrator.resolve_turn(umo)
+
+        camp_r1 = await storage.get_active_campaign(umo)
+        assert camp_r1 is not None
+        assert camp_r1.world_state.combat is not None
+        assert camp_r1.world_state.combat.active is True
+        assert camp_r1.world_state.combat.enemies[0].name == "霜牙冰狼"
+        # 状态面板与推送消息均展示战斗态势
+        status_r1 = await orchestrator.get_status_payload(umo)
+        assert any("战斗态势" in seg.sender for seg in status_r1.segments)
+        assert any("战斗态势" in seg.sender for seg in messenger.sent[-1][1].segments)
+
+        # 第 2 回合半战术先攻结算并清场
+        await orchestrator.submit_whisper(umo, "u1", "玩家一", "我一箭射杀冰狼！")
+        await orchestrator.resolve_turn(umo)
+
+        camp_r2 = await storage.get_active_campaign(umo)
+        assert camp_r2 is not None
+        assert camp_r2.world_state.combat is not None
+        assert camp_r2.world_state.combat.active is False
+        assert camp_r2.world_state.combat.enemies[0].hp == 0
+        r2_senders = [seg.sender for seg in messenger.sent[-1][1].segments]
+        assert any("先攻结算 · 第 1 战斗轮" in s for s in r2_senders)
+        r2_all_text = "\n".join(seg.text for seg in messenger.sent[-1][1].segments)
+        assert "战斗胜利" in r2_all_text
+
+        # 回溯后，战斗状态与敌人满血应完整恢复
+        await orchestrator.rollback_last_turn(umo)
+        camp_rb = await storage.get_active_campaign(umo)
+        assert camp_rb is not None
+        assert camp_rb.world_state.combat is not None
+        assert camp_rb.world_state.combat.active is True
+        assert camp_rb.world_state.combat.enemies[0].hp == 6
+    finally:
+        await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_protagonist_dying_two_turn_rescue_and_timeout_death(tmp_path: Path) -> None:
+    """验证主角 HP 归零后享有 2 回合濒死抢救窗口：及时救回继续，超时 2 回合则正式阵亡结团。"""
+    storage = TrpgStorage(tmp_path / "dying.db")
+    backend = FakeLlmBackend(
+        [
+            # R1: 主角被重击打成 0 血 -> 进入濒死（剩 2 回合）
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "落石重重砸中你的胸口，你眼前一黑重重倒地！",
+                    "state_patch": {"hp_delta": -10, "suggested_actions": ["呼救", "摸药瓶", "硬撑"]},
+                },
+                ensure_ascii=False,
+            ),
+            # R2: 仍未回血 -> 濒死倒计时 2 -> 1（仍不结团）
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你试图伸手够药瓶却一阵晕眩，失血仍在继续！",
+                    "state_patch": {"hp_delta": 0, "suggested_actions": ["赶紧灌药", "呼救", "祈祷"]},
+                },
+                ensure_ascii=False,
+            ),
+            # R3: 灌药回血 -> 脱离濒死，倒计时清零！
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你在最后关头拧开治疗药水一口灌下，剧痛迅速退去！",
+                    "state_patch": {"hp_delta": 5, "suggested_actions": ["起身警戒", "包扎伤口", "前进"]},
+                },
+                ensure_ascii=False,
+            ),
+            # R4: 再次重伤归零 -> 再次开启 2 回合窗口
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "暗箭袭来，你再次重伤倒下！",
+                    "state_patch": {"hp_delta": -10, "suggested_actions": ["抢救", "止血", "呼救"]},
+                },
+                ensure_ascii=False,
+            ),
+            # R5: 未救回 -> 剩 1 回合
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "伤势恶化，呼吸微弱。",
+                    "state_patch": {"hp_delta": 0, "suggested_actions": ["最后抢救", "止血", "呼救"]},
+                },
+                ensure_ascii=False,
+            ),
+            # R6: 仍未救回 -> 倒计时归零，正式阵亡结团！
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "意识彻底沉入冰冷的黑暗……",
+                    "state_patch": {"hp_delta": 0},
+                },
+                ensure_ascii=False,
+            ),
+            # 终局战报
+            "悲壮的冒险落幕战报。",
+        ]
+    )
+    orchestrator = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            whisper_collect_seconds=60,
+            enable_card_image=False,
+        ),
+    )
+    await orchestrator.initialize()
+    umo = "aiocqhttp:GroupMessage:77805"
+    try:
+        await orchestrator.bind_group(umo, "admin")
+        await orchestrator.select_scenario(umo, "星夜庭")
+        await orchestrator.create_random_character(umo)
+        await orchestrator.confirm_character(umo)
+        await orchestrator.start_campaign(umo)
+
+        # 将主角当前血量调低至 4，便于单次 -10 落入濒死
+        camp0 = await storage.get_active_campaign(umo)
+        assert camp0 is not None
+        protag = await storage.get_character_by_id(camp0.character_id)
+        assert protag is not None
+        protag.hp = 4
+        await storage.save_character(protag)
+
+        # R1: 打成 0 血 -> 濒死窗口 = 2，不结团
+        await orchestrator.submit_whisper(umo, "u1", "群友", "往前走")
+        await orchestrator.resolve_turn(umo)
+        c1 = await storage.get_active_campaign(umo)
+        assert c1 is not None and c1.phase != CampaignPhase.ENDED
+        assert c1.world_state.protag_dying_turns == 2
+        p1 = await storage.get_character_by_id(c1.character_id)
+        assert p1 is not None and p1.hp == 0 and "濒死" in p1.conditions
+
+        # R2: 仍未回血 -> 濒死窗口 = 1，仍不结团
+        await orchestrator.submit_whisper(umo, "u1", "群友", "摸药瓶")
+        await orchestrator.resolve_turn(umo)
+        c2 = await storage.get_active_campaign(umo)
+        assert c2 is not None and c2.world_state.protag_dying_turns == 1
+
+        # R3: 回血 5 -> 成功拉起，解除濒死
+        await orchestrator.submit_whisper(umo, "u1", "群友", "喝药水")
+        await orchestrator.resolve_turn(umo)
+        c3 = await storage.get_active_campaign(umo)
+        assert c3 is not None and c3.world_state.protag_dying_turns == 0
+        p3 = await storage.get_character_by_id(c3.character_id)
+        assert p3 is not None and p3.hp == 5 and "濒死" not in p3.conditions
+
+        # R4 -> R5 -> R6: 再次濒死且 2 回合内未救回 -> 正式阵亡结团
+        for msg in ("走过走廊", "硬撑", "放弃挣扎"):
+            await orchestrator.submit_whisper(umo, "u1", "群友", msg)
+            await orchestrator.resolve_turn(umo)
+
+        assert await storage.get_active_campaign(umo) is None
+        latest = await storage.get_latest_campaign(umo)
+        assert latest is not None and latest.phase == CampaignPhase.ENDED
+        dead_p = await storage.get_character_by_id(latest.character_id)
+        assert dead_p is not None and dead_p.status == CharacterStatus.DEAD
     finally:
         await orchestrator.shutdown()
