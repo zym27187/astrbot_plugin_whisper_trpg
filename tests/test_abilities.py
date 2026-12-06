@@ -636,3 +636,136 @@ def test_occupation_stats_balance_custom_sanitization_and_buff_differentiation(
     )
     assert "≤40(闪避-15)" in coc_atk_detail
 
+
+def test_unknown_ability_cast_guardrails_in_whisper_and_combat(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证三层防口胡：/w 拦截不存在的技能、放行正常道具/线索法术/自然语言，以及战斗引擎硬限权。"""
+    from astrbot_plugin_whisper_trpg.core.abilities import detect_unknown_ability_cast
+
+    warrior = generate_random_character("g_guard", RuleSystem.DND5E_LITE, occupation_hint="战士")
+    warrior.inventory = ["长剑", "治疗药水 x2", "火把"]
+    clues = ["三层秘门习得法术《蕾娜菈的满月》"]
+
+    # 1) 显式假技能应被精准检出
+    assert detect_unknown_ability_cast(warrior, "用 终极火雨 轰死全场", clues=clues) == "终极火雨"
+    assert detect_unknown_ability_cast(warrior, "释放 群体复活", clues=clues) == "群体复活"
+    assert detect_unknown_ability_cast(warrior, "施放炽炎火球", clues=clues) == "炽炎火球"
+
+    # 2) 合法技能、背包道具、线索法术、基础技能及日常自然语言均不得误拦截
+    assert detect_unknown_ability_cast(warrior, "用 顺劈斩 扫过去", clues=clues) is None
+    assert detect_unknown_ability_cast(warrior, "用 治疗药水 回血", clues=clues) is None
+    assert detect_unknown_ability_cast(warrior, "释放 蕾娜菈的满月", clues=clues) is None
+    assert detect_unknown_ability_cast(warrior, "用 运动 翻过矮墙", clues=clues) is None
+    assert detect_unknown_ability_cast(warrior, "用力推开石门", clues=clues) is None
+    assert detect_unknown_ability_cast(warrior, "放下武器高举双手", clues=clues) is None
+
+    # 3) 端到端 `/w` 前置拦截假技能，并返回当前可用技能清单
+    async def _run() -> None:
+        storage = TrpgStorage(tmp_path / "unknown_ab.db")
+        plugin_root = Path(__file__).resolve().parent.parent
+        scenarios = ScenarioRepository(
+            builtin_dir=plugin_root / "scenarios",
+            user_dir=tmp_path / "user_scenarios",
+        )
+        renderer = CharacterCardRenderer(output_dir=tmp_path / "renders")
+        messenger = FakeMessenger()
+        orch = TrpgOrchestrator(
+            storage=storage,
+            llm_service=TrpgLlmService(FakeLlmBackend([])),
+            scenarios=scenarios,
+            renderer=renderer,
+            messenger=messenger,
+            config=OrchestratorConfig(
+                pov_mode="dm_only",
+                adapt_persona_to_scenario=False,
+                idle_auto_advance_seconds=0,
+                enable_card_image=False,
+            ),
+        )
+        await orch.initialize()
+        umo = "group:unknown_skill_guard"
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "星夜庭")
+        await orch.create_random_character(umo, occupation_hint="战士")
+        await orch.confirm_character(umo)
+        await orch.start_campaign(umo)
+
+        blocked = await orch.submit_whisper(umo, "u1", "玩家A", "用 终极陨石风暴 砸全场")
+        assert blocked is not None
+        assert "并未习得技能【终极陨石风暴】" in blocked.text
+        assert "顺劈斩" in blocked.text
+
+        # 日常自然语言不误拦
+        normal = await orch.submit_whisper(umo, "u1", "玩家A", "用力推开酒馆木门")
+        assert normal is not None and "并未习得" not in normal.text
+        await orch.shutdown()
+
+    asyncio.run(_run())
+
+    # 4) 战斗引擎硬限权：假 ability_name / 假消耗品 / 无技能白嫖 AOE 与 Buff 均被降级拦截
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: 15 if sides == 20 else 3)
+    warrior.name = "铁壁"
+    warrior.hp = warrior.hp_max = 18
+    warrior.mp = warrior.mp_max = 6
+    warrior.conditions = []
+    combat = initialize_combat_state(
+        {
+            "summary": "防越权校准",
+            "enemies": [
+                {"name": "哥布林甲", "hp": 20, "ac": 10, "attack_bonus": 2, "damage_expr": "1d4"},
+                {"name": "哥布林乙", "hp": 20, "ac": 10, "attack_bonus": 2, "damage_expr": "1d4"},
+            ],
+        },
+        rule_system=RuleSystem.DND5E_LITE,
+        character=warrior,
+    )
+    assert combat is not None
+    combat.initiative_order = [
+        {"name": "铁壁", "side": "ally", "initiative": 25},
+        {"name": "哥布林甲", "side": "enemy", "initiative": 5},
+        {"name": "哥布林乙", "side": "enemy", "initiative": 4},
+    ]
+    # 4a) 假 ability_name + 超模 AOE + 硬控眩晕 -> 降级为常规单体普攻（只伤甲、乙满血、无眩晕）
+    r_fake = resolve_combat_round(
+        rule_system=RuleSystem.DND5E_LITE,
+        combat=combat,
+        character=warrior,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(
+                actor_name="铁壁",
+                side="ally",
+                action_type="aoe",
+                ability_name="终极陨石风暴",
+                damage_expr="6d20+10",
+                apply_condition="眩晕",
+                reason="召唤陨石砸全场",
+            )
+        ],
+    )
+    assert any("未习得技能【终极陨石风暴】" in line for line in r_fake.log_lines)
+    assert combat.enemies[0].hp == 15  # 常规默认 1d6+2 (3+2=5)
+    assert combat.enemies[1].hp == 20  # 乙未受 AOE 伤害
+    assert "眩晕" not in combat.enemies[0].conditions
+
+    # 4b) 无主动技 + 伪造不存在的消耗品强塞 Buff -> 降级为普通战术试探，不获得增益
+    r_buff = resolve_combat_round(
+        rule_system=RuleSystem.DND5E_LITE,
+        combat=combat,
+        character=warrior,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(
+                actor_name="铁壁",
+                side="ally",
+                action_type="buff",
+                consume_item="核弹卷轴",
+                apply_condition="加速",
+                reason="白嫖神级加速",
+            )
+        ],
+    )
+    assert any("转为常规战术试探" in line for line in r_buff.log_lines)
+    assert "加速" not in warrior.conditions
+

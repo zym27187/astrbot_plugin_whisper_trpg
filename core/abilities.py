@@ -1470,7 +1470,62 @@ def find_character_ability(
 
 
 _EXPLICIT_CAST_RE = re.compile(
-    r"^(?:用|使用|释放|发动|施放|放|技能|招式)\s*[:：]?\s*([^\s，,。！!]+)(.*)$"
+    r"^(?:用|使用|释放|发动|施放|放|技能|招式|法术)\s*[:：]?\s*([^\s，,。！!？?]+)(.*)$"
+)
+# 强施法动词（有无空格都明确指向施放技能/法术）
+_STRICT_SKILL_CAST_RE = re.compile(
+    r"^(?:释放|施放|发动|技能|招式|法术)\s*[:：]?\s*([^\s，,。！!？?]+)"
+)
+# 泛用动词仅在带空格或冒号时视为显式点名技能（避免误杀“用力推门”“放下武器”等日常中文表达）
+_DELIMITED_USE_CAST_RE = re.compile(
+    r"^(?:用|使用|放)(?:\s+|[:：]\s*)([^\s，,。！!？?]+)"
+)
+_GENERIC_ACTION_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "攻击",
+        "平砍",
+        "普攻",
+        "普通攻击",
+        "防御",
+        "格挡",
+        "闪避",
+        "撤退",
+        "逃跑",
+        "急救",
+        "包扎",
+        "治疗",
+        "观察",
+        "搜索",
+        "调查",
+        "力量",
+        "敏捷",
+        "体质",
+        "智力",
+        "感知",
+        "魅力",
+        "意志",
+        "外貌",
+        "教育",
+        "体型",
+        "幸运",
+        "理智",
+        "体魄",
+        "机敏",
+        "洞察",
+        "口才",
+        "str",
+        "dex",
+        "con",
+        "int",
+        "wis",
+        "cha",
+        "pow",
+        "app",
+        "edu",
+        "siz",
+        "san",
+        "luck",
+    }
 )
 
 
@@ -1490,7 +1545,7 @@ def extract_ability_cast_from_text(
 
     match = _EXPLICIT_CAST_RE.match(cleaned)
     if match:
-        skill_token = match.group(1).strip("【】[]「」")
+        skill_token = match.group(1).strip("【】[]「」《》")
         rest = match.group(2).strip()
         ab = find_character_ability(character, skill_token, include_locked=True)
         if ab is not None:
@@ -1507,6 +1562,69 @@ def extract_ability_cast_from_text(
         if cand.name in cleaned:
             return cand, False, cleaned
     return None, False, cleaned
+
+
+def detect_unknown_ability_cast(
+    character: CharacterSheet,
+    text: str,
+    *,
+    clues: Iterable[str] | None = None,
+) -> str | None:
+    """检测玩家是否以显式施放语法引导使用角色卡上不存在的技能。
+
+    会放行角色已有的主动技能、基础技能/属性、随身背包道具、角色特质，
+    以及本局线索中已习得的剧情法术，避免误伤正常玩法。
+
+    Returns:
+        命中非法假技能时返回被请求的技能名称；合法或普通叙事返回 None。
+    """
+    ensure_character_abilities(character)
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    matched_ab, _, _ = extract_ability_cast_from_text(character, cleaned)
+    if matched_ab is not None:
+        return None
+
+    match = _STRICT_SKILL_CAST_RE.match(cleaned) or _DELIMITED_USE_CAST_RE.match(cleaned)
+    if not match:
+        return None
+
+    token = match.group(1).strip("【】[]「」《》")
+    if not token or len(token) > 16:
+        return None
+
+    lowered = token.lower()
+    if lowered in _GENERIC_ACTION_ALLOWLIST:
+        return None
+
+    # 放行角色已有基础技能
+    for sk_name in character.skills:
+        sk_low = sk_name.lower()
+        if lowered == sk_low or lowered in sk_low or sk_low in lowered:
+            return None
+
+    # 放行角色属性与特质
+    for attr_name in character.attributes:
+        if lowered == attr_name.lower():
+            return None
+    for trait in character.traits:
+        if token in trait or trait in token:
+            return None
+
+    # 放行随身背包道具（如 `/w 用 治疗药水`、`/w 用 手电`）
+    for raw_item in character.inventory:
+        item_name = re.sub(r"\s*[x×\*]\s*\d+\s*$", "", raw_item.strip(), flags=re.IGNORECASE)
+        if item_name and (token in item_name or item_name in token):
+            return None
+
+    # 放行模组剧情中习得的法术/关键道具（通常记录在 world.clues 中）
+    for clue in clues or ():
+        if token in str(clue):
+            return None
+
+    return token
 
 
 def check_and_unlock_advanced_abilities(

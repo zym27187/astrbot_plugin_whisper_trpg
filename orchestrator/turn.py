@@ -10,6 +10,7 @@ import time
 from ..core.abilities import (
     check_and_unlock_advanced_abilities,
     clear_combat_temp_buffs,
+    detect_unknown_ability_cast,
     ensure_character_abilities,
     extract_ability_cast_from_text,
     find_character_ability,
@@ -201,6 +202,27 @@ class TurnMixin:
                         tail_note = f" {cast_tail}" if (is_explicit_cast and cast_tail) else ("" if is_explicit_cast else f"（{expanded}）")
                         expanded = f"【主动释放技能：{matched_ab.name}｜{'/'.join(spec_bits)}】{tail_note}".strip()
                         cast_banner = f"\n⚡ 已锁定主动技能【{matched_ab.name}】（{' · '.join(spec_bits)}）"
+                else:
+                    unknown_skill = detect_unknown_ability_cast(
+                        caster_char,
+                        expanded,
+                        clues=campaign.world_state.clues,
+                    )
+                    if unknown_skill:
+                        ready_names = [
+                            f"【{a.name}】({a.kind_label_zh}/{a.mp_cost}MP)"
+                            for a in caster_char.abilities
+                            if a.unlocked
+                        ]
+                        ready_hint = "、".join(ready_names) if ready_names else "暂无已解锁主动技"
+                        return ReplyPayload(
+                            text=(
+                                f"🚫 {caster_char.name} 并未习得技能【{unknown_skill}】"
+                                "（也不在随身背包或已习得线索法术中）！\n"
+                                f"当前可用主动技：{ready_hint}\n"
+                                "发送 `/trpg 技能` 查看完整技能栏，或改用普通动作 / 随身装备。"
+                            )
+                        )
 
             bucket[user_id] = WhisperMessage(
                 user_id=user_id,

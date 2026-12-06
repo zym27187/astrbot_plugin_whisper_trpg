@@ -958,6 +958,9 @@ def resolve_combat_round(
                     )
                 else:
                     active_ability = matched_ability
+            elif spec.ability_name:
+                # 防止 DM 被玩家口胡诱导填入角色卡上根本不存在的技能名
+                ability_block_reason = f"🚫 未习得技能【{spec.ability_name}】"
 
             eff_action_type = spec.action_type
             eff_mp_cost = spec.mp_cost
@@ -983,6 +986,15 @@ def resolve_combat_round(
             elif spec.aoe and eff_action_type == "attack":
                 eff_action_type = "aoe"
 
+            # 仅当 consume_item 真实存在于角色背包中时才视为有效消耗品，防止口胡假道具绕过限权
+            consume_q = spec.consume_item.strip()
+            has_consumable = False
+            if consume_q:
+                for raw_inv in actor.inventory:
+                    inv_base = re.sub(r"\s*[x×\*]\s*\d+\s*$", "", raw_inv.strip(), flags=re.IGNORECASE)
+                    if inv_base and (consume_q == inv_base or consume_q in inv_base or inv_base in consume_q):
+                        has_consumable = True
+                        break
             if ability_block_reason:
                 outcome.log_lines.append(
                     f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} {ability_block_reason}，改以常规动作试探"
@@ -990,8 +1002,31 @@ def resolve_combat_round(
                 eff_mp_cost = 0
                 eff_damage_expr = ""
                 eff_cond = ""
-                if eff_action_type in ("aoe", "buff", "debuff"):
+                eff_scope = ""
+                if eff_action_type in ("aoe", "buff", "debuff", "heal"):
                     eff_action_type = "attack"
+            elif active_ability is None and not has_consumable:
+                if eff_action_type == "aoe":
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} 未施放范围主动技或消耗品，转为常规单体攻击"
+                    )
+                    eff_action_type = "attack"
+                    eff_damage_expr = ""
+                    eff_cond = ""
+                    eff_scope = ""
+                elif eff_action_type in ("buff", "debuff"):
+                    outcome.log_lines.append(
+                        f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} 未施放对应辅助/控场技能，转为常规战术试探"
+                    )
+                    eff_action_type = "check"
+                    eff_damage_expr = ""
+                    eff_cond = ""
+                    eff_scope = ""
+                else:
+                    # 常规平砍/基础急救不得白嫖技能级异常状态或免费群体治疗
+                    eff_cond = ""
+                    if eff_action_type == "heal" and eff_scope == "all_allies":
+                        eff_scope = "ally"
 
             res_ok, res_tag = _consume_ally_resources(
                 actor,
