@@ -372,7 +372,9 @@ class TrpgStorage:
     # 角色卡管理
     # ------------------------------------------------------------------
 
-    async def save_character(self, character: CharacterSheet) -> CharacterSheet:
+    async def save_character(
+        self, character: CharacterSheet, *, commit: bool = True
+    ) -> CharacterSheet:
         """新增或更新角色卡。"""
         now = utc_now_iso()
         character.updated_at = now
@@ -423,7 +425,8 @@ class TrpgStorage:
                     character.id,
                 ),
             )
-        await self.conn.commit()
+        if commit:
+            await self.conn.commit()
         return character
 
     async def get_character_by_id(self, char_id: int) -> CharacterSheet | None:
@@ -550,7 +553,9 @@ class TrpgStorage:
     # 跑团会话管理
     # ------------------------------------------------------------------
 
-    async def save_campaign(self, campaign: CampaignState) -> CampaignState:
+    async def save_campaign(
+        self, campaign: CampaignState, *, commit: bool = True
+    ) -> CampaignState:
         """新增或更新跑团会话。"""
         now = utc_now_iso()
         campaign.updated_at = now
@@ -609,7 +614,8 @@ class TrpgStorage:
                     campaign.id,
                 ),
             )
-        await self.conn.commit()
+        if commit:
+            await self.conn.commit()
         return campaign
 
     async def get_active_campaign(self, group_umo: str) -> CampaignState | None:
@@ -664,10 +670,10 @@ class TrpgStorage:
         return int(row["cnt"]) if row is not None else 0
 
     async def recover_interrupted_campaigns(self) -> list[tuple[str, int, str, str]]:
-        """启动自愈：将因重启或热重载中断在 RESOLVING/COLLECTING 阶段的活跃团安全恢复为等待态。"""
+        """启动自愈：将因重启或热重载中断在 RESOLVING/COLLECTING 阶段的活跃团安全恢复为等待态，并清理孤儿回合。"""
         cursor = await self.conn.execute(
             """
-            SELECT id, group_umo, title, phase
+            SELECT id, group_umo, title, phase, turn_count
             FROM campaigns
             WHERE phase IN (?, ?)
             """,
@@ -683,6 +689,11 @@ class TrpgStorage:
             group_umo = str(row["group_umo"])
             title = str(row["title"])
             old_phase = str(row["phase"])
+            turn_count = int(row["turn_count"])
+            await self.conn.execute(
+                "DELETE FROM turns WHERE campaign_id = ? AND turn_no > ?",
+                (cid, turn_count),
+            )
             await self.conn.execute(
                 "UPDATE campaigns SET phase = ?, updated_at = ? WHERE id = ?",
                 (CampaignPhase.WAITING_WHISPERS.value, now, cid),
@@ -690,6 +701,37 @@ class TrpgStorage:
             recovered.append((group_umo, cid, title, old_phase))
         await self.conn.commit()
         return recovered
+
+    async def list_campaigns_by_phase(self, phase: CampaignPhase) -> list[CampaignState]:
+        """列出所有处于指定阶段的跑团会话（供重启/热重载后恢复后台定时任务）。"""
+        cursor = await self.conn.execute(
+            "SELECT * FROM campaigns WHERE phase = ? ORDER BY id ASC",
+            (phase.value,),
+        )
+        rows = await cursor.fetchall()
+        return [self._row_to_campaign(row) for row in rows]
+
+    async def count_consecutive_autonomous_turns(
+        self, campaign_id: int, *, limit: int = 20
+    ) -> int:
+        """倒序统计指定跑团末尾连续无人干预（whispers 为空）的自动推进回合数。"""
+        cursor = await self.conn.execute(
+            """
+            SELECT whispers_json FROM turns
+            WHERE campaign_id = ?
+            ORDER BY turn_no DESC, id DESC
+            LIMIT ?
+            """,
+            (campaign_id, max(1, limit)),
+        )
+        rows = await cursor.fetchall()
+        consecutive = 0
+        for row in rows:
+            whispers = json.loads(row["whispers_json"] or "[]")
+            if whispers:
+                break
+            consecutive += 1
+        return consecutive
 
     def _row_to_campaign(self, row: aiosqlite.Row) -> CampaignState:
         return CampaignState(
@@ -714,7 +756,9 @@ class TrpgStorage:
     # 群友队友（Party）管理
     # ------------------------------------------------------------------
 
-    async def save_party_member(self, member: PartyMember) -> PartyMember:
+    async def save_party_member(
+        self, member: PartyMember, *, commit: bool = True
+    ) -> PartyMember:
         """新增或更新小队成员记录。"""
         now = utc_now_iso()
         member.updated_at = now
@@ -758,7 +802,8 @@ class TrpgStorage:
                     member.id,
                 ),
             )
-        await self.conn.commit()
+        if commit:
+            await self.conn.commit()
         return member
 
     async def list_party_members(
@@ -832,7 +877,7 @@ class TrpgStorage:
     # 回合记录与回溯
     # ------------------------------------------------------------------
 
-    async def append_turn(self, turn: TurnRecord) -> TurnRecord:
+    async def append_turn(self, turn: TurnRecord, *, commit: bool = True) -> TurnRecord:
         """追加一条完整回合记录。"""
         cursor = await self.conn.execute(
             """
@@ -861,8 +906,33 @@ class TrpgStorage:
             ),
         )
         turn.id = cursor.lastrowid
-        await self.conn.commit()
+        if commit:
+            await self.conn.commit()
         return turn
+
+    async def commit_turn_resolution(
+        self,
+        *,
+        campaign: CampaignState,
+        character: CharacterSheet,
+        turn: TurnRecord,
+        companions: list[CharacterSheet] | None = None,
+        party_members: list[PartyMember] | None = None,
+    ) -> TurnRecord:
+        """在单次事务内原子持久化整回合状态、角色卡、队友状态与回合记录，避免中断产生半提交脏数据。"""
+        try:
+            for member in party_members or []:
+                await self.save_party_member(member, commit=False)
+            for comp in companions or []:
+                await self.save_character(comp, commit=False)
+            await self.save_character(character, commit=False)
+            await self.save_campaign(campaign, commit=False)
+            await self.append_turn(turn, commit=False)
+            await self.conn.commit()
+            return turn
+        except BaseException:
+            await self.conn.rollback()
+            raise
 
     async def get_recent_turns(self, campaign_id: int, limit: int = 6) -> list[TurnRecord]:
         """按回合顺序返回最近 N 条回合记录。"""

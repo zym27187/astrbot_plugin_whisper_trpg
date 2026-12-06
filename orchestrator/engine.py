@@ -175,6 +175,25 @@ class TrpgOrchestrator(
                 cid,
                 old_phase,
             )
+        waiting_campaigns = await self._storage.list_campaigns_by_phase(
+            CampaignPhase.WAITING_WHISPERS
+        )
+        resumed_idle = 0
+        for camp in waiting_campaigns:
+            if camp.id is None:
+                continue
+            auto_count = await self._storage.count_consecutive_autonomous_turns(
+                int(camp.id),
+                limit=max(20, self._config.max_consecutive_auto_turns + 5),
+            )
+            self._consecutive_auto_turns[camp.group_umo] = auto_count
+            if self._maybe_schedule_idle_advance(camp.group_umo):
+                resumed_idle += 1
+        if resumed_idle > 0:
+            logger.info(
+                "启动恢复：已为 %d 个等待中的活跃跑团重新启动无人自动推进倒计时",
+                resumed_idle,
+            )
         pruned = self.cleanup_stale_media()
         if pruned > 0:
             logger.info("启动清理：已回收 %d 张陈旧卡面/CG 缓存图片", pruned)

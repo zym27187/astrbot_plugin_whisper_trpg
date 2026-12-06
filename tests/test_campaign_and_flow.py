@@ -1673,5 +1673,220 @@ async def test_autonomous_and_companion_only_prompts_omit_no_whisper_context() -
     assert "先问清楚来路" in with_whisper_call["user_prompt"]
 
 
+@pytest.mark.asyncio
+async def test_restart_resumes_idle_auto_advance_and_restores_auto_limit(
+    tmp_path: Path,
+) -> None:
+    """验证热重载/重启后自动为等待态活跃团重启无人自动推进倒计时，并准确还原连续自动计数防空转。"""
+    db_path = tmp_path / "restart_auto.db"
+    umo = "aiocqhttp:GroupMessage:30099"
+
+    # 第一阶段：开团并完成第 1 轮自动推进后模拟热重载关闭
+    backend1 = FakeLlmBackend(
+        responses=[
+            json.dumps(
+                {
+                    "reaction": "四周静悄悄的。",
+                    "proposed_actions": ["推门探查", "检查地上脚印", "原地戒备"],
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {"monologue": "没人发话，我先推门看看。", "action": "推开木门查看门后情况"},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "木门后是一条点着冷光灯笼的走廊。",
+                    "state_patch": {"scene_title": "冷光走廊"},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "reaction": "走廊里阴森森的。",
+                    "proposed_actions": ["沿走廊前行", "摘下灯笼检查", "退回门厅"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    storage1 = TrpgStorage(db_path)
+    orch1 = TrpgOrchestrator(
+        storage=storage1,
+        llm_service=TrpgLlmService(backend1),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=1,
+            max_consecutive_auto_turns=2,
+            enable_card_image=False,
+        ),
+    )
+    await orch1.initialize()
+    try:
+        await orch1.bind_group(umo, "admin")
+        await orch1.select_scenario(umo, "午夜钟楼")
+        await orch1.create_random_character(umo)
+        await orch1.confirm_character(umo)
+        await orch1.start_campaign(umo)
+        await orch1.trigger_resolve_now(umo)
+        camp1 = await storage1.get_active_campaign(umo)
+        assert camp1 is not None and camp1.turn_count == 1
+        assert camp1.phase == CampaignPhase.WAITING_WHISPERS
+    finally:
+        await orch1.shutdown()
+
+    # 第二阶段：模拟热重载重新初始化，确认自动挂起第 2 轮自动推进且命中 2 轮熔断切入 PAUSED
+    backend2 = FakeLlmBackend(
+        responses=[
+            json.dumps(
+                {"monologue": "还是没人理我，继续沿着走廊往前走。", "action": "沿着冷光走廊向前探查"},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "走廊尽头出现一扇半掩的档案室铁门。",
+                    "state_patch": {"scene_title": "档案室门前"},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "reaction": "先歇口气等参谋团上线。",
+                    "proposed_actions": ["推开铁门", "透过门缝观察", "返回走廊"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    storage2 = TrpgStorage(db_path)
+    messenger2 = FakeMessenger()
+    orch2 = TrpgOrchestrator(
+        storage=storage2,
+        llm_service=TrpgLlmService(backend2),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger2,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=1,
+            max_consecutive_auto_turns=2,
+            enable_card_image=False,
+        ),
+    )
+    await orch2.initialize()
+    try:
+        assert orch2._consecutive_auto_turns.get(umo) == 1
+        assert orch2._remaining_idle_seconds(umo) is not None
+        await asyncio.sleep(1.5)
+        camp2 = await storage2.get_active_campaign(umo)
+        assert camp2 is not None and camp2.turn_count == 2
+        assert camp2.phase == CampaignPhase.PAUSED
+        assert any("自动扎营休眠存档" in m[1].text for m in messenger2.sent)
+    finally:
+        await orch2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_turn_cancelled_during_pov_proposals_leaves_no_orphan_turn_and_recovers(
+    tmp_path: Path,
+) -> None:
+    """验证回合结算在 POV 预设阶段被热重载取消时不会提前落库幽灵回合，且自愈可清理历史孤儿回合。"""
+    db_path = tmp_path / "cancel_atomic.db"
+    umo = "aiocqhttp:GroupMessage:30100"
+    pov_started = asyncio.Event()
+
+    class BlockingPovBackend(FakeLlmBackend):
+        async def complete(self, **kwargs: object) -> str:
+            if len(self.calls) == 2:
+                # 第 3 次调用为回合结束后的 propose_pov_actions，挂起等待外部 shutdown 取消
+                pov_started.set()
+                await asyncio.sleep(30)
+            return await super().complete(**kwargs)
+
+    backend = BlockingPovBackend(
+        responses=[
+            json.dumps(
+                {"monologue": "先四处看看。", "action": "环顾四周寻找线索"},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你在墙角发现一张泛黄便签。",
+                    "state_patch": {"add_clues": ["泛黄便签"]},
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    storage = TrpgStorage(db_path)
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    await orch.bind_group(umo, "admin")
+    await orch.select_scenario(umo, "午夜钟楼")
+    await orch.create_random_character(umo)
+    await orch.confirm_character(umo)
+    # 跳过开团 POV 调用，直接将 pov_mode 切到 dual_llm 进入回合测试
+    orch._config.pov_mode = "dm_only"
+    await orch.start_campaign(umo)
+    orch._config.pov_mode = "dual_llm"
+
+    resolve_task = asyncio.create_task(orch.resolve_turn(umo, autonomous=True))
+    await asyncio.wait_for(pov_started.wait(), timeout=3.0)
+    await orch.shutdown()
+    await asyncio.gather(resolve_task, return_exceptions=True)
+
+    # 重开连接验证：未落库任何半提交幽灵回合，campaigns.turn_count 仍为 0
+    storage2 = TrpgStorage(db_path)
+    await storage2.initialize()
+    try:
+        camp = await storage2.get_active_campaign(umo)
+        assert camp is not None and camp.id is not None
+        assert camp.turn_count == 0
+        assert camp.phase == CampaignPhase.RESOLVING
+        assert await storage2.get_all_turns(int(camp.id)) == []
+
+        # 再人为注入一条历史孤儿回合（turn_no > turn_count），验证启动自愈会顺带清理
+        from astrbot_plugin_whisper_trpg.core.models import StatePatch, TurnRecord
+
+        await storage2.append_turn(
+            TurnRecord(
+                campaign_id=int(camp.id),
+                turn_no=1,
+                whispers=[],
+                bot_decision="幽灵行动",
+                dm_narration="未发送的残留回合",
+                state_patch=StatePatch(),
+            )
+        )
+        assert len(await storage2.get_all_turns(int(camp.id))) == 1
+        recovered = await storage2.recover_interrupted_campaigns()
+        assert len(recovered) == 1
+        assert await storage2.get_all_turns(int(camp.id)) == []
+    finally:
+        await storage2.close()
+
+
+
 
 

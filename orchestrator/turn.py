@@ -918,24 +918,21 @@ class TurnMixin:
                 if self._closing or not self._storage.is_initialized:
                     return
 
-                # 落地本回合的剧情合流转正与体面离队
+                # 暂存本回合的剧情合流转正与体面离队（待本回合全部 LLM 阶段完成后原子落库）
                 joined_names: list[str] = []
+                updated_party_members = []
                 for m in pending_join_members:
                     m.status = PartyMemberStatus.ACTIVE
                     m.joined_turn = campaign.turn_count
-                    await self._storage.save_party_member(m)
+                    updated_party_members.append(m)
                     if m.character is not None:
                         joined_names.append(m.character.name)
                         changes.append(f"🤝 新队友入队合流：{m.character.name}")
                 for m in pending_leave_members:
                     m.status = PartyMemberStatus.LEFT
-                    await self._storage.save_party_member(m)
+                    updated_party_members.append(m)
                     if m.character is not None:
                         changes.append(f"👋 队友体面离队：{m.character.name}")
-
-                # 持久化更新后的队友卡状态
-                for comp in companions_for_patch:
-                    await self._storage.save_character(comp)
 
                 next_active_companions = [
                     m.character
@@ -1039,20 +1036,12 @@ class TurnMixin:
                     state_patch=state_patch,
                     pre_snapshot=pre_snapshot,
                 )
-                await self._storage.append_turn(turn_record)
 
-                # 若尚未结团，由主视角 LLM 为新场景拟定下一轮预设行动
+                # 若尚未结团，先由主视角 LLM 为新场景拟定下一轮预设行动，再原子落库避免中断产生幽灵回合
                 pov_reaction = ""
                 auto_scheduled = False
                 auto_limit_hit = False
                 if not ended:
-                    if autonomous:
-                        self._consecutive_auto_turns[group_umo] = (
-                            self._consecutive_auto_turns.get(group_umo, 0) + 1
-                        )
-                    else:
-                        self._consecutive_auto_turns[group_umo] = 0
-
                     updated_recent = [*recent_turns, turn_record][-self._config.recent_turns_window :]
                     pov_reaction = await self._refresh_pov_proposals(
                         group_umo=group_umo,
@@ -1062,18 +1051,29 @@ class TurnMixin:
                         recent_turns=updated_recent,
                         companions=next_active_companions,
                     )
+                    if autonomous:
+                        self._consecutive_auto_turns[group_umo] = (
+                            self._consecutive_auto_turns.get(group_umo, 0) + 1
+                        )
+                    else:
+                        self._consecutive_auto_turns[group_umo] = 0
+
                     auto_limit_hit = self._is_auto_advance_paused_by_limit(group_umo)
                     if auto_limit_hit:
                         # 触达连续无人干预上限：自动切入休眠存档（PAUSED），绝不长期占坑影响群聊
                         campaign.phase = CampaignPhase.PAUSED
-                        auto_scheduled = False
-                    else:
-                        auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
                 else:
                     self._consecutive_auto_turns.pop(group_umo, None)
 
-                await self._storage.save_character(character)
-                await self._storage.save_campaign(campaign)
+                await self._storage.commit_turn_resolution(
+                    campaign=campaign,
+                    character=character,
+                    turn=turn_record,
+                    companions=companions_for_patch,
+                    party_members=updated_party_members,
+                )
+                if not ended and not auto_limit_hit:
+                    auto_scheduled = self._maybe_schedule_idle_advance(group_umo)
                 if ended:
                     # 严格一团一卡：剧情自然完结或主角阵亡/失智后自动归档本局全部存活角色卡
                     await self._archive_session_characters(group_umo)
