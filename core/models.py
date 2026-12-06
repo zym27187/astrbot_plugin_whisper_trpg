@@ -1009,6 +1009,22 @@ class TurnRecord:
 
 
 @dataclass
+class ScenarioOccupationTemplate:
+    """模组专属或推荐职业模板（支持引用内置标准职业或定义模组定制职业底盘）。"""
+
+    name: str
+    base_occupation: str = ""
+    aliases: list[str] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)
+    inventory: list[str] = field(default_factory=list)
+    traits: list[str] = field(default_factory=list)
+    flaws: list[str] = field(default_factory=list)
+    attributes: dict[str, int] = field(default_factory=dict)
+    races: list[str] = field(default_factory=list)
+    background_hint: str = ""
+
+
+@dataclass
 class ScenarioDefinition:
     """本地 YAML 模组定义。"""
 
@@ -1024,6 +1040,8 @@ class ScenarioDefinition:
     tags: list[str] = field(default_factory=list)
     min_players: int = 1
     max_players: int = 5
+    era_style: str = ""
+    occupations: list[ScenarioOccupationTemplate] = field(default_factory=list)
 
 
 @dataclass

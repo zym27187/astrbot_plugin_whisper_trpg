@@ -223,6 +223,7 @@ class CampaignMixin:
                 scenario_title=title,
                 opening_scene=world.current_narration,
                 scenario_summary=scenario_summary,
+                era_style=scenario.era_style if scenario is not None else "",
             )
             if adaptation_note or character.persona_prompt:
                 await self._storage.save_character(character)

@@ -12,6 +12,7 @@ from ..core.models import (
     CharacterStatus,
     CreationWizardState,
     RuleSystem,
+    ScenarioDefinition,
 )
 from ..core.rules import (
     generate_random_character,
@@ -43,6 +44,20 @@ class CreationMixin:
             logger.warning("读取 AstrBot 当前人格失败，回退至默认主角设定: %s", exc)
         return None
 
+    def _resolve_scenario_definition(
+        self,
+        scenario_slug: str = "",
+        title: str = "",
+    ) -> ScenarioDefinition | None:
+        """按模组 slug 或标题解析对应的本地 YAML 模组定义（即兴主题返回 None）。"""
+        if scenario_slug.strip():
+            found = self._scenarios.find_scenario(scenario_slug)
+            if found is not None:
+                return found
+        if title.strip():
+            return self._scenarios.find_scenario(title)
+        return None
+
     async def _apply_persona_profile(
         self,
         *,
@@ -51,6 +66,7 @@ class CreationMixin:
         persona: BotPersonaProfile,
         occupation_hint: str = "",
         prep: CampaignPreparation | None = None,
+        scenario: ScenarioDefinition | None = None,
     ) -> str | None:
         """将 AstrBot 当前人格（含外貌与性格）注入到角色卡中，同时保留规则掷骰数值。
 
@@ -73,6 +89,7 @@ class CreationMixin:
                 scenario_title=prep.title if prep else "",
                 scenario_summary=prep.summary if prep else "",
                 opening_scene=prep.opening_scene if prep else "",
+                era_style=scenario.era_style if scenario else "",
             )
             if not extracted:
                 failure_reason = "模型未返回有效 JSON 格式的角色设定"
@@ -132,6 +149,7 @@ class CreationMixin:
         scenario_title: str,
         opening_scene: str,
         scenario_summary: str = "",
+        era_style: str = "",
     ) -> str:
         """开团时按模组世界观温和微调主角服饰外貌与入场背景，返回展示给群友的微调说明。"""
         if not self._config.adapt_persona_to_scenario:
@@ -149,6 +167,7 @@ class CreationMixin:
                 scenario_title=scenario_title,
                 opening_scene=opening_scene,
                 scenario_summary=scenario_summary,
+                era_style=era_style,
             )
         except Exception as exc:
             logger.warning("开团模组微调失败（%s），保持原角色设定开团", format_llm_error(exc))
@@ -304,11 +323,19 @@ class CreationMixin:
                 existing_prep = await self._storage.get_preparation(group_umo)
                 if existing_prep is not None:
                     cap = min(existing_prep.max_players, self._config.max_party_size)
+                    existing_sc = self._resolve_scenario_definition(
+                        existing_prep.scenario_slug, existing_prep.title
+                    )
+                    occ_tip = (
+                        f"\n🎭 模组推荐职业：{' / '.join(t.name for t in existing_sc.occupations[:8])}"
+                        if existing_sc and existing_sc.occupations
+                        else ""
+                    )
                     return ReplyPayload(
                         text=(
                             f"📋 当前已选定筹备模组：《{existing_prep.title}》\n"
                             f"规则：{rule_system_label(existing_prep.rule_system)}｜推荐 {existing_prep.min_players}~{cap} 人\n"
-                            f"简介：{existing_prep.summary or '自定义即兴主题'}\n\n"
+                            f"简介：{existing_prep.summary or '自定义即兴主题'}{occ_tip}\n\n"
                             "下一步：发送 `/trpg 车卡 随机`（或定制/向导）为本局车卡，确认后发 `/trpg 开团`。\n"
                             "如需更换模组请发 `/trpg 选团 <新模组名或主题>`，取消筹备发 `/trpg 选团 取消`。"
                         )
@@ -384,6 +411,12 @@ class CreationMixin:
             elif self._config.enable_replay_mutator and run_number >= 2:
                 mutator_tip = f"\n🌀 检测到本群第 {run_number} 次游玩此模组，开团时将自动启用逻辑自洽扭曲词缀（如需原版请加 `原版`）。"
 
+            occ_tip = (
+                f"\n🎭 本模组推荐职业池：{' / '.join(t.name for t in scenario.occupations[:8])}"
+                "（随机车卡将优先从中抽取）"
+                if scenario is not None and scenario.occupations
+                else ""
+            )
             return ReplyPayload(
                 segments=[
                     ForwardSegment(
@@ -392,6 +425,7 @@ class CreationMixin:
                             f"🎯 已选定本局模组：《{prep.title}》（{source_tag}）\n"
                             f"规则锁定：{rule_system_label(prep.rule_system)}｜推荐人数：{prep.min_players}~{prep.max_players} 人\n"
                             f"简介：{prep.summary}"
+                            f"{occ_tip}"
                             f"{mutator_tip}"
                             f"{reset_note}\n\n"
                             "下一步（按本模组世界观车卡，严格一团一卡）：\n"
@@ -478,11 +512,13 @@ class CreationMixin:
                     return self._build_card_payload(header, existing_draft, img)
                 await self._discard_unreferenced_drafts(group_umo)
 
+            scenario = self._resolve_scenario_definition(prep.scenario_slug, prep.title)
             sheet = generate_random_character(
                 group_umo=group_umo,
                 rule_system=rule_system,
                 occupation_hint=occupation_hint,
                 reroll_count=reroll_count,
+                scenario=scenario,
             )
             persona = await self._resolve_persona(group_umo)
             persona_error: str | None = None
@@ -493,6 +529,7 @@ class CreationMixin:
                     persona=persona,
                     occupation_hint=occupation_hint,
                     prep=prep,
+                    scenario=scenario,
                 )
                 if persona_error and existing_draft is not None:
                     # 人格提炼超时或失败时不白白消耗玩家重投机会
@@ -545,6 +582,7 @@ class CreationMixin:
                         f"ℹ️ 当前已选定《{prep.title}》，已自动锁定规则为 {rule_system_label(rule_system)}。\n"
                     )
 
+            scenario = self._resolve_scenario_definition(prep.scenario_slug, prep.title)
             persona = await self._resolve_persona(group_umo)
             llm_error: str | None = None
             try:
@@ -556,6 +594,12 @@ class CreationMixin:
                     scenario_title=prep.title,
                     scenario_summary=prep.summary,
                     opening_scene=prep.opening_scene,
+                    era_style=scenario.era_style if scenario else "",
+                    recommended_occupations=(
+                        [t.name for t in scenario.occupations]
+                        if scenario and scenario.occupations
+                        else None
+                    ),
                 )
                 if not raw_data:
                     llm_error = "模型未返回有效 JSON 格式的角色设定"
@@ -571,6 +615,7 @@ class CreationMixin:
                 rule_system=rule_system,
                 raw_data=raw_data,
                 fallback_description=description.strip(),
+                scenario=scenario,
             )
             if persona is not None:
                 sheet.persona_name = persona.name[:30]
@@ -605,13 +650,30 @@ class CreationMixin:
             if char is None:
                 return ReplyPayload(text="⚠️ 暂无可微调的角色卡，请先 `/trpg 车卡 随机`。")
 
+            active_camp = await self._storage.get_active_campaign(group_umo)
+            prep = await self._storage.get_preparation(group_umo) if active_camp is None else None
+            tweak_sc = (
+                self._resolve_scenario_definition(title=active_camp.title)
+                if active_camp is not None
+                else (
+                    self._resolve_scenario_definition(prep.scenario_slug, prep.title)
+                    if prep is not None
+                    else None
+                )
+            )
             try:
                 adapted = await self._llm.adapt_character_to_scenario(
                     umo=group_umo,
                     character=char,
-                    scenario_title="玩家手动微调",
+                    scenario_title=(
+                        active_camp.title
+                        if active_camp is not None
+                        else (prep.title if prep is not None else "玩家手动微调")
+                    ),
                     opening_scene=instruction.strip(),
                     scenario_summary=instruction.strip(),
+                    user_instruction=instruction.strip(),
+                    era_style=tweak_sc.era_style if tweak_sc else "",
                 )
             except Exception as exc:
                 err_desc = format_llm_error(exc)
@@ -714,11 +776,13 @@ class CreationMixin:
                 if err_payload is not None or prep is None:
                     return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
                 await self._discard_unreferenced_drafts(group_umo)
+                scenario = self._resolve_scenario_definition(prep.scenario_slug, prep.title)
                 sheet = generate_random_character(
                     group_umo=group_umo,
                     rule_system=prep.rule_system,
                     name_hint=wiz.name,
                     occupation_hint=wiz.occupation,
+                    scenario=scenario,
                 )
                 persona = await self._resolve_persona(group_umo)
                 persona_error: str | None = None
@@ -729,6 +793,7 @@ class CreationMixin:
                         persona=persona,
                         occupation_hint=wiz.occupation,
                         prep=prep,
+                        scenario=scenario,
                     )
                     if wiz.name and wiz.name != persona.name:
                         sheet.name = wiz.name

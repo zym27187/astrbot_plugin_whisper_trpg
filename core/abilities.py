@@ -1448,18 +1448,18 @@ _DND_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 _COC_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("急诊", "医生", "医师", "护士", "外科", "法医"), "急诊医生"),
+    (("急诊", "医生", "医师", "医者", "草药", "药师", "护士", "规培", "外科", "法医"), "急诊医生"),
     (("心理", "精神", "催眠", "咨询师"), "心理医生"),
-    (("警探", "警察", "巡警", "督察", "刑警"), "警探"),
-    (("侦探", "调查员", "密探"), "私家侦探"),
-    (("记者", "编辑", "民俗", "撰稿"), "民俗记者"),
+    (("警探", "警察", "巡警", "督察", "刑警", "铁匠", "护卫", "佣兵"), "警探"),
+    (("侦探", "调查员", "密探", "密使", "老玩家", "桌游"), "私家侦探"),
+    (("记者", "编辑", "民俗", "撰稿", "博主", "主播", "自媒体"), "民俗记者"),
     (("古董", "鉴定", "收藏", "拍卖"), "古董鉴定师"),
-    (("考古", "地质", "探险", "历史学家"), "考古学家"),
-    (("神秘", "占卜", "驱魔", "术士", "灵媒", "神父"), "神秘学者"),
-    (("图书", "档案", "学者", "教授", "教师", "研究员"), "图书管理员"),
-    (("退伍", "军人", "雇佣兵", "保镖", "猎手", "水手"), "退伍军人"),
-    (("作家", "小说", "诗人", "编剧"), "悬疑作家"),
-    (("摄影", "画师", "画家", "暗房", "胶片"), "摄影师"),
+    (("考古", "地质", "探险", "历史学家", "领航", "航海", "船员"), "考古学家"),
+    (("神秘", "占卜", "驱魔", "术士", "灵媒", "神父", "修士", "萨满"), "神秘学者"),
+    (("图书", "档案", "学者", "教授", "教师", "研究员", "程序员", "码农", "运维", "工程师"), "图书管理员"),
+    (("退伍", "军人", "雇佣兵", "保镖", "猎手", "水手", "斥候", "私教", "教练"), "退伍军人"),
+    (("作家", "小说", "诗人", "编剧", "史官", "学生", "大学生"), "悬疑作家"),
+    (("摄影", "画师", "画家", "暗房", "胶片", "猎人", "弓手"), "摄影师"),
 )
 
 _FREEFORM_OCC_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -1528,6 +1528,7 @@ def assign_class_abilities(
     character: CharacterSheet,
     *,
     overwrite: bool = False,
+    occupation_override: str = "",
 ) -> list[CharacterAbility]:
     """为角色卡装配对应职业的招牌主动技能与未解锁高阶技。"""
     if not rule_supports_abilities(character.rule_system):
@@ -1535,9 +1536,10 @@ def assign_class_abilities(
         return character.abilities
     if character.abilities and not overwrite:
         return character.abilities
+    target_occ = occupation_override.strip() or character.occupation
     character.abilities = resolve_class_ability_pool(
         character.rule_system,
-        character.occupation,
+        target_occ,
     )
     return character.abilities
 

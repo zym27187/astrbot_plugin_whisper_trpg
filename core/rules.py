@@ -23,6 +23,8 @@ from .models import (
     CombatEnemy,
     DiceResult,
     RuleSystem,
+    ScenarioDefinition,
+    ScenarioOccupationTemplate,
     StatePatch,
     WorldState,
     utc_now_iso,
@@ -978,14 +980,82 @@ def _compute_dnd_vitals(
     return hp_max, ac, mp_max
 
 
+def _resolve_standard_occupation_key(
+    rule_system: RuleSystem,
+    hint: str,
+) -> str | None:
+    """将职业名或别名解析为目标规则体系下的标准内置职业键；未命中返回 None。"""
+    raw = hint.strip()
+    if not raw:
+        return None
+    if rule_system == RuleSystem.COC7_LITE:
+        key = _COC_OCCUPATION_ALIASES.get(raw, raw)
+        if key in _COC_OCCUPATIONS:
+            return key
+        canonical = resolve_canonical_occupation(RuleSystem.COC7_LITE, raw)
+        return canonical if canonical in _COC_OCCUPATIONS else None
+    if rule_system == RuleSystem.DND5E_LITE:
+        key = _DND_CLASS_ALIASES.get(raw, raw)
+        if key in _DND_CLASSES:
+            return key
+        canonical = resolve_canonical_occupation(RuleSystem.DND5E_LITE, raw)
+        return canonical if canonical in _DND_CLASSES else None
+    if raw in _FREEFORM_ARCHETYPES:
+        return raw
+    canonical = resolve_canonical_occupation(RuleSystem.FREEFORM, raw)
+    return canonical if canonical in _FREEFORM_ARCHETYPES else None
+
+
+def _match_scenario_occupation(
+    rule_system: RuleSystem,
+    occupation_hint: str,
+    scenario: ScenarioDefinition | None,
+) -> ScenarioOccupationTemplate | None:
+    """从模组专属/推荐职业池中选择匹配模板；未配置池或玩家显式指定了池外标准职业时返回 None。"""
+    if scenario is None or not scenario.occupations:
+        return None
+    pool = scenario.occupations
+    hint = occupation_hint.strip()
+    if not hint:
+        return pick_random(pool)
+
+    low = hint.lower()
+    # 1. 精确匹配模组职业名或别名
+    for tpl in pool:
+        if tpl.name.lower() == low or any(a.lower() == low for a in tpl.aliases):
+            return tpl
+    # 2. 子串包含匹配模组职业名或别名
+    for tpl in pool:
+        if low in tpl.name.lower() or tpl.name.lower() in low:
+            return tpl
+        if any(low in a.lower() or a.lower() in low for a in tpl.aliases):
+            return tpl
+    # 3. 通过规则标准职业键映射匹配（例如在《永冬之岛》输入“医生”命中 base_occupation=急诊医生 的“草药医者”）
+    std_hint = _resolve_standard_occupation_key(rule_system, hint)
+    if std_hint is not None:
+        base_matches = [
+            tpl
+            for tpl in pool
+            if _resolve_standard_occupation_key(rule_system, tpl.base_occupation or tpl.name)
+            == std_hint
+        ]
+        if base_matches:
+            return pick_random(base_matches)
+        # 玩家显式指定了当前规则下合法的池外标准职业，尊重玩家主动指定权
+        return None
+    # 4. 无法识别的职业提示仍回退至模组专属职业池随机抽取
+    return pick_random(pool)
+
+
 def generate_random_character(
     group_umo: str,
     rule_system: RuleSystem,
     name_hint: str = "",
     occupation_hint: str = "",
     reroll_count: int = 0,
+    scenario: ScenarioDefinition | None = None,
 ) -> CharacterSheet:
-    """真随机生成一张符合规则约束的主角角色卡草稿。
+    """真随机生成一张符合规则与本局模组约束的主角角色卡草稿。
 
     Args:
         group_umo: 绑定群聊标识。
@@ -993,12 +1063,14 @@ def generate_random_character(
         name_hint: 可选角色名。
         occupation_hint: 可选职业/身份提示。
         reroll_count: 当前已重投次数。
+        scenario: 可选当前已选模组定义；若模组配置了专属/推荐职业池，随机抽取将优先从中选取。
 
     Returns:
         新建的草稿态 CharacterSheet。
     """
     name = name_hint.strip() or pick_random(_COC_NAMES)
     personality = pick_random(_PERSONALITIES)
+    sc_tpl = _match_scenario_occupation(rule_system, occupation_hint, scenario)
 
     if rule_system == RuleSystem.COC7_LITE:
         attrs = {
@@ -1016,16 +1088,42 @@ def generate_random_character(
         san = max(35, min(85, attrs["POW"]))
         luck = sum(roll_ndm(3, 6)) * 5
 
-        occ_key = occupation_hint.strip()
-        occ_key = _COC_OCCUPATION_ALIASES.get(occ_key, occ_key)
-        if occ_key not in _COC_OCCUPATIONS:
-            canonical = resolve_canonical_occupation(RuleSystem.COC7_LITE, occ_key)
-            occ_key = (
-                canonical
-                if canonical in _COC_OCCUPATIONS
-                else pick_random(list(_COC_OCCUPATIONS.keys()))
+        if sc_tpl is not None:
+            occ_name = sc_tpl.name
+            base_key = (
+                _resolve_standard_occupation_key(
+                    RuleSystem.COC7_LITE, sc_tpl.base_occupation or sc_tpl.name
+                )
+                or "私家侦探"
             )
-        fav_skills, items = _COC_OCCUPATIONS[occ_key]
+            default_skills, default_items = _COC_OCCUPATIONS[base_key]
+            fav_skills = list(sc_tpl.skills) if sc_tpl.skills else list(default_skills)
+            items = list(sc_tpl.inventory) if sc_tpl.inventory else list(default_items)
+            race = pick_random(sc_tpl.races) if sc_tpl.races else "人类"
+            traits = (
+                [*sc_tpl.traits[:2], "脑内杂音共鸣体"]
+                if sc_tpl.traits
+                else [f"{occ_name}的职业直觉", "脑内杂音共鸣体"]
+            )
+            flaws = list(sc_tpl.flaws[:2]) if sc_tpl.flaws else ["夜间警惕过度"]
+            if sc_tpl.background_hint:
+                background = f"{sc_tpl.background_hint}，最近脑海里开始回荡陌生人的议论声。"
+            elif scenario is not None:
+                background = f"因机缘踏入《{scenario.title}》的一名{occ_name}，最近脑海里开始回荡陌生人的议论声。"
+            else:
+                background = f"一名因卷入离奇委托而失眠多日的{occ_name}，最近脑海里开始回荡陌生人的议论声。"
+            ability_occ_override = base_key
+        else:
+            occ_name = (
+                _resolve_standard_occupation_key(RuleSystem.COC7_LITE, occupation_hint)
+                or pick_random(list(_COC_OCCUPATIONS.keys()))
+            )
+            fav_skills, items = _COC_OCCUPATIONS[occ_name]
+            race = "人类"
+            traits = [f"{occ_name}的职业直觉", "脑内杂音共鸣体"]
+            flaws = ["夜间警惕过度"]
+            background = f"一名因卷入离奇委托而失眠多日的{occ_name}，最近脑海里开始回荡陌生人的议论声。"
+            ability_occ_override = occ_name
 
         skills = dict(_COC_BASE_SKILLS)
         skills["闪避"] = max(20, attrs["DEX"] // 2)
@@ -1041,11 +1139,11 @@ def generate_random_character(
             rule_system=RuleSystem.COC7_LITE,
             status=CharacterStatus.DRAFT,
             name=name,
-            occupation=occ_key,
-            race="人类",
+            occupation=occ_name,
+            race=race,
             age=20 + sum(roll_ndm(2, 6)),
             personality=personality,
-            background=f"一名因卷入离奇委托而失眠多日的{occ_key}，最近脑海里开始回荡陌生人的议论声。",
+            background=background,
             hp=hp_max,
             hp_max=hp_max,
             san=san,
@@ -1056,12 +1154,12 @@ def generate_random_character(
             ac=10,
             attributes=attrs,
             skills=skills,
-            traits=[f"{occ_key}的职业直觉", "脑内杂音共鸣体"],
-            flaws=["夜间警惕过度"],
+            traits=traits,
+            flaws=flaws,
             inventory=list(items),
             reroll_count=reroll_count,
         )
-        assign_class_abilities(sheet, overwrite=True)
+        assign_class_abilities(sheet, overwrite=True, occupation_override=ability_occ_override)
         return sheet
 
     if rule_system == RuleSystem.DND5E_LITE:
@@ -1070,12 +1168,41 @@ def generate_random_character(
             r = sorted(roll_ndm(4, 6))
             return sum(r[1:])
 
-        cls_key = occupation_hint.strip()
-        cls_key = _DND_CLASS_ALIASES.get(cls_key, cls_key)
-        if cls_key not in _DND_CLASSES:
-            canonical = resolve_canonical_occupation(RuleSystem.DND5E_LITE, cls_key)
-            cls_key = canonical if canonical in _DND_CLASSES else pick_random(list(_DND_CLASSES.keys()))
-        _, _, prof_skills, items = _DND_CLASSES[cls_key]
+        if sc_tpl is not None:
+            occ_name = sc_tpl.name
+            cls_key = (
+                _resolve_standard_occupation_key(
+                    RuleSystem.DND5E_LITE, sc_tpl.base_occupation or sc_tpl.name
+                )
+                or pick_random(list(_DND_CLASSES.keys()))
+            )
+            _, _, default_skills, default_items = _DND_CLASSES[cls_key]
+            prof_skills = list(sc_tpl.skills) if sc_tpl.skills else list(default_skills)
+            items = list(sc_tpl.inventory) if sc_tpl.inventory else list(default_items)
+            race = pick_random(sc_tpl.races) if sc_tpl.races else pick_random(_DND_RACES)
+            traits = (
+                [*sc_tpl.traits[:2], "异界低语契约"]
+                if sc_tpl.traits
+                else [f"{occ_name}训练", "异界低语契约"]
+            )
+            flaws = list(sc_tpl.flaws[:2]) if sc_tpl.flaws else ["容易轻信闪亮战利品"]
+            background = (
+                f"{sc_tpl.background_hint}，耳畔总能听见异界旅者的低语建议。"
+                if sc_tpl.background_hint
+                else f"出身边陲的{race}{occ_name}，某次触碰古代遗物后，耳畔总能听见异界旅者的低语建议。"
+            )
+        else:
+            cls_key = (
+                _resolve_standard_occupation_key(RuleSystem.DND5E_LITE, occupation_hint)
+                or pick_random(list(_DND_CLASSES.keys()))
+            )
+            occ_name = cls_key
+            _, _, prof_skills, items = _DND_CLASSES[cls_key]
+            race = pick_random(_DND_RACES)
+            traits = [f"{cls_key}训练", "异界低语契约"]
+            flaws = ["容易轻信闪亮战利品"]
+            background = f"出身边陲的{race}{cls_key}，某次触碰古代遗物后，耳畔总能听见异界旅者的低语建议。"
+
         _, _, priority = _DND_CLASS_PROFILES[cls_key]
 
         rolled_pool = sorted((_roll_stat() for _ in range(6)), reverse=True)
@@ -1093,17 +1220,16 @@ def generate_random_character(
             sk: dnd_ability_modifier(attrs[_DND_SKILL_ATTR_MAP.get(sk, "INT")]) + 2
             for sk in prof_skills
         }
-        race = pick_random(_DND_RACES)
         sheet = CharacterSheet(
             group_umo=group_umo,
             rule_system=RuleSystem.DND5E_LITE,
             status=CharacterStatus.DRAFT,
             name=name,
-            occupation=cls_key,
+            occupation=occ_name,
             race=race,
             age=19 + sum(roll_ndm(2, 8)),
             personality=personality,
-            background=f"出身边陲的{race}{cls_key}，某次触碰古代遗物后，耳畔总能听见异界旅者的低语建议。",
+            background=background,
             hp=hp_max,
             hp_max=hp_max,
             san=10,
@@ -1114,40 +1240,76 @@ def generate_random_character(
             ac=ac,
             attributes=attrs,
             skills=skills,
-            traits=[f"{cls_key}训练", "异界低语契约"],
-            flaws=["容易轻信闪亮战利品"],
+            traits=traits,
+            flaws=flaws,
             inventory=list(items),
             reroll_count=reroll_count,
         )
-        assign_class_abilities(sheet, overwrite=True)
+        assign_class_abilities(sheet, overwrite=True, occupation_override=cls_key)
         return sheet
 
     # Freeform (2d6)
-    arch_key = occupation_hint.strip()
-    if arch_key not in _FREEFORM_ARCHETYPES:
-        canonical = resolve_canonical_occupation(RuleSystem.FREEFORM, arch_key)
-        arch_key = (
-            canonical
-            if canonical in _FREEFORM_ARCHETYPES
-            else pick_random(list(_FREEFORM_ARCHETYPES.keys()))
+    if sc_tpl is not None:
+        arch_name = sc_tpl.name
+        base_arch = _resolve_standard_occupation_key(
+            RuleSystem.FREEFORM, sc_tpl.base_occupation or sc_tpl.name
         )
-    traits, flaws, items = _FREEFORM_ARCHETYPES[arch_key]
-    free_attrs = dict(
-        _FREEFORM_ATTRIBUTES.get(
-            arch_key,
-            {"体魄": 1, "机敏": 1, "洞察": 1, "口才": 0},
+        default_traits, default_flaws, default_items = (
+            _FREEFORM_ARCHETYPES[base_arch]
+            if base_arch and base_arch in _FREEFORM_ARCHETYPES
+            else (
+                [f"{arch_name}专长", "临场应变", "敏锐直觉"],
+                ["好奇心过剩"],
+                ["随身记录仪", "应急补给包", "便携照明具"],
+            )
         )
-    )
+        traits = list(sc_tpl.traits[:3]) if sc_tpl.traits else list(default_traits)
+        flaws = list(sc_tpl.flaws[:2]) if sc_tpl.flaws else list(default_flaws)
+        items = list(sc_tpl.inventory[:6]) if sc_tpl.inventory else list(default_items)
+        if sc_tpl.attributes:
+            free_attrs = {
+                k: max(-1, min(2, int(sc_tpl.attributes.get(k, 0))))
+                for k in ("体魄", "机敏", "洞察", "口才")
+            }
+        else:
+            free_attrs = dict(
+                _FREEFORM_ATTRIBUTES.get(
+                    base_arch or "",
+                    {"体魄": 1, "机敏": 1, "洞察": 1, "口才": 0},
+                )
+            )
+        race = pick_random(sc_tpl.races) if sc_tpl.races else "人类"
+        if sc_tpl.background_hint:
+            background = f"{sc_tpl.background_hint}，脑海里隐约回荡着群起献策的奇异低语。"
+        elif scenario is not None:
+            background = f"投身《{scenario.title}》宏大旅程的{race}{arch_name}，脑海里隐约回荡着群起献策的奇异低语。"
+        else:
+            background = f"原本只想安稳度日的{arch_name}，却在某个普通夜晚听见了脑海里群起献策的声音。"
+    else:
+        arch_name = (
+            _resolve_standard_occupation_key(RuleSystem.FREEFORM, occupation_hint)
+            or pick_random(list(_FREEFORM_ARCHETYPES.keys()))
+        )
+        traits, flaws, items = _FREEFORM_ARCHETYPES[arch_name]
+        free_attrs = dict(
+            _FREEFORM_ATTRIBUTES.get(
+                arch_name,
+                {"体魄": 1, "机敏": 1, "洞察": 1, "口才": 0},
+            )
+        )
+        race = "人类"
+        background = f"原本只想安稳度日的{arch_name}，却在某个普通夜晚听见了脑海里群起献策的声音。"
+
     sheet = CharacterSheet(
         group_umo=group_umo,
         rule_system=RuleSystem.FREEFORM,
         status=CharacterStatus.DRAFT,
         name=name,
-        occupation=arch_key,
-        race="人类",
+        occupation=arch_name,
+        race=race,
         age=20 + sum(roll_ndm(1, 10)),
         personality=personality,
-        background=f"原本只想安稳度日的{arch_key}，却在某个普通夜晚听见了脑海里群起献策的声音。",
+        background=background,
         hp=6,
         hp_max=6,
         san=6,
@@ -1171,6 +1333,7 @@ def sanitize_custom_character(
     rule_system: RuleSystem,
     raw_data: dict[str, Any],
     fallback_description: str = "",
+    scenario: ScenarioDefinition | None = None,
 ) -> CharacterSheet:
     """对 LLM 生成的定制角色卡进行严格数值边界校验，防止超模。
 
@@ -1179,11 +1342,18 @@ def sanitize_custom_character(
         rule_system: 规则体系。
         raw_data: LLM 输出的 JSON 字典。
         fallback_description: 原始玩家描述（用于缺省背景兜底）。
+        scenario: 可选当前已选模组定义（用于底稿兜底与模组专属职业主动技映射）。
 
     Returns:
         校验合法后的草稿态 CharacterSheet。
     """
-    base = generate_random_character(group_umo, rule_system)
+    raw_occ_hint = str(raw_data.get("occupation", "")).strip() if isinstance(raw_data, dict) else ""
+    base = generate_random_character(
+        group_umo,
+        rule_system,
+        occupation_hint=raw_occ_hint,
+        scenario=scenario,
+    )
     if not isinstance(raw_data, dict):
         if fallback_description:
             base.background = fallback_description[:180]
@@ -1326,7 +1496,17 @@ def sanitize_custom_character(
         base.hp = base.hp_max = 6
         base.san = base.san_max = 6
 
-    assign_class_abilities(base, overwrite=True)
+    matched_sc_tpl = (
+        _match_scenario_occupation(rule_system, base.occupation, scenario)
+        if scenario is not None and scenario.occupations and base.occupation
+        else None
+    )
+    ability_override = (
+        matched_sc_tpl.base_occupation
+        if matched_sc_tpl is not None and matched_sc_tpl.base_occupation
+        else ""
+    )
+    assign_class_abilities(base, overwrite=True, occupation_override=ability_override)
     return base
 
 

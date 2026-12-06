@@ -13,6 +13,56 @@ tags:
   - 黑暗时代
   - 极寒生存
   - 史诗宿命
+era_style: 公元 10 世纪北欧与英格兰黑暗时代（严寒中世纪冰海与荒岛，身着羊毛厚袍、毛皮披风、锁子甲与皮靴；严禁出现枪械、相机、手电筒、塑料等近现代物品）
+occupations:
+  - name: 英格兰斥候
+    base_occupation: 退伍军人
+    aliases: [斥候, 侦察兵, 士兵, 哨兵]
+    skills: [侦查, 潜行, 生存, 格斗, 攀爬, 聆听]
+    inventory: [铁刃短剑, 厚狼皮斗篷, 打火镰与火绒, 风干咸肉]
+    background_hint: 奉东盎格利亚领主密令出海探查北海冰岛异象的精锐斥候
+  - name: 撒克逊修士
+    base_occupation: 神秘学者
+    aliases: [修士, 神父, 牧师, 学者]
+    skills: [神秘学, 历史, 图书馆使用, 外语, 说服, 心理学]
+    inventory: [羊皮经卷, 木质十字架, 鹅毛笔与墨囊, 蜂蜡火烛]
+    background_hint: 精通拉丁文与古籍考据、随队记录北海异闻的修道院修士
+  - name: 草药医者
+    base_occupation: 急诊医生
+    aliases: [医者, 医生, 药师]
+    skills: [急救, 医学, 生存, 侦查, 心理学, 聆听]
+    inventory: [麻布药囊, 止血草药(x2), 骨柄小刀, 亚麻绷带]
+    background_hint: 随船照料冻伤与箭创、熟知北地草药配方的巡游医者
+  - name: 北海领航员
+    base_occupation: 考古学家
+    aliases: [水手, 船员, 领航员, 航海家]
+    skills: [侦查, 攀爬, 生存, 聆听, 格斗, 历史]
+    inventory: [日影木罗盘, 鲸油提灯, 结实麻绳, 海盐皮囊]
+    background_hint: 久经北海风浪、熟悉维京长船航道与寒潮规律的老练领航员
+  - name: 王室密使
+    base_occupation: 私家侦探
+    aliases: [密使, 密探, 侦探, 间谍]
+    skills: [侦查, 心理学, 话术, 潜行, 撬锁, 聆听]
+    inventory: [蜡封密令筒, 防身短匕, 厚羊毛旅行斗篷, 银币袋]
+    background_hint: 奉命暗中调查丹麦维京舰队动向的英格兰王室密使
+  - name: 宫廷吟游史官
+    base_occupation: 悬疑作家
+    aliases: [史官, 诗人, 作家, 歌者]
+    skills: [历史, 话术, 说服, 心理学, 神秘学, 聆听]
+    inventory: [古诗抄本, 木制小竖琴, 羊皮笔记, 防寒皮帽]
+    background_hint: 熟稔盎格鲁-撒克逊与北欧诸神古谣、受托记录冰岛异闻的宫廷史官
+  - name: 铁匠护卫
+    base_occupation: 警探
+    aliases: [铁匠, 护卫, 战士, 佣兵]
+    skills: [格斗, 侦查, 攀爬, 生存, 聆听, 估价]
+    inventory: [手斧, 圆木盾, 厚皮护腕, 松脂火把(x2)]
+    background_hint: 臂力过人、受雇随行护卫勘察队的英格兰重手铁匠护卫
+  - name: 极地猎手
+    base_occupation: 摄影师
+    aliases: [猎手, 猎人, 弓手, 维京猎人]
+    skills: [射击, 潜行, 生存, 侦查, 聆听, 攀爬]
+    inventory: [紫杉猎弓与箭袋, 剥皮小刀, 兽皮雪靴, 熏鹿肉]
+    background_hint: 惯在寒风雪原追踪野兽与寒潮足迹的北境资深猎手
 summary: 10 世纪凛冬，英格兰与丹麦之间的北海骤然浮现一座白雾笼罩的巨大冰岛。身负英格兰秘密侦查使命的调查员踏上永冻浮岛，迎面撞上的不仅是死敌维京先遣队、永不解冻的冻僵尸骸与刺骨寒风幽灵，更有 75 万年前意图令世界陷入无光永冬的旧日支配者「白色蠕虫」日利姆·夏伊科斯，以及沉睡在冰碑青铜圣剑中等待天命之人的远古大巫师。
 initial_location: 北海神秘冰岛（伊基尔斯） · 南端冰岩海岸
 initial_time: 公元 10 世纪 · 严冬白昼（距接应帆船返航剩余 7 天）

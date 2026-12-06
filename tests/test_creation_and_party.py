@@ -1308,3 +1308,168 @@ async def test_select_scenario_without_topic_includes_scenario_titles(
         assert "名称：《狂野逐羊》" in payload.text
     finally:
         await orch.shutdown()
+
+
+def test_builtin_scenarios_define_valid_occupation_pools() -> None:
+    """验证全部内置模组均配置了时代基调与专属/推荐职业池，且随机车卡严格命中对应池与主动技。"""
+    repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
+    scenarios = repo.list_scenarios()
+    assert len(scenarios) >= 7
+
+    for sc in scenarios:
+        assert sc.era_style.strip(), f"模组《{sc.title}》缺少 era_style 时代基调"
+        assert len(sc.occupations) >= 6, f"模组《{sc.title}》推荐职业池过少"
+        allowed_names = {t.name for t in sc.occupations}
+        for _ in range(15):
+            sheet = generate_random_character("g_sc_pool", sc.rule_system, scenario=sc)
+            assert sheet.occupation in allowed_names, (
+                f"模组《{sc.title}》随机车卡职业 {sheet.occupation!r} 未落在模组职业池 {allowed_names}"
+            )
+            if sc.rule_system != RuleSystem.FREEFORM:
+                assert len(sheet.abilities) >= 2, f"模组《{sc.title}》职业 {sheet.occupation} 应装配主动技"
+            else:
+                assert sheet.abilities == []
+
+    # 验证跨时代模组不会混入错误时代的默认职业或装备
+    winter = repo.find_scenario("永冬之岛")
+    assert winter is not None
+    for _ in range(20):
+        c = generate_random_character("g_winter", winter.rule_system, scenario=winter)
+        assert c.occupation not in {"摄影师", "民俗记者", "警探"}
+        assert "双反胶片相机" not in c.inventory
+        assert "左轮手枪" not in c.inventory
+
+    astra = repo.find_scenario("直达天际")
+    assert astra is not None
+    for _ in range(20):
+        c = generate_random_character("g_astra", astra.rule_system, scenario=astra)
+        assert c.occupation not in {"倒霉夜班便利店员", "半吊子除灵学徒"}
+        assert c.race != "人类"
+        assert sum(c.attributes.values()) == 3
+
+
+def test_scenario_occupation_hint_alias_base_and_escape_hatch() -> None:
+    """验证模组职业池支持别名命中、标准职业映射命中，同时允许玩家显式指定池外合法标准职业。"""
+    repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
+    winter = repo.find_scenario("永冬之岛")
+    elegy = repo.find_scenario("寂静挽歌")
+    astra = repo.find_scenario("直达天际")
+    assert winter is not None and elegy is not None and astra is not None
+
+    # 1. 别名命中《永冬之岛》的「英格兰斥候」，且主动技映射到退伍军人池（含「压制射击/战术掩护」类非兜底池）
+    scout = generate_random_character(
+        "g_hint", winter.rule_system, occupation_hint="斥候", scenario=winter
+    )
+    assert scout.occupation == "英格兰斥候"
+    assert "铁刃短剑" in scout.inventory
+    assert len(scout.abilities) == 3
+
+    # 2. 标准职业名「医生」映射到《永冬之岛》的「草药医者」（base_occupation=急诊医生）
+    healer = generate_random_character(
+        "g_hint", winter.rule_system, occupation_hint="医生", scenario=winter
+    )
+    assert healer.occupation == "草药医者"
+    assert healer.skills["急救"] >= 70
+    assert any(ab.kind == "heal" for ab in healer.abilities)
+
+    # 3. 玩家在《寂静挽歌》中显式指定池外标准 D&D 职业「野蛮人」时，仍尊重玩家指定
+    barb = generate_random_character(
+        "g_hint", elegy.rule_system, occupation_hint="野蛮人", scenario=elegy
+    )
+    assert barb.occupation == "野蛮人"
+
+    # 4. Freeform 科幻模组《直达天际》别名命中
+    captain = generate_random_character(
+        "g_hint", astra.rule_system, occupation_hint="舰长", scenario=astra
+    )
+    assert captain.occupation == "星舰舰队统帅"
+    assert captain.attributes["体魄"] == 2
+
+
+@pytest.mark.asyncio
+async def test_select_scenario_and_random_roll_bind_to_scenario_pool_and_era_style(
+    tmp_path: Path,
+) -> None:
+    """验证选团展示模组推荐职业池，且主角与队友随机车卡均绑定模组职业池并透传 era_style。"""
+    persona = BotPersonaProfile(
+        persona_id="p_winter",
+        name="洛可",
+        system_prompt="银发蓝瞳的少女，性格沉稳爱吐槽，日常穿现代毛衣。",
+    )
+    fake_llm = FakeLlmBackend(
+        [
+            # 主角人格本地化提炼
+            json.dumps(
+                {
+                    "name": "洛可",
+                    "race": "人类",
+                    "occupation": "撒克逊修士",
+                    "appearance": "银发蓝瞳，披着厚重灰褐羊毛修士长袍与毛皮短披风，腰悬木质十字架与蜂蜡烛袋。",
+                    "personality": "表面冷静克制，内心吐槽不断",
+                    "background": "奉修道院之命随英格兰勘察队登岛记录北海异象，耳畔忽闻陌生低语。",
+                    "traits": ["古籍考据", "沉着冷静"],
+                    "flaws": ["不善近身搏杀"],
+                    "inventory": ["羊皮经卷", "木质十字架", "蜂蜡火烛"],
+                },
+                ensure_ascii=False,
+            ),
+            # 队友随机卡润色
+            json.dumps(
+                {
+                    "name": "奥斯瓦尔德",
+                    "occupation": "英格兰斥候",
+                    "appearance": "身披厚狼皮斗篷与硬皮护甲的精干青年，腰佩铁刃短剑。",
+                    "personality": "警觉果断、嘴硬心软",
+                    "background": "东盎格利亚边境斥候，随洛可一同踏上永冬冰岛侦查维京动向。",
+                    "traits": ["雪原追踪", "敏锐哨觉"],
+                    "flaws": ["警惕过度"],
+                    "inventory": ["铁刃短剑", "厚狼皮斗篷", "打火镰与火绒"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    storage = TrpgStorage(tmp_path / "sc_occ_e2e.db")
+    repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(fake_llm),
+        scenarios=repo,
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        persona_provider=FakePersonaProvider(persona),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            use_astrbot_persona=True,
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:88202"
+    try:
+        await orch.bind_group(umo, "admin")
+        sel = await orch.select_scenario(umo, "永冬之岛")
+        assert "本模组推荐职业池" in sel.text
+        assert "英格兰斥候" in sel.text
+        assert "撒克逊修士" in sel.text
+
+        # 主角随机车卡（指定别名「修士」）
+        protag_res = await orch.create_random_character(umo, occupation_hint="修士")
+        assert "撒克逊修士" in protag_res.text
+
+        # 队友随机车卡（指定别名「斥候」）
+        comp_res = await orch.create_user_random_character(
+            umo, "u1", "阿强", occupation_hint="斥候"
+        )
+        assert "英格兰斥候" in comp_res.text
+
+        # 校验两次 LLM 调用均已收到《永冬之岛》的 10 世纪黑暗时代 era_style，避免 1920s 时代穿帮
+        assert len(fake_llm.calls) == 2
+        for call in fake_llm.calls:
+            assert "公元 10 世纪北欧与英格兰黑暗时代" in call["system_prompt"]
+            assert "公元 10 世纪北欧与英格兰黑暗时代" in call["user_prompt"]
+            assert "1920s" not in call["system_prompt"]
+    finally:
+        await orch.shutdown()

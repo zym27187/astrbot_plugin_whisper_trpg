@@ -17,6 +17,7 @@ from ..core.models import (
     PartyMember,
     PartyMemberStatus,
     RuleSystem,
+    ScenarioDefinition,
 )
 from ..core.rules import (
     allocate_dnd_stat_points,
@@ -40,23 +41,27 @@ class PartyMixin:
 
     async def _resolve_companion_context(
         self, group_umo: str
-    ) -> tuple[RuleSystem, str, str, str] | None:
-        """确定群友车队友卡所绑定的本局规则与模组背景（活跃团 > 筹备选团；均无则返回 None）。"""
+    ) -> tuple[RuleSystem, str, str, str, ScenarioDefinition | None] | None:
+        """确定群友车队友卡所绑定的本局规则、模组背景与模组定义（活跃团 > 筹备选团；均无则返回 None）。"""
         campaign = await self._storage.get_active_campaign(group_umo)
         if campaign is not None:
+            sc = self._resolve_scenario_definition(title=campaign.title)
             return (
                 campaign.rule_system,
                 campaign.title,
-                "",
+                sc.summary if sc else "",
                 campaign.world_state.current_narration,
+                sc,
             )
         prep = await self._storage.get_preparation(group_umo)
         if prep is not None:
+            sc = self._resolve_scenario_definition(prep.scenario_slug, prep.title)
             return (
                 prep.rule_system,
                 prep.title,
                 prep.summary,
                 prep.opening_scene,
+                sc,
             )
         return None
 
@@ -82,7 +87,7 @@ class PartyMixin:
                         "锁定规则后再车队友卡！"
                     )
                 )
-            rule_system, scenario_title, scenario_summary, opening_scene = ctx
+            rule_system, scenario_title, scenario_summary, opening_scene, scenario = ctx
             await self._storage.archive_characters_by_status(
                 group_umo,
                 CharacterStatus.ACTIVE,
@@ -94,6 +99,7 @@ class PartyMixin:
                 rule_system=rule_system,
                 name_hint=user_name[:12] if user_name else "",
                 occupation_hint=occupation_hint,
+                scenario=scenario,
             )
             sheet.role_type = CharacterRole.COMPANION
             sheet.owner_user_id = user_id
@@ -130,6 +136,7 @@ class PartyMixin:
                     scenario_title=scenario_title,
                     scenario_summary=scenario_summary,
                     opening_scene=opening_scene,
+                    era_style=scenario.era_style if scenario else "",
                 )
                 if not enriched:
                     enrich_error = "模型未返回有效 JSON 格式的队友设定"
@@ -230,7 +237,7 @@ class PartyMixin:
                         "锁定规则后再定制队友卡！"
                     )
                 )
-            rule_system, scenario_title, scenario_summary, opening_scene = ctx
+            rule_system, scenario_title, scenario_summary, opening_scene, scenario = ctx
             llm_error: str | None = None
             try:
                 raw_data = await self._llm.generate_custom_character(
@@ -242,6 +249,12 @@ class PartyMixin:
                     scenario_summary=scenario_summary,
                     opening_scene=opening_scene,
                     is_companion=True,
+                    era_style=scenario.era_style if scenario else "",
+                    recommended_occupations=(
+                        [t.name for t in scenario.occupations]
+                        if scenario and scenario.occupations
+                        else None
+                    ),
                 )
                 if not raw_data:
                     llm_error = "模型未返回有效 JSON 格式的角色设定"
@@ -262,6 +275,7 @@ class PartyMixin:
                 rule_system=rule_system,
                 raw_data=raw_data,
                 fallback_description=description.strip(),
+                scenario=scenario,
             )
             sheet.role_type = CharacterRole.COMPANION
             sheet.owner_user_id = user_id
@@ -667,6 +681,7 @@ class PartyMixin:
             ctx = await self._resolve_companion_context(group_umo)
             scenario_title = ctx[1] if ctx else "自由冒险"
             scenario_summary = ctx[2] if ctx else ""
+            tweak_sc = ctx[4] if ctx else None
 
             try:
                 adapted = await self._llm.adapt_character_to_scenario(
@@ -677,6 +692,7 @@ class PartyMixin:
                     user_instruction=(
                         f"（注意：这是独立随行队友，不要写主角专属的脑内低语）{cleaned_inst}"
                     ),
+                    era_style=tweak_sc.era_style if tweak_sc else "",
                 )
                 if not adapted:
                     raise ValueError("模型未返回有效微调 JSON")

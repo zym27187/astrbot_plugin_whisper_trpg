@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-from .models import RuleSystem, ScenarioDefinition
+from .models import RuleSystem, ScenarioDefinition, ScenarioOccupationTemplate
 from .rules import parse_rule_system
 
 try:
@@ -89,7 +89,63 @@ class ScenarioRepository:
                 tags=[str(x).strip() for x in list(raw.get("tags", [])) if str(x).strip()],
                 min_players=min_players,
                 max_players=max_players,
+                era_style=str(raw.get("era_style", "")).strip(),
+                occupations=self._parse_occupations(raw.get("occupations")),
             )
         except Exception as exc:
             logger.warning("加载模组文件失败 %s: %s", path, exc)
             return None
+
+    @staticmethod
+    def _parse_occupations(raw_occupations: Any) -> list[ScenarioOccupationTemplate]:
+        """解析 YAML 中可选的模组专属/推荐职业列表（支持简写字符串与完整对象）。"""
+        if not isinstance(raw_occupations, list):
+            return []
+
+        def _str_list(val: Any, limit: int = 12) -> list[str]:
+            if not isinstance(val, list):
+                return []
+            return [str(x).strip() for x in val if str(x).strip()][:limit]
+
+        result: list[ScenarioOccupationTemplate] = []
+        seen_names: set[str] = set()
+        for item in raw_occupations:
+            if isinstance(item, str):
+                name = item.strip()[:20]
+                if not name or name in seen_names:
+                    continue
+                seen_names.add(name)
+                result.append(ScenarioOccupationTemplate(name=name, base_occupation=name))
+                continue
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip()[:20]
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            raw_attrs = item.get("attributes")
+            attrs: dict[str, int] = {}
+            if isinstance(raw_attrs, dict):
+                for k, v in raw_attrs.items():
+                    key = str(k).strip()
+                    if not key:
+                        continue
+                    try:
+                        attrs[key] = int(v)
+                    except (TypeError, ValueError):
+                        continue
+            result.append(
+                ScenarioOccupationTemplate(
+                    name=name,
+                    base_occupation=str(item.get("base_occupation", "")).strip()[:20],
+                    aliases=_str_list(item.get("aliases"), limit=10),
+                    skills=_str_list(item.get("skills"), limit=10),
+                    inventory=_str_list(item.get("inventory"), limit=8),
+                    traits=_str_list(item.get("traits"), limit=4),
+                    flaws=_str_list(item.get("flaws"), limit=3),
+                    attributes=attrs,
+                    races=_str_list(item.get("races"), limit=10),
+                    background_hint=str(item.get("background_hint", "")).strip()[:180],
+                )
+            )
+        return result

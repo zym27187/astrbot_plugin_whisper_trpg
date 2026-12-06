@@ -37,9 +37,10 @@ class CreationLlmMixin:
         scenario_title: str = "",
         scenario_summary: str = "",
         opening_scene: str = "",
+        era_style: str = "",
     ) -> dict[str, Any]:
         """将 AstrBot 当前人格按目标规则与已选模组世界观本地化转译为跑团角色档案（保留灵魂、杜绝原文照抄）。"""
-        localization_guide = _build_rule_localization_guide(rule_system)
+        localization_guide = _build_rule_localization_guide(rule_system, era_style=era_style)
         chassis_rule = (
             "6. 【规则职业与技能底盘一致性】本次随机车卡已由骰子引擎掷出基础职业、属性与核心技能。"
             "你输出的 occupation、appearance（整套职业服饰与配色）、background 与 inventory 必须紧密围绕已掷出的规则职业和技能体系来设计"
@@ -93,6 +94,8 @@ class CreationLlmMixin:
         scenario_block = ""
         if scenario_title.strip():
             sc_lines = [f"模组标题：《{scenario_title.strip()}》"]
+            if era_style.strip():
+                sc_lines.append(f"模组时代与画风基调：{era_style.strip()}")
             if scenario_summary.strip():
                 sc_lines.append(f"模组简介：{scenario_summary.strip()[:300]}")
             if opening_scene.strip():
@@ -124,9 +127,12 @@ class CreationLlmMixin:
         opening_scene: str = "",
         scenario_summary: str = "",
         user_instruction: str = "",
+        era_style: str = "",
     ) -> dict[str, Any]:
         """开团时按模组世界观对主角身份/着装外貌/入场背景做入戏本地化微调，同时严格保留核心人格与标志特征。"""
-        localization_guide = _build_rule_localization_guide(character.rule_system)
+        localization_guide = _build_rule_localization_guide(
+            character.rule_system, era_style=era_style
+        )
         system_prompt = (
             "你是资深 TRPG 守秘人与人设本地化顾问。现在要把一个已关联 Bot 本体人格的主角放入一部新模组中。\n"
             f"当前规则：{rule_system_label(character.rule_system)}。\n"
@@ -153,7 +159,8 @@ class CreationLlmMixin:
             f"{character.persona_prompt[:1200] if character.persona_prompt else '无'}\n\n"
             f"【即将游玩的模组】\n"
             f"标题：《{scenario_title}》\n"
-            f"简介：{scenario_summary or '无'}\n"
+            + (f"时代与画风基调：{era_style.strip()}\n" if era_style.strip() else "")
+            + f"简介：{scenario_summary or '无'}\n"
             f"开场场景：{opening_scene[:500]}"
             + (
                 f"\n\n【玩家指定微调要求】\n{user_instruction.strip()[:260]}"
@@ -180,9 +187,11 @@ class CreationLlmMixin:
         scenario_summary: str = "",
         opening_scene: str = "",
         is_companion: bool = False,
+        era_style: str = "",
+        recommended_occupations: list[str] | None = None,
     ) -> dict[str, Any]:
         """根据玩家自然语言描述（可叠加当前 AstrBot 人格与已选模组背景并做世界观本地化）生成定制角色卡 JSON。"""
-        localization_guide = _build_rule_localization_guide(rule_system)
+        localization_guide = _build_rule_localization_guide(rule_system, era_style=era_style)
         if is_companion:
             persona_rule = (
                 "本次车卡创建的是【群友操控的独立随行队友】而非主角：请完全围绕玩家描述独立创作该队友的姓名、外貌装扮、性格与来历，"
@@ -235,6 +244,12 @@ class CreationLlmMixin:
         scenario_block = ""
         if scenario_title.strip():
             sc_lines = [f"模组标题：《{scenario_title.strip()}》"]
+            if era_style.strip():
+                sc_lines.append(f"模组时代与画风基调：{era_style.strip()}")
+            if recommended_occupations:
+                sc_lines.append(
+                    f"本模组推荐职业参考：{'、'.join(recommended_occupations[:10])}"
+                )
             if scenario_summary.strip():
                 sc_lines.append(f"模组简介：{scenario_summary.strip()[:300]}")
             if opening_scene.strip():
@@ -264,9 +279,10 @@ class CreationLlmMixin:
         scenario_title: str = "",
         scenario_summary: str = "",
         opening_scene: str = "",
+        era_style: str = "",
     ) -> dict[str, Any]:
         """为真随机掷出的群友队友底盘生成丰满、贴合本局模组世界观的外貌、性格、背景、特质与装备。"""
-        localization_guide = _build_rule_localization_guide(rule_system)
+        localization_guide = _build_rule_localization_guide(rule_system, era_style=era_style)
         scenario_rule = (
             "5. 【贴合本局模组】请让该队友的外貌着装（含气候/时代细节）、来历背景与同行契机天然融入本局模组世界观，且严禁剧透未知幕后真相。\n"
             if scenario_title.strip()
@@ -299,6 +315,8 @@ class CreationLlmMixin:
         sc_lines: list[str] = []
         if scenario_title.strip():
             sc_lines.append(f"模组标题：《{scenario_title.strip()}》")
+        if era_style.strip():
+            sc_lines.append(f"模组时代与画风基调：{era_style.strip()}")
         if scenario_summary.strip():
             sc_lines.append(f"模组简介：{scenario_summary.strip()[:300]}")
         if opening_scene.strip():
