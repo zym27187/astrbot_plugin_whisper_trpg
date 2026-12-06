@@ -655,6 +655,88 @@ class PlayLlmMixin:
             logger.warning("滚动剧情摘要压缩失败（%s），保留原摘要", format_llm_error(exc))
             return existing_summary
 
+    async def generate_campaign_epilogue(
+        self,
+        *,
+        umo: str,
+        character: CharacterSheet,
+        campaign: CampaignState,
+        turns: list[TurnRecord],
+        ending_type: str = "",
+        companions: list[CharacterSheet] | None = None,
+    ) -> str:
+        """在自然结团时紧接终局正文生成一段沉浸式终幕后日谈。"""
+        system_prompt = (
+            "你是 TRPG 守秘人（DM）。这场冒险刚刚正式落幕，请你紧接终局最后一幕，用富有电影尾声质感和余韵的中文笔触，"
+            "撰写一段 260~460 字的「终幕后日谈」：\n"
+            "1. 【世界余波与真相落定】交代事件结束数日、数周或数月后的余波，以及关键地点与重要 NPC 的后续下落；"
+            "若下方【模组隐藏结局参考】中包含专属后日谈意象，优先自然融入，但必须严格尊重本局实际达成的结局走向，绝不强行照搬与实况矛盾的桥段；\n"
+            "2. 【主角与随行队友归宿】依次交代主角（若已阵亡或理智崩解，则刻画悲壮悼念、遗物回响或宿命定格；若生还则描写归途与新的生活）"
+            "以及每位随行队友的结局去向；\n"
+            "3. 【落幕定格】结尾用一句有画面感或余味的镜头收束全剧；\n"
+            "4. 严禁出现任何系统/规则术语（如 HP、SAN、检定、骰子、回合、脑内低语、玩家等），严禁使用 `#` 等 Markdown 标题语法，直接输出纯文本叙事。"
+        )
+        recent_lines: list[str] = []
+        for t in turns[-4:]:
+            recent_lines.append(
+                f"第{t.turn_no}回合：行动「{t.bot_decision[:80]}」→ 演绎「{t.dm_narration[:240]}」"
+            )
+        comp_lines: list[str] = []
+        for comp in companions or []:
+            state_tag = "重伤倒地" if comp.hp <= 0 else "生还"
+            comp_lines.append(
+                f"- {comp.name}（{comp.occupation}｜{state_tag}｜特质：{'、'.join(comp.traits[:3]) or '无'}）"
+            )
+        comp_block = "\n".join(comp_lines) or "无（主角独自走完此行）"
+
+        npc_lines = (
+            "；".join(f"{k}：{v}" for k, v in list(campaign.world_state.npcs.items())[:10])
+            or "暂无"
+        )
+        clues_text = "；".join(campaign.world_state.clues[-12:]) or "暂无"
+        secret_ending_parts: list[str] = []
+        if isinstance(campaign.scenario_secret, dict):
+            for key in ("ending_conditions", "core_truth", "key_npcs", "ending_epilogue"):
+                val = campaign.scenario_secret.get(key)
+                if val:
+                    val_str = (
+                        val
+                        if isinstance(val, str)
+                        else json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    secret_ending_parts.append(f"{key}: {val_str[:500]}")
+        secret_block = "\n".join(secret_ending_parts) or "（无预设结局大纲，请依实况自由收束）"
+
+        protag_status = (
+            "已阵亡"
+            if character.status.value == "dead" or character.hp <= 0
+            else (
+                "理智彻底崩解"
+                if character.rule_system == RuleSystem.COC7_LITE and character.san <= 0
+                else "生还"
+            )
+        )
+        ending_label = ending_type.strip() or ("悲剧落幕" if protag_status != "生还" else "冒险完结")
+        user_prompt = (
+            f"剧本：《{campaign.title}》（共 {campaign.turn_count} 回合）\n"
+            f"最终结局定性：{ending_label}\n"
+            f"主角：{character.name}（{character.occupation}｜状态：{protag_status}｜性格：{'、'.join(character.traits[:4]) or '无'}｜重要物品：{'、'.join(character.inventory[:8]) or '无'}）\n"
+            f"随行队友：\n{comp_block}\n"
+            f"终局场景：{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
+            f"长期剧情摘要：{campaign.story_summary or '无'}\n"
+            f"已揭晓线索：{clues_text}\n"
+            f"重要 NPC 印象：{npc_lines}\n"
+            f"【模组隐藏结局参考（仅作意象取材，必须服从下方实况结局）】\n{secret_block}\n"
+            f"【终局前后的关键实况】\n" + ("\n".join(recent_lines) or campaign.world_state.current_narration[:400])
+        )
+        text = await self._backend.complete(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        return text.strip()[:900]
+
     async def generate_campaign_report(
         self,
         *,
@@ -673,11 +755,16 @@ class PlayLlmMixin:
             who = "、".join(w.user_name for w in t.whispers[:4]) or "神秘低语"
             dice = f"（{t.dice_result.skill_or_stat}:{t.dice_result.outcome.label_zh}）" if t.dice_result else ""
             highlights.append(f"R{t.turn_no}[{who}]: {t.bot_decision[:60]}{dice}")
+        epilogue_note = (
+            f"\n终幕后日谈梗概：{campaign.world_state.ending_summary[:240]}"
+            if campaign.world_state.ending_summary
+            else ""
+        )
         user_prompt = (
             f"剧本：《{campaign.title}》（共 {campaign.turn_count} 回合，状态：{campaign.phase.value}）\n"
             f"主角：{character.name}（{character.occupation}，HP {character.hp}/{character.hp_max}，SAN {character.san}/{character.san_max}）\n"
             f"长期摘要：{campaign.story_summary or '无'}\n"
-            f"已发现线索：{'；'.join(campaign.world_state.clues) or '无'}\n"
+            f"已发现线索：{'；'.join(campaign.world_state.clues) or '无'}{epilogue_note}\n"
             f"关键回合：\n" + "\n".join(highlights)
         )
         try:

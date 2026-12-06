@@ -1267,6 +1267,8 @@ class TurnMixin:
                             )
                 if not ended and character.rule_system == RuleSystem.COC7_LITE and character.san <= 0:
                     ended = True
+                    if not state_patch.ending_type:
+                        state_patch.ending_type = "主角理智彻底崩解"
 
                 # 关键节点三层审批（先审批再更新 visited_locations）
                 cg_decision = evaluate_key_moment(
@@ -1366,6 +1368,35 @@ class TurnMixin:
 
                 if ended:
                     all_turns = await self._storage.get_all_turns(int(campaign.id or 0))
+                    epilogue = ""
+                    try:
+                        epilogue = (
+                            await self._llm.generate_campaign_epilogue(
+                                umo=group_umo,
+                                character=character,
+                                campaign=campaign,
+                                turns=all_turns,
+                                ending_type=state_patch.ending_type,
+                                companions=next_active_companions,
+                            )
+                        ).strip()
+                    except Exception as exc:
+                        logger.warning(
+                            "终幕后日谈 LLM 生成失败（%s），将跳过后日谈直接推送战报",
+                            format_llm_error(exc),
+                        )
+                    if epilogue:
+                        campaign.world_state.ending_summary = epilogue
+                        try:
+                            await self._storage.save_campaign(campaign)
+                        except Exception as save_exc:
+                            logger.warning("保存终幕后日谈失败: %s", save_exc)
+                        turn_segments.append(
+                            ForwardSegment(
+                                sender=f"🌅 终幕后日谈 · 《{campaign.title}》",
+                                text=epilogue,
+                            )
+                        )
                     try:
                         report = await self._llm.generate_campaign_report(
                             umo=group_umo,

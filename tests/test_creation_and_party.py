@@ -638,6 +638,8 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
                 },
                 ensure_ascii=False,
             ),
+            # 局 2 自然完结终幕后日谈
+            "潮汐退去后的港湾迎来了久违的宁静，主角与李四沿着晨光踏上新的旅途。",
             # 局 2 自然完结战报
             "第二局《沉没礼拜堂》达成好结局！",
         ]
@@ -728,6 +730,11 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
         assert await storage.get_active_campaign(umo) is None
         assert await storage.get_latest_character(umo, CharacterStatus.ACTIVE) is None
         assert any("一团一卡" in m[1].text for m in messenger.sent)
+        end_senders = [seg.sender for seg in messenger.sent[-1][1].segments]
+        assert any("终幕后日谈" in s for s in end_senders)
+        assert next(i for i, s in enumerate(end_senders) if "终幕后日谈" in s) < next(
+            i for i, s in enumerate(end_senders) if "冒险落幕" in s
+        )
     finally:
         await orchestrator.shutdown()
 

@@ -1156,14 +1156,21 @@ class CampaignMixin:
             return ReplyPayload(
                 text=f"⚠️ 战报生成失败：{err_desc}\n请稍后重新发送 `/trpg 战报`。"
             )
-        return ReplyPayload(
-            segments=[
+        segments: list[ForwardSegment] = []
+        if campaign.world_state.ending_summary:
+            segments.append(
                 ForwardSegment(
-                    sender=f"📖 跑团战报 · 《{campaign.title}》",
-                    text=report,
+                    sender=f"🌅 终幕后日谈 · 《{campaign.title}》",
+                    text=campaign.world_state.ending_summary,
                 )
-            ]
+            )
+        segments.append(
+            ForwardSegment(
+                sender=f"📖 跑团战报 · 《{campaign.title}》",
+                text=report,
+            )
         )
+        return ReplyPayload(segments=segments)
 
     async def free_roll_payload(
         self,

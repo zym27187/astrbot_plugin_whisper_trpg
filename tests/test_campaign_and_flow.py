@@ -1015,6 +1015,8 @@ async def test_protagonist_dying_two_turn_rescue_and_timeout_death(tmp_path: Pat
                 },
                 ensure_ascii=False,
             ),
+            # R5 结束后触发定期滚动剧情摘要压缩（summary_interval_turns=5）
+            "主角历经落石与暗箭重伤，一度靠药水拉回性命，如今再度濒死危在旦夕。",
             # R6: 仍未救回 -> 倒计时归零，正式阵亡结团！
             json.dumps(
                 {
@@ -1024,6 +1026,8 @@ async def test_protagonist_dying_two_turn_rescue_and_timeout_death(tmp_path: Pat
                 },
                 ensure_ascii=False,
             ),
+            # 终幕后日谈
+            "数日后，森林深处仍回荡着星夜的微风，人们在石碑前放下了主角遗留的徽章。",
             # 终局战报
             "悲壮的冒险落幕战报。",
         ]
@@ -1090,6 +1094,7 @@ async def test_protagonist_dying_two_turn_rescue_and_timeout_death(tmp_path: Pat
         assert await storage.get_active_campaign(umo) is None
         latest = await storage.get_latest_campaign(umo)
         assert latest is not None and latest.phase == CampaignPhase.ENDED
+        assert "石碑前" in latest.world_state.ending_summary
         dead_p = await storage.get_character_by_id(latest.character_id)
         assert dead_p is not None and dead_p.status == CharacterStatus.DEAD
     finally:
@@ -2141,6 +2146,152 @@ async def test_whisper_retract_and_admin_clear_pending_whispers(tmp_path: Path) 
         assert "本来就是空的" in r_clear_empty.text
     finally:
         await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_natural_ending_generates_epilogue_before_report_and_handles_failure(
+    tmp_path: Path,
+) -> None:
+    """验证自然结团在战报前自动生成并持久化终幕后日谈，且异常时优雅跳过不阻断战报。"""
+    storage = TrpgStorage(tmp_path / "epilogue.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 队友入队车卡润色
+            json.dumps({"name": "林野", "appearance": "背着猎弓的银发游侠。"}, ensure_ascii=False),
+            # 终局回合 DM 直接判定自然结团
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "光芒散尽，黑雾彻底褪去，钟楼顶端的古钟重新敲响了黎明的晨鸣。",
+                    "state_patch": {"campaign_ended": True, "ending_type": "真结局 · 黎明归来"},
+                },
+                ensure_ascii=False,
+            ),
+            # 终幕后日谈
+            "三个月后的清晨，镇口的风铃重新作响。主角与林野在酒馆里举杯，远方山谷再无黑雾阴霾。",
+            # 终局战报
+            "本局全员合力破局，达成真结局！",
+            # 重温 /trpg 战报（仅重新生成战报，复用已存档的后日谈）
+            "重温版：这是一段永载群史的黎明冒险。",
+        ]
+    )
+    messenger = FakeMessenger()
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:77880"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "狂野逐羊")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.create_user_random_character(umo, "u1", "玩家甲")
+        await orch.join_party(umo, "u1", "玩家甲")
+        await orch.start_campaign(umo)
+
+        await orch.submit_whisper(umo, "u1", "玩家甲", "把法杖插入祭坛，解除变形诅咒！")
+        await orch.trigger_resolve_now(umo)
+
+        assert messenger.sent, "应推送终局合并消息"
+        ending_payload = messenger.sent[-1][1]
+        senders = [seg.sender for seg in ending_payload.segments]
+        epilogue_idx = next(i for i, s in enumerate(senders) if "终幕后日谈" in s)
+        report_idx = next(i for i, s in enumerate(senders) if "冒险落幕" in s and "战报" in s)
+        assert epilogue_idx < report_idx, f"终幕后日谈应位于战报之前，实际分段：{senders}"
+        assert "林野" in ending_payload.segments[epilogue_idx].text
+        assert "本局全员合力破局" in ending_payload.segments[report_idx].text
+
+        # 后日谈 Prompt 应带入随行队友与终局演绎，且战报 Prompt 应知晓后日谈梗概
+        epilogue_call = next(c for c in backend.calls if "终幕后日谈" in c["system_prompt"])
+        assert "林野" in epilogue_call["user_prompt"]
+        assert "真结局 · 黎明归来" in epilogue_call["user_prompt"]
+        report_call = next(c for c in backend.calls if "跑团战报撰写者" in c["system_prompt"])
+        assert "终幕后日谈梗概" in report_call["user_prompt"]
+
+        # 已持久化到 world_state.ending_summary，重温 /trpg 战报时应一并附在战报之前
+        latest = await storage.get_latest_campaign(umo)
+        assert latest is not None and "三个月后的清晨" in latest.world_state.ending_summary
+        calls_before_recap = len(backend.calls)
+        recap = await orch.generate_report_payload(umo)
+        assert len(backend.calls) == calls_before_recap + 1
+        recap_senders = [seg.sender for seg in recap.segments]
+        assert len(recap_senders) == 2
+        assert "终幕后日谈" in recap_senders[0]
+        assert "跑团战报" in recap_senders[1]
+        assert "三个月后的清晨" in recap.segments[0].text
+    finally:
+        await orch.shutdown()
+
+    # 验证后日谈 LLM 抛出异常时优雅降级跳过，不阻断结团与战报推送
+    class EpilogueFailBackend(FakeLlmBackend):
+        async def complete(
+            self, *, role: str, umo: str, system_prompt: str, user_prompt: str
+        ) -> str:
+            if "终幕后日谈" in system_prompt:
+                raise TimeoutError("epilogue timeout")
+            return await super().complete(
+                role=role, umo=umo, system_prompt=system_prompt, user_prompt=user_prompt
+            )
+
+    storage2 = TrpgStorage(tmp_path / "epilogue_fail.db")
+    backend2 = EpilogueFailBackend(
+        responses=[
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "一切尘埃落定，冒险画上句号。",
+                    "state_patch": {"campaign_ended": True, "ending_type": "平安归来"},
+                },
+                ensure_ascii=False,
+            ),
+            "后日谈超时后仍顺利生成的兜底战报。",
+        ]
+    )
+    messenger2 = FakeMessenger()
+    orch2 = TrpgOrchestrator(
+        storage=storage2,
+        llm_service=TrpgLlmService(backend2),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders2"),
+        messenger=messenger2,
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch2.initialize()
+    umo2 = "aiocqhttp:GroupMessage:77881"
+    try:
+        await orch2.bind_group(umo2, "admin")
+        await orch2.select_scenario(umo2, "狂野逐羊")
+        await orch2.create_random_character(umo2)
+        await orch2.confirm_character(umo2)
+        await orch2.start_campaign(umo2)
+        await orch2.submit_whisper(umo2, "u1", "玩家甲", "收尾离场")
+        await orch2.trigger_resolve_now(umo2)
+
+        assert await storage2.get_active_campaign(umo2) is None
+        ending_payload2 = messenger2.sent[-1][1]
+        senders2 = [seg.sender for seg in ending_payload2.segments]
+        assert not any("终幕后日谈" in s for s in senders2)
+        assert any("冒险落幕" in s and "战报" in s for s in senders2)
+        assert "后日谈超时后仍顺利生成的兜底战报" in ending_payload2.text
+    finally:
+        await orch2.shutdown()
+
 
 
 
