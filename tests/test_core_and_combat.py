@@ -724,3 +724,30 @@ def test_expanded_scenarios_and_character_growth(monkeypatch: pytest.MonkeyPatch
     assert dnd_char.hp_max == 18 and dnd_char.skills["察觉"] == 4 and dnd_char.growth_points == 0
     assert any("生命上限" in n for n in dnd_notes)
 
+
+def test_plugin_version_consistency() -> None:
+    """守门校验：metadata.yaml、main.py 与 README.md 三处插件版本号必须符合 SemVer 且严格一致。"""
+    import re
+
+    semver_re = re.compile(r"^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$")
+
+    meta_text = (_PROJECT_DIR / "metadata.yaml").read_text(encoding="utf-8")
+    m_meta = re.search(r"^version:\s*v([^\s]+)\s*$", meta_text, flags=re.MULTILINE)
+    assert m_meta is not None, "metadata.yaml 缺少标准 version: vX.Y.Z 字段"
+    meta_ver = m_meta.group(1)
+    assert semver_re.match(meta_ver), f"metadata.yaml 版本号不符合 SemVer 规范: {meta_ver}"
+
+    main_text = (_PROJECT_DIR / "main.py").read_text(encoding="utf-8")
+    m_main = re.search(
+        r"@register\([\s\S]*?\"([^\"]+)\",\s*\n\s*\"https://github\.com/",
+        main_text,
+    )
+    assert m_main is not None, "main.py @register 缺少版本号参数"
+    assert m_main.group(1) == meta_ver, f"main.py({m_main.group(1)}) 与 metadata.yaml({meta_ver}) 版本不一致"
+
+    readme_text = (_PROJECT_DIR / "README.md").read_text(encoding="utf-8")
+    m_readme = re.search(r"当前版本：`v([^`]+)`", readme_text)
+    assert m_readme is not None, "README.md 顶部缺少 `当前版本：\\`vX.Y.Z\\`` 标注"
+    assert m_readme.group(1) == meta_ver, f"README.md({m_readme.group(1)}) 与 metadata.yaml({meta_ver}) 版本不一致"
+
+
