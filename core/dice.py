@@ -782,6 +782,7 @@ def resolve_combat_round(
 ) -> CombatRoundOutcome:
     """严格按先攻顺位逐个真随机掷骰结算敌我攻防、职业主动技能、辅助增益、控场与防御姿态。"""
     from .abilities import (
+        clear_combat_temp_buffs,
         ensure_character_abilities,
         find_character_ability,
         reset_ability_cooldowns,
@@ -1474,6 +1475,7 @@ def resolve_combat_round(
     outcome.all_enemies_defeated = len(combat.alive_enemies) == 0
     if outcome.all_enemies_defeated or outcome.escaped:
         reset_ability_cooldowns(allies)
+        clear_combat_temp_buffs(allies)
     else:
         tick_ability_cooldowns(allies, skip_keys=cast_this_round)
     return outcome

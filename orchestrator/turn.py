@@ -9,6 +9,7 @@ import time
 
 from ..core.abilities import (
     check_and_unlock_advanced_abilities,
+    clear_combat_temp_buffs,
     ensure_character_abilities,
     extract_ability_cast_from_text,
     find_character_ability,
@@ -31,6 +32,7 @@ from ..core.models import (
     CharacterStatus,
     CheckOutcome,
     CheckRequest,
+    CombatActionSpec,
     DiceResult,
     PartyMemberStatus,
     RuleSystem,
@@ -604,12 +606,58 @@ class TurnMixin:
 
                 if adj.need_check and in_active_combat:
                     assert campaign.world_state.combat is not None
+                    # 战斗防呆兜底：若玩家已通过 `/w 用 <技能名>` 明确锁定技能但 DM 阶段 1 漏填 ability_name，自动补全绑定
+                    planned_actions = list(adj.combat_actions)
+                    if whispers:
+                        for w in whispers:
+                            m_cast = _CAST_MARKER_RE.search(w.content)
+                            if not m_cast:
+                                continue
+                            ab_name = m_cast.group(1).strip()
+                            caster = (
+                                next(
+                                    (c for c in active_companions if c.owner_user_id == w.user_id),
+                                    None,
+                                )
+                                if w.is_companion
+                                else character
+                            )
+                            if caster is None or caster.hp <= 0:
+                                continue
+                            ab = find_character_ability(caster, ab_name, include_locked=False)
+                            if ab is None:
+                                continue
+                            existing_spec = next(
+                                (
+                                    s
+                                    for s in planned_actions
+                                    if s.side == "ally"
+                                    and (
+                                        s.actor_name == caster.name
+                                        or (s.actor_name and s.actor_name in caster.name)
+                                    )
+                                ),
+                                None,
+                            )
+                            if existing_spec is not None:
+                                if not existing_spec.ability_name:
+                                    existing_spec.ability_name = ab.name
+                            else:
+                                planned_actions.append(
+                                    CombatActionSpec(
+                                        actor_name=caster.name,
+                                        side="ally",
+                                        action_type="buff" if ab.kind == "utility" else ab.kind,
+                                        ability_name=ab.name,
+                                        reason=f"主动释放 {ab.name}",
+                                    )
+                                )
                     combat_outcome = resolve_combat_round(
                         rule_system=campaign.rule_system,
                         combat=campaign.world_state.combat,
                         character=character,
                         companions=active_companions,
-                        planned_actions=adj.combat_actions,
+                        planned_actions=planned_actions,
                     )
                     dice_res = combat_outcome.primary_dice_result
                     combat_changes.extend(combat_outcome.changes)
@@ -635,6 +683,11 @@ class TurnMixin:
                     )
                     dm_narration = resolved.narration
                     state_patch = resolved.state_patch
+                    # 战斗轮权威护栏：本轮伤害与治疗已由引擎按先攻结算，强制屏蔽 DM 阶段 2 的 hp_delta 防止幻觉双重扣血
+                    state_patch.hp_delta = 0
+                    for sub_patch_dict in state_patch.companion_patches.values():
+                        if isinstance(sub_patch_dict, dict):
+                            sub_patch_dict["hp_delta"] = 0
                     if combat_outcome.all_enemies_defeated:
                         campaign.world_state.combat.active = False
                         combat_ended_notice = "🏆 战斗胜利！全部敌方目标已被击倒，退出战斗轮。"
@@ -772,6 +825,7 @@ class TurnMixin:
                     if adj.end_combat and campaign.world_state.combat is not None:
                         campaign.world_state.combat.active = False
                         reset_ability_cooldowns([character, *active_companions])
+                        clear_combat_temp_buffs([character, *active_companions])
                         combat_ended_notice = "🏳️ 战局平息，已退出战斗轮。"
 
                 # 4. 权威状态校验与更新（主角 + 全体随行队友）

@@ -77,11 +77,11 @@ class PlayLlmMixin:
                 "请优先构思呼救让队友急救/灌药、掩护撤离或绝境自救方案。\n"
             )
         user_prompt = (
-            f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
+            f"【你的角色卡】\n{_format_character_snapshot(character, include_appearance=False)}\n"
             f"【你的精神与生理状态】{character.mental_state_hint}\n"
             f"【本回合临场心境倾向（仅作细微灵感参考，不要违背核心人格）】{mood_seed}\n"
             f"{combat_note}{dying_note}\n"
-            f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
+            f"【身旁的随行队友】\n{_format_companions_snapshot(companions, include_appearance=False)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{scene_narration}\n\n"
             f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}"
@@ -139,10 +139,10 @@ class PlayLlmMixin:
         )
         mood_seed = pick_random(_POV_MOOD_SEEDS)
         user_prompt = (
-            f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
+            f"【你的角色卡】\n{_format_character_snapshot(character, include_appearance=False)}\n"
             f"【你当前的精神与生理状态】{character.mental_state_hint}\n"
             f"【本回合临场心境倾向】{mood_seed}\n\n"
-            f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
+            f"【身旁的随行队友】\n{_format_companions_snapshot(companions, include_appearance=False)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{campaign.world_state.current_narration}\n\n"
             f"【你刚才拟定的预设行动】\n{options_text}\n\n"
@@ -208,9 +208,9 @@ class PlayLlmMixin:
             or "（无预设选项）"
         )
         user_prompt = (
-            f"【你的角色卡】\n{_format_character_snapshot(character)}\n"
+            f"【你的角色卡】\n{_format_character_snapshot(character, include_appearance=False)}\n"
             f"【你当前的精神与生理状态】{character.mental_state_hint}\n\n"
-            f"【身旁的随行队友】\n{_format_companions_snapshot(companions)}\n\n"
+            f"【身旁的随行队友】\n{_format_companions_snapshot(companions, include_appearance=False)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{campaign.world_state.current_narration}\n\n"
             f"【参考预设行动】\n{options_text}\n\n"
@@ -521,6 +521,7 @@ class PlayLlmMixin:
                 companions=companions,
                 pending_join=pending_join,
                 pending_leave=pending_leave,
+                include_abilities=False,
             )
             + result_block
         )
@@ -680,6 +681,7 @@ class PlayLlmMixin:
         companions: list[CharacterSheet] | None = None,
         pending_join: list[CharacterSheet] | None = None,
         pending_leave: list[CharacterSheet] | None = None,
+        include_abilities: bool = True,
     ) -> str:
         total_party = 1 + len(companions or [])
         difficulty_note = ""
@@ -692,14 +694,16 @@ class PlayLlmMixin:
         if pending_join:
             join_note = (
                 "\n【本回合必须安排剧情合流的新队友（禁止凭空瞬移，请结合当前环境设计合理偶遇/支援桥段）】\n"
-                + _format_companions_snapshot(pending_join)
+                + _format_companions_snapshot(pending_join, include_abilities=False)
                 + "\n"
             )
         leave_note = ""
         if pending_leave:
             leave_note = (
                 "\n【本回合申请体面离队的队友（请安排留守/撤离/分头行动，不要让人物凭空蒸发）】\n"
-                + _format_companions_snapshot(pending_leave)
+                + _format_companions_snapshot(
+                    pending_leave, include_abilities=False, include_appearance=False
+                )
                 + "\n"
             )
 
@@ -713,20 +717,34 @@ class PlayLlmMixin:
                 f"{campaign.world_state.protag_dying_turns} 回合），需急救/治疗将 HP 拉回 >0。\n"
             )
 
+        # 精简公开世界快照：去掉已在下方/上方重复出现的 current_narration、combat 与冗余统计字段
+        ws = campaign.world_state
+        compact_world: dict[str, object] = {
+            "scene": ws.scene_title,
+            "loc": ws.scene_location,
+            "time": ws.time_label,
+        }
+        if ws.clues:
+            compact_world["clues"] = ws.clues[-12:]
+        if ws.npcs:
+            compact_world["npcs"] = ws.npcs
+        if not recent_turns and ws.current_narration:
+            compact_world["opening"] = ws.current_narration[:260]
+
         return (
             f"【剧本标题】《{campaign.title}》（第 {campaign.turn_count + 1} 回合｜"
             f"当前队伍 {total_party}/{campaign.max_players} 人）\n"
             f"【守秘人隐藏大纲（严禁直接向玩家剧透，仅用于保持主线连贯）】\n"
-            f"{json.dumps(campaign.scenario_secret, ensure_ascii=False)}\n"
+            f"{json.dumps(campaign.scenario_secret, ensure_ascii=False, separators=(',', ':'))}\n"
             f"{difficulty_note}"
             f"{combat_block}"
             f"{dying_block}"
-            f"\n【主角当前角色卡】\n{_format_character_snapshot(character)}\n\n"
+            f"\n【主角当前角色卡】\n{_format_character_snapshot(character, include_abilities=include_abilities, include_appearance=False)}\n\n"
             f"【当前随行群友队友（未发言时请作为活人感 NPC 自然互动，并追踪其独立状态）】\n"
-            f"{_format_companions_snapshot(companions)}\n"
+            f"{_format_companions_snapshot(companions, include_abilities=include_abilities, include_appearance=False)}\n"
             f"{join_note}"
             f"{leave_note}\n"
-            f"【公开世界快照】\n{json.dumps(campaign.world_state.to_dict(), ensure_ascii=False)}\n\n"
+            f"【公开世界快照】\n{json.dumps(compact_world, ensure_ascii=False, separators=(',', ':'))}\n\n"
             f"【长期剧情摘要】\n{campaign.story_summary or '（尚无长期摘要）'}\n\n"
             f"【近期回合原文】\n{_format_recent_turns_for_prompt(recent_turns)}"
         )

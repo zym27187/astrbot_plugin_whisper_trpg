@@ -302,42 +302,71 @@ def _format_recent_turns_for_prompt(turns: list[TurnRecord]) -> str:
     return "\n".join(blocks)
 
 
-def _format_character_snapshot(character: CharacterSheet) -> str:
-    return json.dumps(
-        {
-            "name": character.name,
-            "role_type": character.role_type.value,
-            "owner_name": character.owner_name,
-            "rule_system": character.rule_system.value,
-            "occupation": character.occupation,
-            "race": character.race,
-            "appearance": character.appearance,
-            "persona_name": character.persona_name,
-            "scenario_adaptation": character.scenario_adaptation,
-            "hp": f"{character.hp}/{character.hp_max}",
-            "san": f"{character.san}/{character.san_max}",
-            "mp": f"{character.mp}/{character.mp_max}",
-            "luck": character.luck,
-            "ac": character.ac,
-            "attributes": character.attributes,
-            "skills": character.skills,
-            "traits": character.traits,
-            "flaws": character.flaws,
-            "inventory": character.inventory,
-            "conditions": character.conditions,
-            "abilities": format_abilities_for_prompt(character),
-            "personality": character.personality,
-        },
-        ensure_ascii=False,
-    )
+def _format_character_snapshot(
+    character: CharacterSheet,
+    *,
+    include_abilities: bool = True,
+    include_appearance: bool = True,
+) -> str:
+    """将角色卡压缩为紧凑 JSON 快照（剔除空字段，支持按阶段省略外貌与技能表以节省 Token）。"""
+    data: dict[str, Any] = {
+        "name": character.name,
+        "role": character.role_type.value,
+        "rule": character.rule_system.value,
+        "occ": character.occupation,
+        "hp": f"{character.hp}/{character.hp_max}",
+        "mp": f"{character.mp}/{character.mp_max}",
+    }
+    if character.rule_system == RuleSystem.COC7_LITE:
+        data["san"] = f"{character.san}/{character.san_max}"
+        data["luck"] = character.luck
+    elif character.rule_system == RuleSystem.DND5E_LITE:
+        data["ac"] = character.ac
+    else:
+        data["san"] = f"{character.san}/{character.san_max}"
+
+    if character.owner_name:
+        data["owner"] = character.owner_name
+    if character.race and character.race != "人类":
+        data["race"] = character.race
+    if character.attributes:
+        data["attrs"] = character.attributes
+    if character.skills:
+        data["skills"] = character.skills
+    if character.traits:
+        data["traits"] = character.traits
+    if character.flaws:
+        data["flaws"] = character.flaws
+    if character.inventory:
+        data["inv"] = character.inventory
+    if character.conditions:
+        data["conds"] = character.conditions
+    if include_abilities:
+        abs_list = format_abilities_for_prompt(character)
+        if abs_list:
+            data["abilities"] = abs_list
+    if character.personality:
+        data["personality"] = character.personality[:80]
+    if include_appearance and character.appearance:
+        data["appearance"] = character.appearance[:90]
+    if include_appearance and character.scenario_adaptation:
+        data["adapt"] = character.scenario_adaptation[:80]
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def _format_companions_snapshot(companions: list[CharacterSheet] | None) -> str:
+def _format_companions_snapshot(
+    companions: list[CharacterSheet] | None,
+    *,
+    include_abilities: bool = True,
+    include_appearance: bool = True,
+) -> str:
     if not companions:
         return "（当前无随行群友队友，主角独自前行）"
     lines = []
     for comp in companions:
-        lines.append(f"- {_format_character_snapshot(comp)}")
+        lines.append(
+            f"- {_format_character_snapshot(comp, include_abilities=include_abilities, include_appearance=include_appearance)}"
+        )
     return "\n".join(lines)
 
 

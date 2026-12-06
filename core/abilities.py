@@ -1549,6 +1549,34 @@ def tick_ability_cooldowns(
                 ab.cd_left = max(0, ab.cd_left - dec)
 
 
+_TEMP_COMBAT_BUFFS: tuple[str, ...] = (
+    "祝福",
+    "鼓舞",
+    "护佑",
+    "神佑",
+    "专注",
+    "加速",
+    "狂热",
+    "再生",
+)
+
+
+def clear_combat_temp_buffs(characters: Iterable[CharacterSheet]) -> int:
+    """战斗结束时清理临时战斗增益状态（保留中毒/流血/疯狂等持久异常），防止战后永久 Buff 膨胀。"""
+    removed = 0
+    for ch in characters:
+        if not ch.conditions:
+            continue
+        kept: list[str] = []
+        for cond in ch.conditions:
+            if any(buff in cond for buff in _TEMP_COMBAT_BUFFS):
+                removed += 1
+            else:
+                kept.append(cond)
+        ch.conditions = kept
+    return removed
+
+
 def reset_ability_cooldowns(
     characters: Iterable[CharacterSheet],
     *,
@@ -1570,35 +1598,27 @@ def reset_ability_cooldowns(
     return changed
 
 
-def format_abilities_for_prompt(character: CharacterSheet) -> list[dict[str, object]]:
-    """生成注入给 DM/POV LLM 的精简主动技能清单（仅含已解锁技能及可用状态）。"""
+def format_abilities_for_prompt(character: CharacterSheet) -> list[str]:
+    """生成注入给 DM/POV LLM 的超紧凑主动技能清单（仅含已解锁技能，大幅节省 Token）。
+
+    格式示例：``圣焰惩击(attack/enemy/1MP/就绪)``、``群疗圣佑(高阶/heal/all_allies/3MP/CD2)``。
+    伤害骰、冷却时长、检定属性与附加状态均由引擎权威接管，无需重复塞入 Prompt。
+    """
     ensure_character_abilities(character)
-    items: list[dict[str, object]] = []
+    items: list[str] = []
     for ab in character.abilities:
         if not ab.unlocked:
             continue
         status = (
-            f"冷却剩{ab.cd_left}轮"
+            f"CD{ab.cd_left}"
             if ab.cd_left > 0
-            else ("MP不足" if character.mp < ab.mp_cost else "就绪")
+            else ("缺蓝" if character.mp < ab.mp_cost else "就绪")
         )
-        entry: dict[str, object] = {
-            "name": ab.name,
-            "tier": "高阶" if ab.tier == "advanced" else "招牌",
-            "kind": ab.kind,
-            "scope": ab.target_scope,
-            "mp_cost": ab.mp_cost,
-            "cooldown": ab.cooldown,
-            "status": status,
-            "skill_or_stat": ab.skill_or_stat,
-        }
-        if ab.damage_expr:
-            entry["expr"] = ab.damage_expr
-        if ab.apply_condition:
-            entry["condition"] = ab.apply_condition
-        if ab.san_restore > 0:
-            entry["san_restore"] = ab.san_restore
-        items.append(entry)
+        parts: list[str] = []
+        if ab.tier == "advanced":
+            parts.append("高阶")
+        parts.extend([ab.kind, ab.target_scope, f"{ab.mp_cost}MP", status])
+        items.append(f"{ab.name}({'/'.join(parts)})")
     return items
 
 

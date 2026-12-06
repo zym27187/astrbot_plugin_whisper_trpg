@@ -11,13 +11,16 @@ from astrbot_plugin_whisper_trpg.core.abilities import (
     _DND_ABILITY_POOLS,
     _FREEFORM_ABILITY_POOLS,
     check_and_unlock_advanced_abilities,
+    clear_combat_temp_buffs,
     ensure_character_abilities,
     extract_ability_cast_from_text,
     find_character_ability,
+    format_abilities_for_prompt,
 )
 from astrbot_plugin_whisper_trpg.core.dice import initialize_combat_state, resolve_combat_round
 from astrbot_plugin_whisper_trpg.core.models import (
     CharacterSheet,
+    CharacterStatus,
     CombatActionSpec,
     RuleSystem,
 )
@@ -308,6 +311,156 @@ def test_orchestrator_abilities_query_and_active_cast_flow(tmp_path: Path) -> No
         assert protag_after.mp == 5
         heal_ab = find_character_ability(protag_after, "疗伤圣言")
         assert heal_ab is not None and heal_ab.cd_left == 1
+
+        await orch.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_prompt_slim_and_combat_guardrails(tmp_path: Path, monkeypatch) -> None:
+    """验证 Prompt 紧凑瘦身、战后临时增益清理、战斗轮技能兜底绑定及防 DM 阶段 2 双重扣血。"""
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: 15 if sides == 20 else 3)
+
+    # 1) 验证紧凑技能格式体积大幅缩小且保留关键信息
+    cleric = generate_random_character("g_slim", RuleSystem.DND5E_LITE, occupation_hint="牧师")
+    compact_abs = format_abilities_for_prompt(cleric)
+    assert len(compact_abs) == 2
+    assert all(isinstance(x, str) for x in compact_abs)
+    assert len(json.dumps(compact_abs, ensure_ascii=False)) < 100
+
+    # 2) 战后临时 Buff 清理保留持久异常状态
+    cleric.conditions = ["祝福", "鼓舞", "中毒"]
+    assert clear_combat_temp_buffs([cleric]) == 2
+    assert cleric.conditions == ["中毒"]
+
+    # 3) 端到端战斗防呆：玩家 `/w 用 圣焰惩击` 但 DM 阶段 1 漏填 ability_name，且 DM 阶段 2 幻觉填了 hp_delta=-5
+    async def _run() -> None:
+        storage = TrpgStorage(tmp_path / "guardrails.db")
+        plugin_root = Path(__file__).resolve().parent.parent
+        scenarios = ScenarioRepository(
+            builtin_dir=plugin_root / "scenarios",
+            user_dir=tmp_path / "user_scenarios",
+        )
+        renderer = CharacterCardRenderer(output_dir=tmp_path / "renders")
+        messenger = FakeMessenger()
+        llm_backend = FakeLlmBackend(
+            responses=[
+                # 1) 开团开场 DM
+                json.dumps(
+                    {
+                        "scene_title": "走廊遭遇",
+                        "scene_location": "阴暗石廊",
+                        "time_label": "子夜",
+                        "opening_narration": "一只石像鬼从阴影中扑出！",
+                        "suggested_actions": ["迎战", "防御", "撤退"],
+                        "start_combat": {
+                            "summary": "石像鬼伏击",
+                            "enemies": [
+                                {"name": "弱石像鬼", "hp": 6, "ac": 10, "attack_bonus": 2, "damage_expr": "1d4"}
+                            ],
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                # 2) 开团后 POV 预设
+                json.dumps(
+                    {"reaction": "小心！", "proposed_actions": ["圣焰惩击", "防御", "撤退"]},
+                    ensure_ascii=False,
+                ),
+                # 3) 回合 POV 整合
+                json.dumps(
+                    {"monologue": "放圣焰惩击解决它！", "action": "施放圣焰惩击攻击弱石像鬼"},
+                    ensure_ascii=False,
+                ),
+                # 4) 回合 DM 阶段 1：故意漏填 ability_name，只写普通 attack
+                json.dumps(
+                    {
+                        "need_check": True,
+                        "combat_actions": [
+                            {
+                                "actor_name": "沈知遥",
+                                "side": "ally",
+                                "action_type": "attack",
+                                "target_name": "弱石像鬼",
+                                "skill_or_stat": "力量",
+                                "reason": "发起进攻",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                # 5) 回合 DM 阶段 2：故意幻觉填 hp_delta=-5，应被战斗护栏屏蔽
+                json.dumps(
+                    {
+                        "narration": "圣焰吞噬了石像鬼，战斗结束。",
+                        "state_patch": {"hp_delta": -5, "suggested_actions": ["搜查", "前进", "休整"]},
+                    },
+                    ensure_ascii=False,
+                ),
+                # 6) 回合后 POV 预设
+                json.dumps(
+                    {"reaction": "搞定！", "proposed_actions": ["搜查", "前进", "休整"]},
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        orch = TrpgOrchestrator(
+            storage=storage,
+            llm_service=TrpgLlmService(llm_backend),
+            scenarios=scenarios,
+            renderer=renderer,
+            messenger=messenger,
+            config=OrchestratorConfig(
+                whisper_collect_seconds=60,
+                idle_auto_advance_seconds=0,
+                enable_card_image=False,
+            ),
+        )
+        await orch.initialize()
+        umo = "group:combat_guardrails"
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "星夜庭")
+        await orch.create_random_character(umo, occupation_hint="牧师")
+        await orch.confirm_character(umo)
+        # 固定主角名为沈知遥与满血
+        protag = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+        assert protag is not None
+        protag.name = "沈知遥"
+        protag.hp = protag.hp_max = 14
+        protag.mp = protag.mp_max = 6
+        protag.conditions = ["祝福"]
+        await storage.save_character(protag)
+        await orch.start_campaign(umo)
+        # 手动进入战斗（模拟遇敌）
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        camp.world_state.combat = initialize_combat_state(
+            {
+                "summary": "石像鬼伏击",
+                "enemies": [
+                    {"name": "弱石像鬼", "hp": 5, "ac": 10, "attack_bonus": 2, "damage_expr": "1d4"}
+                ],
+            },
+            rule_system=RuleSystem.DND5E_LITE,
+            character=protag,
+        )
+        assert camp.world_state.combat is not None
+        camp.world_state.combat.initiative_order = [
+            {"name": "沈知遥", "side": "ally", "initiative": 25},
+            {"name": "弱石像鬼", "side": "enemy", "initiative": 5},
+        ]
+        await storage.save_campaign(camp)
+
+        await orch.submit_whisper(umo, "u1", "玩家A", "用 圣焰惩击")
+        await orch.trigger_resolve_now(umo)
+
+        protag_after = await storage.get_character_by_id(camp.character_id)
+        assert protag_after is not None
+        # 兜底触发了【圣焰惩击】（消耗 1 MP），且击倒敌人未受反击，DM 幻觉的 hp_delta=-5 被屏蔽
+        assert protag_after.mp == 5
+        assert protag_after.hp == 14
+        # 战后自动清理临时战斗 Buff【祝福】
+        assert "祝福" not in protag_after.conditions
 
         await orch.shutdown()
 

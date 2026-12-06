@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from ..core.abilities import reset_ability_cooldowns
+from ..core.abilities import clear_combat_temp_buffs, reset_ability_cooldowns
 from ..core.dice import format_combat_panel, format_dice_broadcast, perform_check, roll_expression
 from ..core.models import (
     CampaignPhase,
@@ -921,7 +921,9 @@ class CampaignMixin:
                 for ch in [protag, *(m.character for m in party_members)]
                 if ch is not None
             ]
-            if reset_ability_cooldowns(members_to_reset) > 0:
+            changed_cd = reset_ability_cooldowns(members_to_reset)
+            cleared_buffs = clear_combat_temp_buffs(members_to_reset)
+            if changed_cd > 0 or cleared_buffs > 0:
                 for ch in members_to_reset:
                     await self._storage.save_character(ch)
             await self._storage.save_campaign(campaign)
