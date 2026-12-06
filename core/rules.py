@@ -234,6 +234,20 @@ DND_CASTER_EXTRA_MP_LEVELS: frozenset[int] = frozenset({5, 9})
 DND_HP_MAX_CAP = 42
 DND_MP_MAX_CAP = 14
 DND_SKILL_MAX_CAP = 10
+ATTR_LABELS_ZH: dict[str, str] = {
+    "STR": "力量",
+    "CON": "体质",
+    "DEX": "敏捷",
+    "APP": "外貌",
+    "POW": "意志",
+    "SIZ": "体型",
+    "INT": "智力",
+    "EDU": "教育",
+    "WIS": "感知",
+    "CHA": "魅力",
+    "SAN": "理智",
+    "LUCK": "幸运",
+}
 DND_ATTR_LABELS_ZH: dict[str, str] = {
     "STR": "力量",
     "DEX": "敏捷",
@@ -242,6 +256,29 @@ DND_ATTR_LABELS_ZH: dict[str, str] = {
     "WIS": "感知",
     "CHA": "魅力",
 }
+
+
+def format_attribute_label(attr_key: str, *, style: str = "space") -> str:
+    """将角色卡基础属性键格式化为带中文翻译的展示名称。
+
+    Args:
+        attr_key: 属性原始键名（如 ``STR``、``CON`` 或 Freeform 中文键名）。
+        style: 展示样式；``"space"`` 返回 ``"力量 STR"``（适配图片卡面），
+            ``"paren"`` 返回 ``"力量(STR)"``（适配纯文本卡面），
+            ``"zh"`` 仅返回中文名 ``"力量"``。
+    """
+    raw = str(attr_key).strip()
+    if not raw:
+        return raw
+    upper = raw.upper()
+    zh = ATTR_LABELS_ZH.get(upper)
+    if not zh:
+        return raw
+    if style == "zh":
+        return zh
+    if style == "paren":
+        return f"{zh}({upper})"
+    return f"{zh} {upper}"
 DND_ATTR_ALIASES: dict[str, str] = {
     "str": "STR",
     "力量": "STR",
@@ -1798,10 +1835,14 @@ def format_character_text(character: CharacterSheet) -> str:
     if character.attributes:
         if character.rule_system == RuleSystem.DND5E_LITE:
             attr_str = "  ".join(
-                f"{k}:{v}({dnd_ability_modifier(v):+d})" for k, v in character.attributes.items()
+                f"{format_attribute_label(k, style='paren')}:{v}({dnd_ability_modifier(v):+d})"
+                for k, v in character.attributes.items()
             )
         else:
-            attr_str = "  ".join(f"{k}:{v}" for k, v in character.attributes.items())
+            attr_str = "  ".join(
+                f"{format_attribute_label(k, style='paren')}:{v}"
+                for k, v in character.attributes.items()
+            )
         lines.append(f"属性：{attr_str}")
 
     if character.skills:

@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from ..core.abilities import ensure_character_abilities
 from ..core.dice import dnd_ability_modifier, dnd_proficiency_bonus
 from ..core.models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
-from ..core.rules import dnd_next_level_xp, rule_system_label
+from ..core.rules import dnd_next_level_xp, format_attribute_label, rule_system_label
 from .manual_renderer import ManualRendererMixin
 
 try:
@@ -617,10 +617,11 @@ class CharacterCardRenderer(ManualRendererMixin):
                     outline=theme.border,
                     width=1,
                 )
-                k_box = draw.textbbox((0, 0), k, font=f_stat_name)
+                k_label = format_attribute_label(k, style="space")
+                k_box = draw.textbbox((0, 0), k_label, font=f_stat_name)
                 draw.text(
                     (cx + (cell_w - (k_box[2] - k_box[0])) // 2, cy + 10),
-                    k,
+                    k_label,
                     fill=theme.text_secondary,
                     font=f_stat_name,
                 )

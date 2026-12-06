@@ -30,6 +30,8 @@ from astrbot_plugin_whisper_trpg.core.rules import (
     apply_state_patch,
     apply_turn_condition_effects,
     consume_inventory_item,
+    format_attribute_label,
+    format_character_text,
     generate_random_character,
     parse_rule_system,
     record_check_growth,
@@ -163,6 +165,56 @@ def test_pillow_character_card_renderer(tmp_path: Path) -> None:
         manual_path_2 = renderer.render_command_manual()
         assert manual_path_2 == manual_path_1
         assert manual_path_2.stat().st_mtime_ns == mtime_1
+
+
+def test_character_attribute_chinese_labels_in_text_and_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 COC7/D&D5e/Freeform 基础属性在纯文本与图片角色卡中均正确显示中文翻译。"""
+    assert format_attribute_label("STR") == "力量 STR"
+    assert format_attribute_label("edu", style="paren") == "教育(EDU)"
+    assert format_attribute_label("WIS", style="zh") == "感知"
+    assert format_attribute_label("体魄") == "体魄"
+
+    coc = generate_random_character("g_attr_zh", RuleSystem.COC7_LITE)
+    coc_txt = format_character_text(coc)
+    for label in ("力量(STR):", "体质(CON):", "敏捷(DEX):", "外貌(APP):", "意志(POW):", "体型(SIZ):", "智力(INT):", "教育(EDU):"):
+        assert label in coc_txt
+
+    dnd = generate_random_character("g_attr_zh", RuleSystem.DND5E_LITE)
+    dnd_txt = format_character_text(dnd)
+    for label in ("力量(STR):", "敏捷(DEX):", "体质(CON):", "智力(INT):", "感知(WIS):", "魅力(CHA):"):
+        assert label in dnd_txt
+
+    free = generate_random_character("g_attr_zh", RuleSystem.FREEFORM)
+    free_txt = format_character_text(free)
+    assert "体魄:" in free_txt and "机敏:" in free_txt and "洞察:" in free_txt and "口才:" in free_txt
+
+    renderer = CharacterCardRenderer(output_dir=tmp_path)
+    drawn_texts: list[str] = []
+    from PIL import ImageDraw
+
+    orig_draw_text = ImageDraw.ImageDraw.text
+
+    def _capture_text(self, xy, text, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if isinstance(text, str):
+            drawn_texts.append(text)
+        return orig_draw_text(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", _capture_text)
+
+    coc.id = 101
+    out_coc = renderer.render(coc, filename_prefix="card_coc_zh")
+    if out_coc is not None:
+        for expected in ("力量 STR", "体质 CON", "敏捷 DEX", "外貌 APP", "意志 POW", "体型 SIZ", "智力 INT", "教育 EDU"):
+            assert expected in drawn_texts
+
+    drawn_texts.clear()
+    dnd.id = 102
+    out_dnd = renderer.render(dnd, filename_prefix="card_dnd_zh")
+    if out_dnd is not None:
+        for expected in ("力量 STR", "敏捷 DEX", "体质 CON", "智力 INT", "感知 WIS", "魅力 CHA"):
+            assert expected in drawn_texts
 
 
 def test_builtin_scenarios_load() -> None:
