@@ -1,5 +1,7 @@
 # astrbot_plugin_whisper_trpg（Whisper 实况跑团）
 
+> 当前版本：`v0.3.0-beta.1`（Beta 测试版）
+
 一款以 **Bot 为第一视角主角（POV）**、**独立 DM LLM 主持世界**、**指定群聊群友作为「脑内低语」集体指挥冒险** 的 AstrBot 跑团插件。
 
 ## 核心特性
