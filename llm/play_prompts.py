@@ -339,6 +339,7 @@ class PlayLlmMixin:
                 '    "add_items": [], "remove_items": [],\n'
                 '    "add_conditions": [], "remove_conditions": [],\n'
                 '    "add_clues": [],\n'
+                '    "grant_abilities": [],\n'
                 '    "scene_title": null, "scene_location": null, "time_label": null,\n'
                 '    "npc_updates": {},\n'
                 '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
@@ -500,6 +501,7 @@ class PlayLlmMixin:
             "你是严谨且富有画面感的 TRPG 守秘人（DM）。\n"
             f"{combat_rule}"
             "- 若本回合有随行队友参与行动、受伤、获得物品或有【候补待合流/申请离队队友】，请在 narration 中生动演绎并在 companion_patches 中同步更新对应队友状态！\n"
+            "- 【局内学习新技能】仅当主角或队友在剧情中真正解开秘门传承、获得 NPC 传授或研读秘典/魔导书习得新法术或招式时，可在 state_patch.grant_abilities（或对应队友的 companion_patches.*.grant_abilities）填入技能名（如 \"蕾娜菈的满月\"）或结构化技能对象（含 name/kind/mp_cost/cooldown/skill_or_stat/damage_expr/apply_condition/target_scope/description），引擎会自动按规则数值标准校验并写入技能栏（单人最多新学 2 个，严禁无故白送）。\n"
             "- 尊重每位随行队友的独立性格与自保本能，不要让未发言的托管队友无脑送死或违背自身人设。\n"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
@@ -509,9 +511,10 @@ class PlayLlmMixin:
             '    "add_items": [], "remove_items": [],\n'
             '    "add_conditions": [], "remove_conditions": [],\n'
             '    "add_clues": [],\n'
+            '    "grant_abilities": [],\n'
             '    "scene_title": null, "scene_location": null, "time_label": null,\n'
             '    "npc_updates": {},\n'
-            '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
+            '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": [], "grant_abilities": []}},\n'
             '    "start_combat": null, "end_combat": false, "enemy_hp_deltas": {},\n'
             '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
             '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'

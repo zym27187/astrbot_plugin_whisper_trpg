@@ -5,8 +5,19 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Iterable
+from typing import Any
 
 from .models import CharacterAbility, CharacterSheet, RuleSystem, utc_now_iso
+
+MAX_CHARACTER_ABILITIES = 5
+_ABILITY_DICE_RE = re.compile(r"^\s*(\d+)d(\d+)\s*([+-]\s*\d+)?\s*$", re.IGNORECASE)
+_HARD_CC_CONDITIONS: tuple[str, ...] = ("眩晕", "麻痹", "冰冻")
+_VALID_ABILITY_KINDS: frozenset[str] = frozenset(
+    {"attack", "aoe", "heal", "buff", "debuff", "defend", "utility"}
+)
+_VALID_SCOPES: frozenset[str] = frozenset(
+    {"enemy", "all_enemies", "ally", "all_allies", "self"}
+)
 
 _ADV_UNLOCK_HINT = (
     "战绩≥4(或3战绩+1印记) / 3印记 / 战斗大成功(≥1战绩或2印记) / 绝境≤20%或濒死拉起(有历练) / 长休(战绩≥2且印记≥2)"
@@ -1119,7 +1130,7 @@ _FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
             "刺耳频段干扰",
             kind="debuff",
             mp_cost=1,
-            cooldown=1,
+            cooldown=2,
             skill_or_stat="口才",
             damage_expr="1d3+1",
             apply_condition="眩晕",
@@ -1221,6 +1232,426 @@ _FREEFORM_ABILITY_POOLS: dict[str, tuple[CharacterAbility, ...]] = {
         ),
     ),
 }
+
+# ------------------------------------------------------------------
+# 局内可学习通用 / 模组秘传技能库（含《星夜庭》等内置模组剧情法术）
+# ------------------------------------------------------------------
+_LEARNABLE_ABILITY_CATALOG: dict[RuleSystem, dict[str, CharacterAbility]] = {
+    RuleSystem.DND5E_LITE: {
+        "蕾娜菈的满月": _ab(
+            "蕾娜菈的满月",
+            kind="aoe",
+            tier="learned",
+            mp_cost=3,
+            cooldown=3,
+            skill_or_stat="奥秘",
+            damage_expr="2d8+2",
+            apply_condition="灼烧",
+            target_scope="all_enemies",
+            description="召降冰蓝光耀满月轰击敌阵并灼烧敌群，在星光湖泊可直接净化受污染法阵。",
+        ),
+        "艾拉瑞尔的星光": _ab(
+            "艾拉瑞尔的星光",
+            kind="attack",
+            tier="learned",
+            mp_cost=1,
+            cooldown=1,
+            skill_or_stat="奥秘",
+            damage_expr="1d10+3",
+            target_scope="enemy",
+            description="激射炽亮星光力场弹精准贯穿目标，极擅长击破幻象与分身。",
+        ),
+        "破魔斩": _ab(
+            "破魔斩",
+            kind="attack",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="力量",
+            damage_expr="2d6+2",
+            apply_condition="虚弱",
+            target_scope="enemy",
+            description="倾注战意劈开敌人防护并令其攻势虚弱。",
+        ),
+        "战地包扎": _ab(
+            "战地包扎",
+            kind="heal",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="医药",
+            damage_expr="1d6+2",
+            target_scope="ally",
+            description="迅速清理创口并止血包扎，可应急回复伤势或拉起濒死队友。",
+        ),
+        "圣光护符咒": _ab(
+            "圣光护符咒",
+            kind="defend",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="感知",
+            apply_condition="护佑",
+            target_scope="ally",
+            description="激活便携护持符文掩护目标，本轮受击减伤并附加护佑。",
+        ),
+        "迅捷步伐": _ab(
+            "迅捷步伐",
+            kind="buff",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="敏捷",
+            apply_condition="加速",
+            target_scope="self",
+            description="调整呼吸与步频进入疾驰状态，赋予自身加速增益（检定优势并附带增伤）。",
+        ),
+    },
+    RuleSystem.COC7_LITE: {
+        "旧印驱逐术": _ab(
+            "旧印驱逐术",
+            kind="attack",
+            tier="learned",
+            mp_cost=2,
+            cooldown=2,
+            skill_or_stat="神秘学",
+            damage_expr="1d8+2",
+            apply_condition="灼烧",
+            target_scope="enemy",
+            description="以典籍记载的古老印记逼退异界造物并灼伤目标。",
+        ),
+        "凝神定心咒": _ab(
+            "凝神定心咒",
+            kind="buff",
+            tier="learned",
+            mp_cost=2,
+            cooldown=2,
+            skill_or_stat="意志",
+            apply_condition="专注",
+            san_restore=4,
+            target_scope="ally",
+            description="默诵古卷稳心法门抚平惊恐，回复理智并赋予专注精准增益。",
+        ),
+        "应急止血术": _ab(
+            "应急止血术",
+            kind="heal",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="急救",
+            damage_expr="1d6+2",
+            target_scope="ally",
+            description="熟练处理枪伤与裂伤，快速止血并稳住濒死伤员。",
+        ),
+        "闪光破阵": _ab(
+            "闪光破阵",
+            kind="debuff",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="侦查",
+            damage_expr="1d4+1",
+            apply_condition="致盲",
+            target_scope="enemy",
+            description="抓住敌人视野死角施放强光干扰并顺势反制，令其短暂致盲。",
+        ),
+    },
+    RuleSystem.FREEFORM: {
+        "破局灵光": _ab(
+            "破局灵光",
+            kind="attack",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="洞察",
+            damage_expr="1d4+1",
+            apply_condition="致盲",
+            target_scope="enemy",
+            description="看穿怪谈与对手的运作破绽顺势反击，打伤目标并扰乱其视线。",
+        ),
+        "稳心口诀": _ab(
+            "稳心口诀",
+            kind="buff",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="洞察",
+            apply_condition="专注",
+            san_restore=1,
+            target_scope="all_allies",
+            description="念出关键守则稳住全队心神，恢复精神并赋予专注状态。",
+        ),
+        "临时救急": _ab(
+            "临时救急",
+            kind="heal",
+            tier="learned",
+            mp_cost=1,
+            cooldown=2,
+            skill_or_stat="洞察",
+            damage_expr="1d3+1",
+            target_scope="ally",
+            description="就地取材为伤员应急包扎，迅速恢复体力。",
+        ),
+    },
+}
+
+
+def _estimate_dice_avg(expr: str) -> float | None:
+    """估算基础骰子表达式 NdM±K 的数学期望；非法返回 None。"""
+    match = _ABILITY_DICE_RE.match(expr.strip())
+    if not match:
+        return None
+    count = int(match.group(1))
+    sides = int(match.group(2))
+    mod = int(match.group(3).replace(" ", "")) if match.group(3) else 0
+    if count < 1 or sides < 2:
+        return None
+    return count * (sides + 1) / 2 + mod
+
+
+def sanitize_ability(
+    ability: CharacterAbility,
+    rule_system: RuleSystem,
+) -> CharacterAbility:
+    """按三套规则的统一技能数值标准强制校验与钳位技能参数，杜绝超模或全体硬控。"""
+    ab = copy.deepcopy(ability)
+    ab.name = ab.name.strip()[:20] or "秘传招式"
+    ab.kind = ab.kind.strip().lower()
+    if ab.kind not in _VALID_ABILITY_KINDS:
+        ab.kind = "attack"
+    if ab.tier not in ("signature", "advanced", "learned"):
+        ab.tier = "learned"
+
+    # 1) 规范作用范围与类型的匹配关系
+    if ab.kind == "aoe":
+        ab.target_scope = "all_enemies"
+    elif ab.kind == "attack":
+        ab.target_scope = "enemy"
+    elif ab.kind == "debuff":
+        if ab.target_scope not in ("enemy", "all_enemies"):
+            ab.target_scope = "enemy"
+    else:  # heal / buff / defend / utility
+        if ab.target_scope not in ("ally", "all_allies", "self"):
+            ab.target_scope = "ally"
+
+    # 2) 严禁任何全体硬控（眩晕/麻痹/冰冻），自动降级为软控[致盲]
+    is_hard_cc = any(kw in ab.apply_condition for kw in _HARD_CC_CONDITIONS)
+    if is_hard_cc and ab.target_scope == "all_enemies":
+        ab.apply_condition = "致盲"
+        is_hard_cc = False
+
+    is_aoe_scope = ab.target_scope in ("all_enemies", "all_allies")
+    is_advanced = ab.tier == "advanced"
+
+    # 3) 分规则按预算标准钳位蓝耗、冷却、伤害/治疗骰上限与回 SAN 上限
+    if rule_system == RuleSystem.DND5E_LITE:
+        if is_advanced:
+            min_mp, max_mp = (2, 3)
+            min_cd = 3
+        elif is_aoe_scope and ab.kind in ("aoe", "heal"):
+            min_mp, max_mp = (2, 3) if ab.tier == "learned" else (1, 3)
+            min_cd = 2
+        else:
+            min_mp, max_mp = (1, 2)
+            min_cd = 2 if is_hard_cc else 1
+        ab.mp_cost = max(min_mp, min(max_mp, ab.mp_cost))
+        ab.cooldown = max(min_cd, min(4, ab.cooldown))
+        ab.san_restore = max(0, min(2, ab.san_restore))
+
+        if ab.damage_expr:
+            avg = _estimate_dice_avg(ab.damage_expr)
+            if ab.kind == "heal":
+                cap, fallback = (7.0, "1d6+3") if is_aoe_scope else (8.0, "1d8+3")
+            elif ab.kind == "defend":
+                cap, fallback = (5.0, "1d4+2")
+            elif ab.kind == "aoe":
+                if is_advanced:
+                    cap, fallback = (13.5, "2d10+2")
+                elif ab.tier == "learned":
+                    cap, fallback = (11.5, "2d8+2")
+                else:
+                    cap, fallback = (7.5, "1d8+2")
+            elif ab.kind == "debuff":
+                cap, fallback = (4.5, "1d6+1") if is_hard_cc else (6.5, "1d6+2")
+            else:  # attack
+                cap, fallback = (14.5, "2d10+3") if is_advanced else (10.5, "2d6+3")
+            if avg is None or avg > cap:
+                ab.damage_expr = fallback
+        elif ab.kind in ("attack", "aoe", "heal"):
+            ab.damage_expr = (
+                "1d6+2" if ab.kind == "heal" else ("1d8+2" if ab.kind == "aoe" else "1d8+3")
+            )
+        if not ab.skill_or_stat:
+            ab.skill_or_stat = "医药" if ab.kind == "heal" else ("奥秘" if ab.kind == "aoe" else "力量")
+
+    elif rule_system == RuleSystem.COC7_LITE:
+        if is_advanced:
+            min_mp, max_mp = (2, 3)
+            min_cd = 3
+        elif is_aoe_scope and ab.kind in ("aoe", "heal"):
+            min_mp, max_mp = (2, 3)
+            min_cd = 3
+        else:
+            min_mp = 2 if ab.san_restore > 0 else 1
+            max_mp = 3
+            min_cd = 2 if is_hard_cc else 1
+        ab.mp_cost = max(min_mp, min(max_mp, ab.mp_cost))
+        ab.cooldown = max(min_cd, min(4, ab.cooldown))
+        ab.san_restore = max(0, min(6, ab.san_restore))
+
+        if ab.damage_expr:
+            avg = _estimate_dice_avg(ab.damage_expr)
+            if ab.kind == "heal":
+                cap, fallback = (7.0, "1d6+3") if is_aoe_scope else (7.5, "1d8+2")
+            elif ab.kind == "aoe":
+                cap, fallback = (10.5, "2d6+3")
+            elif ab.kind == "debuff":
+                cap, fallback = (4.5, "1d6+1")
+            else:
+                cap, fallback = (10.5, "2d6+3") if is_advanced else (8.5, "1d8+3")
+            if avg is None or avg > cap:
+                ab.damage_expr = fallback
+        elif ab.kind in ("attack", "aoe", "heal"):
+            ab.damage_expr = (
+                "1d6+2" if ab.kind == "heal" else ("2d6+2" if ab.kind == "aoe" else "1d8+1")
+            )
+        if not ab.skill_or_stat:
+            ab.skill_or_stat = "急救" if ab.kind == "heal" else ("神秘学" if ab.kind == "aoe" else "侦查")
+
+    else:  # FREEFORM (2d6, MP 上限 3)
+        if is_advanced or (is_aoe_scope and ab.kind in ("aoe", "heal")):
+            min_mp, max_mp = (2, 2)
+            min_cd = 3
+        else:
+            min_mp, max_mp = (1, 2)
+            min_cd = 2 if is_hard_cc else 1
+        ab.mp_cost = max(min_mp, min(max_mp, ab.mp_cost))
+        ab.cooldown = max(min_cd, min(4, ab.cooldown))
+        ab.san_restore = max(0, min(2, ab.san_restore))
+
+        if ab.damage_expr:
+            avg = _estimate_dice_avg(ab.damage_expr)
+            if ab.kind == "heal":
+                cap, fallback = (3.5, "1d3+1")
+            elif ab.kind == "aoe":
+                cap, fallback = (4.5, "1d4+2")
+            elif ab.kind == "debuff":
+                cap, fallback = (3.5, "1d3+1")
+            else:
+                cap, fallback = (5.5, "1d6+2") if is_advanced else (4.0, "1d4+1")
+            if avg is None or avg > cap:
+                ab.damage_expr = fallback
+        elif ab.kind in ("attack", "aoe", "heal"):
+            ab.damage_expr = "1d3+1" if ab.kind == "heal" else "1d4+1"
+        if not ab.skill_or_stat:
+            ab.skill_or_stat = "洞察"
+
+    return ab
+
+
+def resolve_learnable_ability(
+    rule_system: RuleSystem,
+    spec: str | dict[str, Any],
+) -> CharacterAbility | None:
+    """将 DM 授予的技能名或结构化技能字典解析为符合数值标准的秘传主动技能。"""
+    catalog = _LEARNABLE_ABILITY_CATALOG.get(rule_system, {})
+    if isinstance(spec, str):
+        raw_name = spec.strip("《》【】[]「」 ")[:20]
+        if not raw_name:
+            return None
+        # 1) 优先匹配本规则预置可学习/模组秘传技能库
+        for k, tpl in catalog.items():
+            if k == raw_name or raw_name in k or k in raw_name:
+                return sanitize_ability(copy.deepcopy(tpl), rule_system)
+        # 2) 其次匹配同规则职业技能池中的常规招牌技（支持拜师跨职学习普通招式）
+        pools = (
+            _DND_ABILITY_POOLS
+            if rule_system == RuleSystem.DND5E_LITE
+            else (
+                _COC_ABILITY_POOLS
+                if rule_system == RuleSystem.COC7_LITE
+                else _FREEFORM_ABILITY_POOLS
+            )
+        )
+        for pool in pools.values():
+            for ab in pool:
+                if ab.name == raw_name and ab.tier != "advanced":
+                    cloned = copy.deepcopy(ab)
+                    cloned.tier = "learned"
+                    cloned.unlocked = True
+                    cloned.cd_left = 0
+                    return sanitize_ability(cloned, rule_system)
+        # 3) 纯原创技能名按规则标准兜底生成合规秘传单体技
+        default_dmg = (
+            "1d8+3"
+            if rule_system == RuleSystem.DND5E_LITE
+            else ("1d8+1" if rule_system == RuleSystem.COC7_LITE else "1d4+1")
+        )
+        default_stat = (
+            "奥秘"
+            if rule_system == RuleSystem.DND5E_LITE
+            else ("神秘学" if rule_system == RuleSystem.COC7_LITE else "洞察")
+        )
+        return sanitize_ability(
+            _ab(
+                raw_name,
+                kind="attack",
+                tier="learned",
+                mp_cost=1 if rule_system != RuleSystem.COC7_LITE else 2,
+                cooldown=2,
+                skill_or_stat=default_stat,
+                damage_expr=default_dmg,
+                target_scope="enemy",
+                description=f"在冒险中领悟习得的秘传招式「{raw_name}」。",
+            ),
+            rule_system,
+        )
+
+    if isinstance(spec, dict):
+        raw_name = str(spec.get("name", "")).strip("《》【】[]「」 ")[:20]
+        if not raw_name:
+            return None
+        # 若字典名精确命中预置模组秘传库且未提供定制骰子，直接使用预置模板
+        if raw_name in catalog and not spec.get("damage_expr") and not spec.get("kind"):
+            return sanitize_ability(copy.deepcopy(catalog[raw_name]), rule_system)
+        raw_dict = dict(spec)
+        raw_dict["name"] = raw_name
+        raw_dict["tier"] = "learned"
+        raw_dict["unlocked"] = True
+        raw_dict["cd_left"] = 0
+        parsed = CharacterAbility.from_dict(raw_dict)
+        return sanitize_ability(parsed, rule_system)
+
+    return None
+
+
+def learn_character_ability(
+    character: CharacterSheet,
+    spec: str | dict[str, Any],
+    *,
+    max_abilities: int = MAX_CHARACTER_ABILITIES,
+) -> tuple[bool, str]:
+    """让角色在局内学习一个经数值标准校验的新技能；成功返回 (True, 播报摘要)。"""
+    ensure_character_abilities(character)
+    ab = resolve_learnable_ability(character.rule_system, spec)
+    if ab is None:
+        return False, ""
+    if any(existing.name == ab.name for existing in character.abilities):
+        return False, ""
+    if len(character.abilities) >= max_abilities:
+        return False, ""
+    ab.tier = "learned"
+    ab.unlocked = True
+    ab.cd_left = 0
+    character.abilities.append(ab)
+    character.updated_at = utc_now_iso()
+    extra_bits = [ab.kind_label_zh, f"{ab.mp_cost}MP", f"CD{ab.cooldown}"]
+    if ab.damage_expr:
+        extra_bits.append(ab.damage_expr)
+    if ab.apply_condition:
+        extra_bits.append(f"+{ab.apply_condition}")
+    return True, f"📖 习得新技能：【{ab.name}】（{' · '.join(extra_bits)}）"
+
 
 # 三套规则的通用兜底技能池（当自定义职业未命中任何预设关键词时启用）
 _FALLBACK_POOLS: dict[RuleSystem, tuple[CharacterAbility, ...]] = {
@@ -1768,6 +2199,8 @@ def format_abilities_for_prompt(character: CharacterSheet) -> list[str]:
         parts: list[str] = []
         if ab.tier == "advanced":
             parts.append("高阶")
+        elif ab.tier == "learned":
+            parts.append("秘传")
         parts.extend([ab.kind, ab.target_scope, f"{ab.mp_cost}MP", status])
         items.append(f"{ab.name}({'/'.join(parts)})")
     return items
@@ -1783,12 +2216,19 @@ def format_abilities_sheet_text(character: CharacterSheet) -> str:
         "",
     ]
 
-    signatures = [ab for ab in character.abilities if ab.tier != "advanced"]
+    signatures = [ab for ab in character.abilities if ab.tier == "signature"]
+    learned = [ab for ab in character.abilities if ab.tier == "learned"]
     advanced = [ab for ab in character.abilities if ab.tier == "advanced"]
 
     if signatures:
         lines.append("【职业招牌主动技】")
         for ab in signatures:
+            lines.extend(_format_single_ability_lines(ab, character.mp))
+
+    if learned:
+        lines.append("")
+        lines.append("【局内习得 / 秘传技】")
+        for ab in learned:
             lines.extend(_format_single_ability_lines(ab, character.mp))
 
     if advanced:
@@ -1852,7 +2292,7 @@ def _format_single_ability_lines(ab: CharacterAbility, current_mp: int) -> list[
     else:
         status_tag = "✅ 就绪"
 
-    tier_prefix = "🌟" if ab.tier == "advanced" else kind_icon
+    tier_prefix = "🌟" if ab.tier == "advanced" else ("📖" if ab.tier == "learned" else kind_icon)
     return [
         f"  {tier_prefix} 【{ab.name}】｜{' · '.join(effect_parts)}｜消耗 {ab.mp_cost} MP｜冷却 {ab.cooldown} 轮｜{status_tag}",
         f"     {ab.description}",

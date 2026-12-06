@@ -101,7 +101,7 @@ class CharacterAbility:
 
     name: str
     kind: str = "attack"  # "attack" | "aoe" | "heal" | "buff" | "debuff" | "defend" | "utility"
-    tier: str = "signature"  # "signature" | "advanced"
+    tier: str = "signature"  # "signature" | "advanced" | "learned"
     mp_cost: int = 1
     cooldown: int = 2
     cd_left: int = 0
@@ -161,10 +161,12 @@ class CharacterAbility:
             except (TypeError, ValueError):
                 return default
 
+        raw_tier = str(data.get("tier", "signature")).strip().lower()
+        tier = raw_tier if raw_tier in ("signature", "advanced", "learned") else "signature"
         return cls(
             name=str(data.get("name", "未命名技能")).strip()[:24] or "未命名技能",
             kind=str(data.get("kind", "attack")).strip().lower() or "attack",
-            tier="advanced" if str(data.get("tier", "signature")).strip().lower() == "advanced" else "signature",
+            tier=tier,
             mp_cost=max(0, min(10, _int_val(data.get("mp_cost", 1), 1))),
             cooldown=max(0, min(6, _int_val(data.get("cooldown", 2), 2))),
             cd_left=max(0, min(6, _int_val(data.get("cd_left", 0), 0))),
@@ -721,6 +723,7 @@ class StatePatch:
     add_conditions: list[str] = field(default_factory=list)
     remove_conditions: list[str] = field(default_factory=list)
     add_clues: list[str] = field(default_factory=list)
+    grant_abilities: list[Any] = field(default_factory=list)
     scene_title: str | None = None
     scene_location: str | None = None
     time_label: str | None = None
@@ -746,6 +749,7 @@ class StatePatch:
             "add_conditions": list(self.add_conditions),
             "remove_conditions": list(self.remove_conditions),
             "add_clues": list(self.add_clues),
+            "grant_abilities": list(self.grant_abilities),
             "scene_title": self.scene_title,
             "scene_location": self.scene_location,
             "time_label": self.time_label,
@@ -806,6 +810,14 @@ class StatePatch:
         )
         start_combat_raw = data.get("start_combat")
         start_combat = dict(start_combat_raw) if isinstance(start_combat_raw, dict) else None
+        raw_grant_ab = data.get("grant_abilities")
+        grant_abilities: list[Any] = []
+        if isinstance(raw_grant_ab, list):
+            for item in raw_grant_ab[:3]:
+                if isinstance(item, dict) and str(item.get("name", "")).strip():
+                    grant_abilities.append(dict(item))
+                elif isinstance(item, str) and item.strip():
+                    grant_abilities.append(item.strip()[:24])
         return cls(
             hp_delta=_safe_int(data.get("hp_delta", 0)),
             san_delta=_safe_int(data.get("san_delta", 0)),
@@ -815,6 +827,7 @@ class StatePatch:
             add_conditions=_safe_str_list(data.get("add_conditions")),
             remove_conditions=_safe_str_list(data.get("remove_conditions")),
             add_clues=_safe_str_list(data.get("add_clues")),
+            grant_abilities=grant_abilities,
             scene_title=(
                 str(data["scene_title"]).strip() if data.get("scene_title") else None
             ),

@@ -769,3 +769,117 @@ def test_unknown_ability_cast_guardrails_in_whisper_and_combat(
     assert any("转为常规战术试探" in line for line in r_buff.log_lines)
     assert "加速" not in warrior.conditions
 
+
+def test_ability_numeric_standards_and_runtime_learning() -> None:
+    """验证代码级技能数值标准校验器、全内置池自洽性以及局内授技/上限/去重闭环。"""
+    from astrbot_plugin_whisper_trpg.core.abilities import (
+        _LEARNABLE_ABILITY_CATALOG,
+        MAX_CHARACTER_ABILITIES,
+        detect_unknown_ability_cast,
+        format_abilities_sheet_text,
+        learn_character_ability,
+        sanitize_ability,
+    )
+    from astrbot_plugin_whisper_trpg.core.models import CharacterAbility, StatePatch, WorldState
+    from astrbot_plugin_whisper_trpg.core.rules import apply_state_patch
+
+    # 1) 内置 33 职业 99 个技能与全部预设可学习技能均应 100% 符合代码级数值标准（无被篡改）
+    for rs, pools in (
+        (RuleSystem.DND5E_LITE, _DND_ABILITY_POOLS),
+        (RuleSystem.COC7_LITE, _COC_ABILITY_POOLS),
+        (RuleSystem.FREEFORM, _FREEFORM_ABILITY_POOLS),
+    ):
+        for occ, ab_tuple in pools.items():
+            for ab in ab_tuple:
+                checked = sanitize_ability(ab, rs)
+                assert checked.mp_cost == ab.mp_cost, f"{rs}/{occ}/{ab.name} 蓝耗超标"
+                assert checked.cooldown == ab.cooldown, f"{rs}/{occ}/{ab.name} 冷却超标"
+                assert checked.damage_expr == ab.damage_expr, f"{rs}/{occ}/{ab.name} 骰子超标"
+                assert checked.apply_condition == ab.apply_condition, f"{rs}/{occ}/{ab.name} 状态违规"
+                assert checked.san_restore == ab.san_restore, f"{rs}/{occ}/{ab.name} 回SAN超标"
+        for cat_name, cat_ab in _LEARNABLE_ABILITY_CATALOG[rs].items():
+            checked = sanitize_ability(cat_ab, rs)
+            assert checked.to_dict() == cat_ab.to_dict(), f"预设可学习技能 {rs}/{cat_name} 不合标准"
+
+    # 2) 超模自定义技能会被强制降档与禁全体硬控
+    overpowered_dnd = CharacterAbility(
+        name="灭世雷暴",
+        kind="aoe",
+        tier="learned",
+        mp_cost=0,
+        cooldown=0,
+        damage_expr="6d20+10",
+        apply_condition="眩晕",
+        san_restore=12,
+        target_scope="all_enemies",
+    )
+    clamped_dnd = sanitize_ability(overpowered_dnd, RuleSystem.DND5E_LITE)
+    assert clamped_dnd.mp_cost >= 2
+    assert clamped_dnd.cooldown >= 2
+    assert clamped_dnd.damage_expr == "2d8+2"
+    assert clamped_dnd.apply_condition == "致盲"
+    assert clamped_dnd.san_restore <= 2
+
+    overpowered_free = CharacterAbility(
+        name="神罚降临",
+        kind="attack",
+        tier="learned",
+        mp_cost=0,
+        cooldown=0,
+        damage_expr="3d8+5",
+        target_scope="enemy",
+    )
+    clamped_free = sanitize_ability(overpowered_free, RuleSystem.FREEFORM)
+    assert clamped_free.mp_cost == 1
+    assert clamped_free.cooldown >= 1
+    assert clamped_free.damage_expr == "1d4+1"
+
+    # 3) StatePatch.grant_abilities 局内授技（主角 + 队友）与 5 技能上限、去重校验
+    protag = generate_random_character("g_learn", RuleSystem.DND5E_LITE, occupation_hint="战士")
+    protag.name = "林深"
+    mate = generate_random_character("g_learn", RuleSystem.DND5E_LITE, occupation_hint="法师")
+    mate.name = "苏晚"
+    world = WorldState()
+
+    patch = StatePatch.from_dict(
+        {
+            "grant_abilities": [
+                "蕾娜菈的满月",
+                {
+                    "name": "寒霜斩",
+                    "kind": "attack",
+                    "mp_cost": 0,
+                    "cooldown": 0,
+                    "damage_expr": "5d12+8",
+                    "apply_condition": "虚弱",
+                    "description": "冰霜附魔重斩。",
+                },
+                "破魔斩",  # 第 3 个新学技能应因达到 MAX_CHARACTER_ABILITIES=5 被拦截
+            ],
+            "companion_patches": {
+                "苏晚": {"grant_abilities": ["艾拉瑞尔的星光"]},
+            },
+        }
+    )
+    changes = apply_state_patch(protag, world, patch, companions=[mate])
+    assert len(protag.abilities) == MAX_CHARACTER_ABILITIES
+    moon = find_character_ability(protag, "蕾娜菈的满月")
+    frost = find_character_ability(protag, "寒霜斩")
+    assert moon is not None and moon.tier == "learned" and moon.unlocked and moon.damage_expr == "2d8+2"
+    assert frost is not None and frost.tier == "learned" and frost.damage_expr == "2d6+3" and frost.mp_cost >= 1
+    assert find_character_ability(protag, "破魔斩") is None
+    assert find_character_ability(mate, "艾拉瑞尔的星光") is not None
+    assert any("习得新技能：【蕾娜菈的满月】" in c for c in changes)
+    assert any("[苏晚]" in c and "艾拉瑞尔的星光" in c for c in changes)
+
+    # 重复学习同名技能应被去重跳过
+    ok_dup, _ = learn_character_ability(mate, "艾拉瑞尔的星光")
+    assert ok_dup is False
+
+    # 习得后不再触发假技能拦截，且在技能栏与 Prompt 清单中正确显示“秘传”
+    assert detect_unknown_ability_cast(protag, "用 蕾娜菈的满月 净化法阵") is None
+    ab_found, is_exp, _ = extract_ability_cast_from_text(protag, "用 蕾娜菈的满月")
+    assert ab_found is not None and ab_found.name == "蕾娜菈的满月" and is_exp
+    assert "【局内习得 / 秘传技】" in format_abilities_sheet_text(protag)
+    assert any("蕾娜菈的满月(秘传/" in item for item in format_abilities_for_prompt(protag))
+

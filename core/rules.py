@@ -10,6 +10,7 @@ from .abilities import (
     assign_class_abilities,
     check_and_unlock_advanced_abilities,
     ensure_character_abilities,
+    learn_character_ability,
     reset_ability_cooldowns,
     resolve_canonical_occupation,
 )
@@ -1020,6 +1021,11 @@ def _apply_character_deltas(
             target.conditions.remove(cond)
             changes.append(f"{tag}💚 解除：{cond}")
 
+    for raw_ab in patch.grant_abilities:
+        learned_ok, learn_msg = learn_character_ability(target, raw_ab)
+        if learned_ok and learn_msg:
+            changes.append(f"{tag}{learn_msg}")
+
     if target.hp <= 0 and "濒死" not in target.conditions:
         target.conditions.append("濒死")
         changes.append(f"{tag}💀 陷入濒死重伤！")
@@ -1267,6 +1273,8 @@ def format_character_text(character: CharacterSheet) -> str:
                 ab_labels.append(f"🔒{ab.name}(高阶待觉醒)")
             elif ab.tier == "advanced":
                 ab_labels.append(f"🌟{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
+            elif ab.tier == "learned":
+                ab_labels.append(f"📖{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
             else:
                 ab_labels.append(f"⚡{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
         lines.append(f"主动技：{' · '.join(ab_labels)}")
