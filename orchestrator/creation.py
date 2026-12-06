@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from ..core.abilities import ensure_character_abilities
 from ..core.models import (
     BotPersonaProfile,
     CampaignPreparation,
@@ -772,6 +773,8 @@ class CreationMixin:
             char = await self._storage.get_latest_character(group_umo, CharacterStatus.DRAFT)
         if char is None:
             return ReplyPayload(text="ℹ️ 本群尚未创建角色卡，发送 `/trpg 车卡 随机` 即可快速开卡。")
+        if ensure_character_abilities(char):
+            await self._storage.save_character(char)
         img = self._render_card_if_enabled(char)
         header = f"📜 当前主角档案：{self._format_short_member_bar(char)}"
         return self._build_card_payload(header, char, img)

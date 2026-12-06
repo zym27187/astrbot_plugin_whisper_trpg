@@ -59,7 +59,7 @@ class PlayLlmMixin:
             "DM 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
             "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】供脑海里的群友挑选（群友也可以无视这些预设自行下令）。\n"
             f"{party_note}"
-            "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 利用自身或队友特长与道具）。\n"
+            "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 主动释放自己或队友的职业招牌主动技[含伤害与辅助/治疗/增益/控场]）。\n"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
             '  "reaction": "30~80字第一人称“我”面对当前场景的即时反应或内心吐槽",\n'
@@ -254,7 +254,8 @@ class PlayLlmMixin:
                 "你是严谨、节奏紧凑、守规矩的 TRPG 守秘人（DM）。当前正处于【半战术先攻战斗轮】！\n"
                 "【铁律】你绝对不可以自己编造骰子点数、命中结果或伤害数值！所有敌我攻防与急救都必须交给引擎按先攻顺位真随机掷骰。\n"
                 "- 请为本回合参与出手的【主角、各主动配合的随行队友】以及【每个存活敌人】各自规划一条 combat_actions 规格；\n"
-                "- 如果主角或队友处于濒死倒地，队友可用 action_type='heal' 发起急救/治疗抢救；想要扛伤掩护可用 action_type='defend'；想要脱战可用 action_type='escape'；\n"
+                "- 【职业主动技能优先】角色卡的 abilities 字段列出了每位成员当前已解锁的招牌主动技与高阶觉醒技（含伤害/群攻/治疗/增益/控场/护盾）。当小队行动提及或使用某个已解锁技能时，务必在 combat_actions 中精确填写 ability_name（以及对应的 action_type），引擎将权威校验冷却、扣蓝并结算伤害/治疗/增益/控场状态！\n"
+                "- 如果主角或队友处于濒死倒地，队友可用 action_type='heal' 发起急救/治疗抢救；想要给全队/队友上增益或稳理智可用 action_type='buff'；控场削弱敌人可用 action_type='debuff'；群体打击用 action_type='aoe'；扛伤掩护用 action_type='defend'；脱战用 action_type='escape'；\n"
                 "- 只有当双方和平停战/剧情直接脱离战斗无需掷骰时，才设 need_check=false 且 state_patch.end_combat=true。\n"
                 "严格只输出一个 JSON 对象：\n"
                 "{\n"
@@ -263,7 +264,8 @@ class PlayLlmMixin:
                 "    {\n"
                 '      "actor_name": "精确角色名或敌人名",\n'
                 '      "side": "ally 或 enemy",\n'
-                '      "action_type": "attack / heal / defend / escape / check",\n'
+                '      "action_type": "attack / aoe / heal / buff / debuff / defend / escape / check",\n'
+                '      "ability_name": "若释放角色卡 abilities 中的主动技能，填其精确名称，否则留空",\n'
                 '      "target_name": "目标敌人名或目标队友/主角名",\n'
                 '      "skill_or_stat": "攻击/施法/急救所用技能或属性精确名（敌方留空即可）",\n'
                 '      "difficulty": "regular/hard/easy",\n'

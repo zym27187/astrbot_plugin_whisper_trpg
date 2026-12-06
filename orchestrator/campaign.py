@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from ..core.abilities import reset_ability_cooldowns
 from ..core.dice import format_combat_panel, format_dice_broadcast, perform_check, roll_expression
 from ..core.models import (
     CampaignPhase,
@@ -908,6 +909,21 @@ class CampaignMixin:
             if not (campaign.world_state.combat and campaign.world_state.combat.active):
                 return ReplyPayload(text="ℹ️ 当前并未处于战斗轮状态。")
             campaign.world_state.combat.active = False
+            protag = await self._storage.get_character_by_id(campaign.character_id)
+            party_members = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=int(campaign.id or 0),
+                statuses=(PartyMemberStatus.ACTIVE,),
+                with_characters=True,
+            )
+            members_to_reset = [
+                ch
+                for ch in [protag, *(m.character for m in party_members)]
+                if ch is not None
+            ]
+            if reset_ability_cooldowns(members_to_reset) > 0:
+                for ch in members_to_reset:
+                    await self._storage.save_character(ch)
             await self._storage.save_campaign(campaign)
             return ReplyPayload(
                 text=(

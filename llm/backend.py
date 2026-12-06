@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from ..core.abilities import format_abilities_for_prompt
 from ..core.dice import pick_random
 from ..core.models import (
     CharacterSheet,
@@ -324,6 +325,7 @@ def _format_character_snapshot(character: CharacterSheet) -> str:
             "flaws": character.flaws,
             "inventory": character.inventory,
             "conditions": character.conditions,
+            "abilities": format_abilities_for_prompt(character),
             "personality": character.personality,
         },
         ensure_ascii=False,

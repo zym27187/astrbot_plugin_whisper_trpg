@@ -449,6 +449,22 @@ class WhisperTrpgPlugin(Star):
         if sub in ("角色卡", "人物卡", "sheet", "卡面"):
             return await self.orchestrator.get_character_payload(umo)
 
+        if sub in ("技能", "招式", "法术", "技能栏", "skills", "abilities"):
+            sender_id = str(event.get_sender_id())
+            target_id, target_name, _, cleaned_rest = self._resolve_target_member(event, rest)
+            explicit_at = target_id != sender_id or any(
+                isinstance(seg, At) and str(seg.qq or "").strip() not in ("", str(event.get_self_id() or ""), "all")
+                for seg in event.get_messages()
+            )
+            return await self.orchestrator.get_abilities_payload(
+                umo,
+                requester_user_id=sender_id,
+                target_user_id=target_id,
+                target_user_name=target_name,
+                target_query=cleaned_rest,
+                explicit_target=explicit_at,
+            )
+
         if sub in ("微调", "tweak", "adapt"):
             return await self.orchestrator.tweak_character(umo, rest)
 

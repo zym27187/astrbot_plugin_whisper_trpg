@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from ..core.abilities import ensure_character_abilities, format_abilities_sheet_text
 from ..core.models import (
     CampaignPhase,
     CharacterRole,
@@ -15,7 +16,7 @@ from ..core.models import (
 )
 from ..core.rules import generate_random_character, rule_system_label, sanitize_custom_character
 from ..llm import format_llm_error
-from .types import ReplyPayload
+from .types import ForwardSegment, ReplyPayload
 
 try:
     from astrbot.api import logger
@@ -304,9 +305,137 @@ class PartyMixin:
                     "发送 `/trpg 队友卡 [@TA] 随机` 或 `/trpg 队友卡 [@TA] 定制 <设定描述>` 即可快速车卡，车好后发 `/trpg 入队` 加入小队！"
                 )
             )
+        if ensure_character_abilities(char):
+            await self._storage.save_character(char)
         img = self._render_card_if_enabled(char)
         header = f"📜 [{user_name}] 的队友档案：{self._format_short_member_bar(char)}"
         return self._build_card_payload(header, char, img)
+
+    async def get_abilities_payload(
+        self,
+        group_umo: str,
+        *,
+        requester_user_id: str,
+        target_user_id: str,
+        target_user_name: str,
+        target_query: str = "",
+        explicit_target: bool = False,
+    ) -> ReplyPayload:
+        """查看主角或指定群友队友的职业招牌主动技能栏与高阶觉醒进度。"""
+        if not await self._storage.is_group_bound(group_umo):
+            return ReplyPayload(text="ℹ️ 本群尚未绑定跑团，发送 `/trpg 绑定` 即可启用。")
+
+        campaign = await self._storage.get_active_campaign(group_umo)
+        protag: CharacterSheet | None = None
+        if campaign is not None:
+            protag = await self._storage.get_character_by_id(campaign.character_id)
+        if protag is None:
+            protag = await self._storage.get_latest_character(
+                group_umo, CharacterStatus.ACTIVE, role_type=CharacterRole.PROTAGONIST
+            ) or await self._storage.get_latest_character(
+                group_umo, CharacterStatus.DRAFT, role_type=CharacterRole.PROTAGONIST
+            )
+
+        q = target_query.strip()
+        # 1) 显式 @ 了某位群友：查看其队友技能栏
+        if explicit_target:
+            comp = await self._storage.get_latest_character(
+                group_umo,
+                CharacterStatus.ACTIVE,
+                role_type=CharacterRole.COMPANION,
+                owner_user_id=target_user_id,
+            )
+            if comp is None:
+                return ReplyPayload(
+                    text=f"ℹ️ [{target_user_name}] 当前尚未拥有活跃队友角色卡，无法查看主动技能栏。"
+                )
+            if ensure_character_abilities(comp):
+                await self._storage.save_character(comp)
+            return ReplyPayload(
+                segments=[
+                    ForwardSegment(
+                        sender=f"⚡ 技能栏 · {comp.name}",
+                        text=format_abilities_sheet_text(comp),
+                    )
+                ]
+            )
+
+        # 2) 按关键字指定查看主角或某位角色名
+        if q in ("主角", "protag", "bot", "主卡"):
+            if protag is None:
+                return ReplyPayload(
+                    text="ℹ️ 本群尚无主角角色卡，请先 `/trpg 选团` 并 `/trpg 车卡 随机`。"
+                )
+            if ensure_character_abilities(protag):
+                await self._storage.save_character(protag)
+            return ReplyPayload(
+                segments=[
+                    ForwardSegment(
+                        sender=f"⚡ 主角技能栏 · {protag.name}",
+                        text=format_abilities_sheet_text(protag),
+                    )
+                ]
+            )
+
+        if q and campaign is not None:
+            party_members = await self._storage.list_party_members(
+                group_umo,
+                campaign_id=int(campaign.id or 0),
+                statuses=(PartyMemberStatus.ACTIVE, PartyMemberStatus.PENDING_JOIN),
+                with_characters=True,
+            )
+            matched = next(
+                (
+                    m.character
+                    for m in party_members
+                    if m.character is not None
+                    and (q == m.character.name or q in m.character.name or q == m.owner_name)
+                ),
+                None,
+            )
+            if matched is not None:
+                if ensure_character_abilities(matched):
+                    await self._storage.save_character(matched)
+                return ReplyPayload(
+                    segments=[
+                        ForwardSegment(
+                            sender=f"⚡ 技能栏 · {matched.name}",
+                            text=format_abilities_sheet_text(matched),
+                        )
+                    ]
+                )
+
+        # 3) 默认：展示请求者自己的队友卡（若有）以及本局主角的技能栏
+        self_comp = await self._storage.get_latest_character(
+            group_umo,
+            CharacterStatus.ACTIVE,
+            role_type=CharacterRole.COMPANION,
+            owner_user_id=requester_user_id,
+        )
+        segments: list[ForwardSegment] = []
+        if self_comp is not None:
+            if ensure_character_abilities(self_comp):
+                await self._storage.save_character(self_comp)
+            segments.append(
+                ForwardSegment(
+                    sender=f"⚡ 我的队友技能栏 · {self_comp.name}",
+                    text=format_abilities_sheet_text(self_comp),
+                )
+            )
+        if protag is not None:
+            if ensure_character_abilities(protag):
+                await self._storage.save_character(protag)
+            segments.append(
+                ForwardSegment(
+                    sender=f"👑 主角技能栏 · {protag.name}",
+                    text=format_abilities_sheet_text(protag),
+                )
+            )
+        if not segments:
+            return ReplyPayload(
+                text="ℹ️ 本群尚未创建角色卡。先发 `/trpg 选团 <模组名>` → `/trpg 车卡 随机` 即可自动解锁职业招牌技能！"
+            )
+        return ReplyPayload(segments=segments)
 
     async def rename_user_character(
         self,

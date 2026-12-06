@@ -6,6 +6,12 @@ import math
 import re
 from typing import Any
 
+from .abilities import (
+    assign_class_abilities,
+    check_and_unlock_advanced_abilities,
+    ensure_character_abilities,
+    reset_ability_cooldowns,
+)
 from .dice import dnd_ability_modifier, pick_random, roll_die, roll_ndm
 from .models import (
     CharacterRole,
@@ -321,7 +327,7 @@ def generate_random_character(
             add = boosts[idx] if idx < len(boosts) else 20
             skills[sk] = min(75, base + add)
 
-        return CharacterSheet(
+        sheet = CharacterSheet(
             group_umo=group_umo,
             rule_system=RuleSystem.COC7_LITE,
             status=CharacterStatus.DRAFT,
@@ -346,6 +352,8 @@ def generate_random_character(
             inventory=list(items),
             reroll_count=reroll_count,
         )
+        assign_class_abilities(sheet, overwrite=True)
+        return sheet
 
     if rule_system == RuleSystem.DND5E_LITE:
         # 4d6 drop lowest 生成 6 维属性
@@ -376,7 +384,7 @@ def generate_random_character(
             for sk in prof_skills
         }
         race = pick_random(_DND_RACES)
-        return CharacterSheet(
+        sheet = CharacterSheet(
             group_umo=group_umo,
             rule_system=RuleSystem.DND5E_LITE,
             status=CharacterStatus.DRAFT,
@@ -401,13 +409,15 @@ def generate_random_character(
             inventory=list(items),
             reroll_count=reroll_count,
         )
+        assign_class_abilities(sheet, overwrite=True)
+        return sheet
 
     # Freeform (2d6)
     arch_key = occupation_hint.strip()
     if arch_key not in _FREEFORM_ARCHETYPES:
         arch_key = pick_random(list(_FREEFORM_ARCHETYPES.keys()))
     traits, flaws, items = _FREEFORM_ARCHETYPES[arch_key]
-    return CharacterSheet(
+    sheet = CharacterSheet(
         group_umo=group_umo,
         rule_system=RuleSystem.FREEFORM,
         status=CharacterStatus.DRAFT,
@@ -432,6 +442,8 @@ def generate_random_character(
         inventory=list(items),
         reroll_count=reroll_count,
     )
+    assign_class_abilities(sheet, overwrite=True)
+    return sheet
 
 
 def sanitize_custom_character(
@@ -582,6 +594,7 @@ def sanitize_custom_character(
         base.hp = base.hp_max = 6
         base.san = base.san_max = 6
 
+    assign_class_abilities(base, overwrite=True)
     return base
 
 
@@ -716,6 +729,9 @@ def apply_party_rest(
             ch.conditions = kept
             if cleared:
                 item_notes.append(f"💚 解除：{'、'.join(cleared)}")
+            cd_reset = reset_ability_cooldowns([ch], reduce_by=None)
+            if cd_reset > 0:
+                item_notes.append("⚡ 技能冷却已重置")
         else:
             if ch.hp > 0:
                 step_hp = (
@@ -743,6 +759,9 @@ def apply_party_rest(
             ch.conditions = kept
             if cleared:
                 item_notes.append(f"💚 解除：{'、'.join(cleared)}")
+            cd_reduced = reset_ability_cooldowns([ch], reduce_by=2)
+            if cd_reduced > 0:
+                item_notes.append("⚡ 技能冷却 -2 轮")
 
         ch.updated_at = utc_now_iso()
         if item_notes:
@@ -783,6 +802,8 @@ def apply_rest_growth(
     for ch, tag in targets:
         if ch.hp <= 0:
             continue
+        # 先检测长休营火复盘是否触发职业高阶技能觉醒
+        changes.extend(check_and_unlock_advanced_abilities(ch, event_type="long_rest"))
         if ch.rule_system == RuleSystem.COC7_LITE:
             if not ch.marked_skills:
                 continue
@@ -1145,6 +1166,18 @@ def format_character_text(character: CharacterSheet) -> str:
         else:
             sk_str = " · ".join(f"{k} {v:+d}" for k, v in top_skills)
         lines.append(f"专长：{sk_str}")
+
+    ensure_character_abilities(character)
+    if character.abilities:
+        ab_labels: list[str] = []
+        for ab in character.abilities:
+            if not ab.unlocked:
+                ab_labels.append(f"🔒{ab.name}(高阶待觉醒)")
+            elif ab.tier == "advanced":
+                ab_labels.append(f"🌟{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
+            else:
+                ab_labels.append(f"⚡{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
+        lines.append(f"主动技：{' · '.join(ab_labels)}")
 
     if character.traits:
         lines.append(f"特质：{'、'.join(character.traits)}")

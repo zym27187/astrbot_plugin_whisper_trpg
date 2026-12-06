@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from ..core.abilities import ensure_character_abilities
 from ..core.dice import dnd_ability_modifier
 from ..core.models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
 from ..core.rules import rule_system_label
@@ -357,8 +358,23 @@ class CharacterCardRenderer(ManualRendererMixin):
         skill_rows = (len(top_skills) + 1) // 2
         skills_h = (56 + skill_rows * 42 + 16) if skill_rows else 0
 
-        # 背包 / 特质 / 弱点 / 异常状态胶囊区
+        # 主动技能 / 背包 / 特质 / 弱点 / 异常状态胶囊区
+        ensure_character_abilities(character)
+        ability_pills: list[str] = []
+        for ab in character.abilities:
+            if not ab.unlocked:
+                ability_pills.append(f"待觉醒·{ab.name}")
+            elif ab.tier == "advanced":
+                ability_pills.append(f"★{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
+            else:
+                ability_pills.append(f"{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
+
         tags_h = 56
+        if ability_pills:
+            tags_h += 30 + self._draw_pills(
+                pdraw, pad + 24, 0, inner_w - 48, ability_pills,
+                (52, 42, 74), (168, 134, 224), (242, 234, 255), f_small, dry_run=True
+            ) + 14
         if character.inventory:
             tags_h += 30 + self._draw_pills(
                 pdraw, pad + 24, 0, inner_w - 48, character.inventory,
@@ -656,8 +672,15 @@ class CharacterCardRenderer(ManualRendererMixin):
             outline=theme.border,
             width=1,
         )
-        draw.text((pad + 24, y + 16), "行囊与状态标签", fill=theme.accent, font=f_section)
+        draw.text((pad + 24, y + 16), "主动技能、行囊与状态", fill=theme.accent, font=f_section)
         ty = y + 54
+        if ability_pills:
+            draw.text((pad + 24, ty), "职业主动技（发 /trpg 技能 查详情 · /w 用 <技能名> 释放）", fill=theme.text_secondary, font=f_small)
+            ty += 26
+            ty += self._draw_pills(
+                draw, pad + 24, ty, inner_w - 48, ability_pills,
+                (52, 42, 74), (168, 134, 224), (242, 234, 255), f_small
+            ) + 14
         if character.inventory:
             draw.text((pad + 24, ty), "随身物品", fill=theme.text_secondary, font=f_small)
             ty += 26

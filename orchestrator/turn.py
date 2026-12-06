@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 
+from ..core.abilities import (
+    check_and_unlock_advanced_abilities,
+    ensure_character_abilities,
+    extract_ability_cast_from_text,
+    find_character_ability,
+    reset_ability_cooldowns,
+    tick_ability_cooldowns,
+)
 from ..core.dice import (
     format_combat_panel,
     format_dice_broadcast,
     initialize_combat_state,
     perform_check,
     resolve_combat_round,
+    roll_damage,
     sync_combat_initiative,
 )
 from ..core.models import (
@@ -19,6 +29,7 @@ from ..core.models import (
     CampaignState,
     CharacterSheet,
     CharacterStatus,
+    CheckOutcome,
     CheckRequest,
     DiceResult,
     PartyMemberStatus,
@@ -37,6 +48,9 @@ try:
     from astrbot.api import logger
 except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时兜底
     logger = logging.getLogger(__name__)
+
+
+_CAST_MARKER_RE = re.compile(r"【主动释放技能：([^｜】]+)")
 
 
 class TurnMixin:
@@ -136,6 +150,56 @@ class TurnMixin:
                 else ""
             )
 
+            # 识别并前置校验主动释放职业技能（如 `/w 用 疗伤圣言 救队友` 或直接点名技能）
+            caster_char: CharacterSheet | None = (
+                matched_member.character
+                if matched_member is not None and matched_member.character is not None
+                else await self._storage.get_character_by_id(campaign.character_id)
+            )
+            cast_banner = ""
+            if caster_char is not None:
+                ensure_character_abilities(caster_char)
+                matched_ab, is_explicit_cast, cast_tail = extract_ability_cast_from_text(
+                    caster_char, expanded
+                )
+                if matched_ab is not None:
+                    if not matched_ab.unlocked:
+                        if is_explicit_cast:
+                            return ReplyPayload(
+                                text=(
+                                    f"🔒 {caster_char.name} 的高阶技能【{matched_ab.name}】尚未觉醒解锁！\n"
+                                    f"觉醒条件：{matched_ab.unlock_hint}\n"
+                                    "发送 `/trpg 技能` 查看当前已就绪的职业主动技。"
+                                )
+                            )
+                    elif matched_ab.cd_left > 0:
+                        if is_explicit_cast:
+                            return ReplyPayload(
+                                text=(
+                                    f"⏳ {caster_char.name} 的【{matched_ab.name}】正在冷却中"
+                                    f"（剩余 {matched_ab.cd_left} 轮），请改用其他行动或技能。"
+                                )
+                            )
+                    elif caster_char.mp < matched_ab.mp_cost:
+                        if is_explicit_cast:
+                            return ReplyPayload(
+                                text=(
+                                    f"⚠️ {caster_char.name} 当前 MP 不足（{caster_char.mp}/{matched_ab.mp_cost}），"
+                                    f"无法释放【{matched_ab.name}】！可先普通攻击或非战斗时 `/trpg 休整` 回蓝。"
+                                )
+                            )
+                    else:
+                        spec_bits = [matched_ab.kind_label_zh, f"MP:{matched_ab.mp_cost}"]
+                        if matched_ab.damage_expr:
+                            spec_bits.append(matched_ab.damage_expr)
+                        if matched_ab.apply_condition:
+                            spec_bits.append(f"+{matched_ab.apply_condition}")
+                        if matched_ab.san_restore > 0:
+                            spec_bits.append(f"稳心+{matched_ab.san_restore}")
+                        tail_note = f" {cast_tail}" if (is_explicit_cast and cast_tail) else ("" if is_explicit_cast else f"（{expanded}）")
+                        expanded = f"【主动释放技能：{matched_ab.name}｜{'/'.join(spec_bits)}】{tail_note}".strip()
+                        cast_banner = f"\n⚡ 已锁定主动技能【{matched_ab.name}】（{' · '.join(spec_bits)}）"
+
             bucket[user_id] = WhisperMessage(
                 user_id=user_id,
                 user_name=user_name or user_id,
@@ -155,7 +219,7 @@ class TurnMixin:
                 if count >= self._config.max_whispers_per_turn:
                     trigger_now = True
                     reply = ReplyPayload(
-                        text=f"{wake_prefix}🌀 收到 {speaker_tag} 的行动指令，小队立刻行动……"
+                        text=f"{wake_prefix}🌀 收到 {speaker_tag} 的行动指令{cast_banner}，小队立刻行动……"
                     )
                 else:
                     self._start_collect_timer(group_umo)
@@ -169,7 +233,7 @@ class TurnMixin:
                     )
                     reply = ReplyPayload(
                         text=(
-                            f"{wake_prefix}{lead}\n"
+                            f"{wake_prefix}{lead}{cast_banner}\n"
                             f"⏳ 将在 {self._config.whisper_collect_seconds} 秒后汇总小队与低语并行动"
                             f"（其他群友可继续发 `/w` {at_hint}补充/配合，或发 `/trpg 立即行动` 提前结算）。"
                         )
@@ -179,7 +243,7 @@ class TurnMixin:
                     self._cancel_collect_task(group_umo)
                     trigger_now = True
                     reply = ReplyPayload(
-                        text=f"🌀 已集齐 {count} 条队友行动与脑内低语，立刻推进！"
+                        text=f"🌀 已集齐 {count} 条队友行动与脑内低语{cast_banner}，立刻推进！"
                     )
                 else:
                     action_word = "更新了" if is_update else "加入了"
@@ -187,7 +251,7 @@ class TurnMixin:
                     rem = self._remaining_collect_seconds(group_umo)
                     rem_tip = f"，约 {rem} 秒后结算" if rem is not None else ""
                     reply = ReplyPayload(
-                        text=f"💭 {speaker_tag} {action_word}{kind_word}（当前共 {count} 条声音{rem_tip}）。"
+                        text=f"💭 {speaker_tag} {action_word}{kind_word}（当前共 {count} 条声音{rem_tip}）。{cast_banner}"
                     )
 
         if trigger_now:
@@ -384,6 +448,117 @@ class TurnMixin:
                         )
                     )
 
+                # 1.5 非战斗轮主动辅助/治疗/增益技能权威即时结算（确保探索阶段放辅助技也能真扣蓝、回血/回SAN/挂增益）
+                out_of_combat_changes: list[str] = []
+                out_of_combat_logs: list[str] = []
+                out_of_combat_casts: set[tuple[str, str]] = set()
+                in_combat_before = bool(
+                    campaign.world_state.combat is not None and campaign.world_state.combat.active
+                )
+                if not in_combat_before and whispers:
+                    all_party = [character, *active_companions]
+                    for ch in all_party:
+                        ensure_character_abilities(ch)
+                    for w in whispers:
+                        m_cast = _CAST_MARKER_RE.search(w.content)
+                        if not m_cast:
+                            continue
+                        ab_name = m_cast.group(1).strip()
+                        caster = (
+                            next(
+                                (c for c in active_companions if c.owner_user_id == w.user_id),
+                                None,
+                            )
+                            if w.is_companion
+                            else character
+                        )
+                        if caster is None or caster.hp <= 0:
+                            continue
+                        ab = find_character_ability(caster, ab_name, include_locked=False)
+                        if (
+                            ab is None
+                            or ab.kind not in ("heal", "buff", "defend", "utility")
+                            or ab.cd_left > 0
+                            or caster.mp < ab.mp_cost
+                            or (caster.name, ab.name) in out_of_combat_casts
+                        ):
+                            continue
+                        caster.mp = max(0, caster.mp - ab.mp_cost)
+                        if ab.cooldown > 0:
+                            ab.cd_left = ab.cooldown
+                        out_of_combat_casts.add((caster.name, ab.name))
+                        prefix = f"[{caster.name}] " if caster.name != character.name else ""
+                        if ab.mp_cost > 0:
+                            out_of_combat_changes.append(
+                                f"{prefix}✨ MP -{ab.mp_cost}({caster.mp}/{caster.mp_max})"
+                            )
+                        if ab.target_scope == "all_allies":
+                            targets = list(all_party)
+                        elif ab.target_scope == "self":
+                            targets = [caster]
+                        else:
+                            # 尝试按低语内容匹配指定队友名，否则治疗选血量最低，稳心选 SAN 最低
+                            explicit_t = next(
+                                (c for c in all_party if c.name in w.content and c.name != ab.name),
+                                None,
+                            )
+                            if explicit_t is not None:
+                                targets = [explicit_t]
+                            elif ab.kind == "heal":
+                                targets = [min(all_party, key=lambda a: a.hp / max(1, a.hp_max))]
+                            elif ab.san_restore > 0:
+                                targets = [min(all_party, key=lambda a: a.san / max(1, a.san_max))]
+                            else:
+                                targets = [caster]
+                        sub_notes: list[str] = []
+                        if ab.kind == "heal":
+                            heal_amt, heal_detail = roll_damage(
+                                ab.damage_expr,
+                                rule_system=campaign.rule_system,
+                                is_heal=True,
+                            )
+                            for tgt in targets:
+                                old_hp = tgt.hp
+                                tgt.hp = min(tgt.hp_max, tgt.hp + heal_amt)
+                                if old_hp <= 0 and tgt.hp > 0 and "濒死" in tgt.conditions:
+                                    tgt.conditions.remove("濒死")
+                                sub_notes.append(f"{tgt.name} HP {old_hp}→{tgt.hp}")
+                                t_pref = f"[{tgt.name}] " if tgt.name != character.name else ""
+                                out_of_combat_changes.append(
+                                    f"{t_pref}💚 HP {old_hp}→{tgt.hp}（{ab.name} {heal_detail}）"
+                                )
+                        for tgt in targets:
+                            if ab.apply_condition and ab.apply_condition not in tgt.conditions and len(tgt.conditions) < 8:
+                                tgt.conditions.append(ab.apply_condition)
+                                sub_notes.append(f"{tgt.name}+{ab.apply_condition}")
+                                t_pref = f"[{tgt.name}] " if tgt.name != character.name else ""
+                                out_of_combat_changes.append(
+                                    f"{t_pref}✨ 获得[{ab.apply_condition}]（{ab.name}）"
+                                )
+                            if ab.san_restore > 0 and tgt.san < tgt.san_max:
+                                old_s = tgt.san
+                                tgt.san = min(tgt.san_max, tgt.san + ab.san_restore)
+                                if tgt.san > old_s:
+                                    lbl = "SAN" if tgt.rule_system == RuleSystem.COC7_LITE else "精神"
+                                    sub_notes.append(f"{tgt.name} {lbl}+{tgt.san - old_s}")
+                                    t_pref = f"[{tgt.name}] " if tgt.name != character.name else ""
+                                    out_of_combat_changes.append(
+                                        f"{t_pref}🧠 {lbl} {old_s}→{tgt.san} (+{tgt.san - old_s})"
+                                    )
+                        out_of_combat_logs.append(
+                            f"⚡ {caster.name} 施放【{ab.name}】({'、'.join(sub_notes) or ab.kind_label_zh})"
+                        )
+                    # 非战斗回合顺便让此前已进入冷却的技能推进 1 轮
+                    tick_ability_cooldowns(all_party, skip_keys=out_of_combat_casts)
+                    if out_of_combat_logs:
+                        turn_segments.append(
+                            ForwardSegment(
+                                sender="⚡ 主动技能结算（非战斗辅助）",
+                                text="\n".join(out_of_combat_logs),
+                            )
+                        )
+                        bot_decision = f"{bot_decision}（已触发辅助技能：{'; '.join(out_of_combat_logs)}）"
+
                 # 2. DM 阶段 1：判断是否需要检定 / 展开或推进半战术先攻战斗轮
                 was_protag_dying = (
                     character.hp <= 0 or campaign.world_state.protag_dying_turns > 0
@@ -401,7 +576,7 @@ class TurnMixin:
 
                 check_req: CheckRequest | None = None
                 dice_res: DiceResult | None = None
-                combat_changes: list[str] = []
+                combat_changes: list[str] = list(out_of_combat_changes)
                 combat_ended_notice = ""
                 combat_started_this_turn = False
                 combat_started_summary = ""
@@ -469,6 +644,16 @@ class TurnMixin:
                     elif combat_outcome.escaped:
                         campaign.world_state.combat.active = False
                         combat_ended_notice = "🏃 撤退成功！小队顺利脱离战局。"
+                    # 战斗轮高阶技能觉醒判定（大成功顿悟 / 血量≤30%绝境觉醒 / 胜场战绩达标）
+                    for member_ch in (character, *active_companions):
+                        ev_type = (
+                            "critical"
+                            if member_ch.name in combat_outcome.critical_actors
+                            else "combat"
+                        )
+                        combat_changes.extend(
+                            check_and_unlock_advanced_abilities(member_ch, event_type=ev_type)
+                        )
                 elif adj.need_check and len(adj.check_requests) >= 2:
                     # 非战斗探索多角色并发检定
                     multi_lines: list[str] = ["🎲 小队协同并发检定结算"]
@@ -492,6 +677,14 @@ class TurnMixin:
                         mark_note = record_check_growth(actor_char, res_item)
                         if mark_note:
                             combat_changes.append(mark_note)
+                        combat_changes.extend(
+                            check_and_unlock_advanced_abilities(
+                                actor_char,
+                                event_type="critical"
+                                if res_item.outcome == CheckOutcome.CRITICAL_SUCCESS
+                                else "",
+                            )
+                        )
                         if dice_res is None or actor_char.name == character.name:
                             check_req = req_item
                             dice_res = res_item
@@ -540,6 +733,14 @@ class TurnMixin:
                     mark_note = record_check_growth(actor_char, dice_res)
                     if mark_note:
                         combat_changes.append(mark_note)
+                    combat_changes.extend(
+                        check_and_unlock_advanced_abilities(
+                            actor_char,
+                            event_type="critical"
+                            if dice_res.outcome == CheckOutcome.CRITICAL_SUCCESS
+                            else "",
+                        )
+                    )
                     turn_segments.append(
                         ForwardSegment(
                             sender=f"🎲 检定骰点 · {actor_char.name}",
@@ -570,6 +771,7 @@ class TurnMixin:
                     state_patch = adj.state_patch or StatePatch()
                     if adj.end_combat and campaign.world_state.combat is not None:
                         campaign.world_state.combat.active = False
+                        reset_ability_cooldowns([character, *active_companions])
                         combat_ended_notice = "🏳️ 战局平息，已退出战斗轮。"
 
                 # 4. 权威状态校验与更新（主角 + 全体随行队友）
@@ -665,6 +867,9 @@ class TurnMixin:
                             character.conditions.remove("濒死")
                         if not any("脱离濒死" in c for c in changes):
                             changes.append(f"💚 {character.name} 被成功拉起，脱离濒死！")
+                        changes.extend(
+                            check_and_unlock_advanced_abilities(character, event_type="revive")
+                        )
                 else:
                     if "濒死" not in character.conditions:
                         character.conditions.append("濒死")

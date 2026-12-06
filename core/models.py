@@ -96,6 +96,90 @@ class BotPersonaProfile:
 
 
 @dataclass
+class CharacterAbility:
+    """角色拥有的职业招牌主动技能或高阶觉醒技能。"""
+
+    name: str
+    kind: str = "attack"  # "attack" | "aoe" | "heal" | "buff" | "debuff" | "defend" | "utility"
+    tier: str = "signature"  # "signature" | "advanced"
+    mp_cost: int = 1
+    cooldown: int = 2
+    cd_left: int = 0
+    skill_or_stat: str = ""
+    damage_expr: str = ""
+    apply_condition: str = ""
+    san_restore: int = 0
+    target_scope: str = "enemy"  # "enemy" | "all_enemies" | "ally" | "all_allies" | "self"
+    description: str = ""
+    unlock_hint: str = ""
+    unlocked: bool = True
+
+    @property
+    def kind_label_zh(self) -> str:
+        """返回中文技能定位标签。"""
+        return {
+            "attack": "单体爆发",
+            "aoe": "范围群攻",
+            "heal": "治疗急救",
+            "buff": "辅助增益",
+            "debuff": "控场削弱",
+            "defend": "护盾掩护",
+            "utility": "战术支援",
+        }.get(self.kind, "主动技")
+
+    @property
+    def is_support(self) -> bool:
+        """是否属于非纯伤害的辅助/防御/治疗/控场技能。"""
+        return self.kind in ("heal", "buff", "debuff", "defend", "utility")
+
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为可存入 JSON 的字典。"""
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "tier": self.tier,
+            "mp_cost": self.mp_cost,
+            "cooldown": self.cooldown,
+            "cd_left": self.cd_left,
+            "skill_or_stat": self.skill_or_stat,
+            "damage_expr": self.damage_expr,
+            "apply_condition": self.apply_condition,
+            "san_restore": self.san_restore,
+            "target_scope": self.target_scope,
+            "description": self.description,
+            "unlock_hint": self.unlock_hint,
+            "unlocked": self.unlocked,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CharacterAbility:
+        """从字典安全反序列化技能条目。"""
+
+        def _int_val(raw: Any, default: int = 0) -> int:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return default
+
+        return cls(
+            name=str(data.get("name", "未命名技能")).strip()[:24] or "未命名技能",
+            kind=str(data.get("kind", "attack")).strip().lower() or "attack",
+            tier="advanced" if str(data.get("tier", "signature")).strip().lower() == "advanced" else "signature",
+            mp_cost=max(0, min(10, _int_val(data.get("mp_cost", 1), 1))),
+            cooldown=max(0, min(6, _int_val(data.get("cooldown", 2), 2))),
+            cd_left=max(0, min(6, _int_val(data.get("cd_left", 0), 0))),
+            skill_or_stat=str(data.get("skill_or_stat", "")).strip()[:24],
+            damage_expr=str(data.get("damage_expr", "")).strip()[:16],
+            apply_condition=str(data.get("apply_condition", "")).strip()[:20],
+            san_restore=max(0, min(15, _int_val(data.get("san_restore", 0), 0))),
+            target_scope=str(data.get("target_scope", "enemy")).strip().lower() or "enemy",
+            description=str(data.get("description", "")).strip()[:120],
+            unlock_hint=str(data.get("unlock_hint", "")).strip()[:80],
+            unlocked=bool(data.get("unlocked", True)),
+        )
+
+
+@dataclass
 class CharacterSheet:
     """主角角色卡模型，兼容多规则体系。"""
 
@@ -134,6 +218,7 @@ class CharacterSheet:
     reroll_count: int = 0
     marked_skills: list[str] = field(default_factory=list)
     growth_points: int = 0
+    abilities: list[CharacterAbility] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -175,6 +260,7 @@ class CharacterSheet:
             "reroll_count": self.reroll_count,
             "marked_skills": list(self.marked_skills),
             "growth_points": self.growth_points,
+            "abilities": [ab.to_dict() for ab in self.abilities],
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -220,6 +306,11 @@ class CharacterSheet:
             reroll_count=int(data.get("reroll_count", 0)),
             marked_skills=[str(x) for x in list(data.get("marked_skills", []))],
             growth_points=max(0, int(data.get("growth_points", 0))),
+            abilities=[
+                CharacterAbility.from_dict(item)
+                for item in list(data.get("abilities", []))
+                if isinstance(item, dict)
+            ],
             created_at=str(data.get("created_at", utc_now_iso())),
             updated_at=str(data.get("updated_at", utc_now_iso())),
         )
@@ -417,6 +508,9 @@ class CombatActionSpec:
     mp_cost: int = 0
     consume_item: str = ""
     aoe: bool = False
+    ability_name: str = ""
+    apply_condition: str = ""
+    target_scope: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -436,6 +530,9 @@ class CombatActionSpec:
             "mp_cost": self.mp_cost,
             "consume_item": self.consume_item,
             "aoe": self.aoe,
+            "ability_name": self.ability_name,
+            "apply_condition": self.apply_condition,
+            "target_scope": self.target_scope,
         }
 
     @classmethod
@@ -457,18 +554,33 @@ class CombatActionSpec:
             "attack": "attack",
             "攻击": "attack",
             "施法": "attack",
+            "aoe": "aoe",
+            "群攻": "aoe",
+            "范围": "aoe",
             "heal": "heal",
             "治疗": "heal",
             "急救": "heal",
             "抢救": "heal",
+            "buff": "buff",
+            "增益": "buff",
+            "祝福": "buff",
+            "辅助": "buff",
+            "鼓舞": "buff",
+            "debuff": "debuff",
+            "控场": "debuff",
+            "削弱": "debuff",
+            "诅咒": "debuff",
             "defend": "defend",
             "防御": "defend",
             "掩护": "defend",
+            "护盾": "defend",
             "escape": "escape",
             "撤退": "escape",
             "逃跑": "escape",
             "check": "check",
             "检定": "check",
+            "utility": "buff",
+            "支援": "buff",
         }
         action_type = type_map.get(raw_type, "attack")
         return cls(
@@ -487,6 +599,9 @@ class CombatActionSpec:
             mp_cost=max(0, min(10, _int_val(data.get("mp_cost", 0)))),
             consume_item=str(data.get("consume_item", "")).strip()[:24],
             aoe=bool(data.get("aoe", False)),
+            ability_name=str(data.get("ability_name", "")).strip()[:24],
+            apply_condition=str(data.get("apply_condition", "")).strip()[:20],
+            target_scope=str(data.get("target_scope", "")).strip().lower()[:16],
         )
 
 
