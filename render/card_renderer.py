@@ -369,13 +369,15 @@ class CharacterCardRenderer(ManualRendererMixin):
         # 主动技能 / 背包 / 特质 / 弱点 / 异常状态胶囊区
         ensure_character_abilities(character)
         ability_pills: list[str] = []
+        is_coc_card = character.rule_system == RuleSystem.COC7_LITE
         for ab in character.abilities:
+            san_tag = f"/-{ab.san_cost}SAN" if ab.san_cost > 0 else ""
             if not ab.unlocked:
-                ability_pills.append(f"待觉醒·{ab.name}")
+                ability_pills.append(f"{'待领悟' if is_coc_card else '待觉醒'}·{ab.name}")
             elif ab.tier == "advanced":
-                ability_pills.append(f"★{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
+                ability_pills.append(f"★{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP{san_tag})")
             else:
-                ability_pills.append(f"{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP)")
+                ability_pills.append(f"{ab.name}({ab.kind_label_zh}/{ab.mp_cost}MP{san_tag})")
 
         tags_h = 56
         if ability_pills:

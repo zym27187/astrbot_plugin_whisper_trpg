@@ -173,8 +173,17 @@ class TurnMixin:
                     caster_char, expanded
                 )
                 if matched_ab is not None:
+                    is_coc_caster = caster_char.rule_system == RuleSystem.COC7_LITE
                     if not matched_ab.unlocked:
                         if is_explicit_cast:
+                            if is_coc_caster:
+                                return ReplyPayload(
+                                    text=(
+                                        f"🔒 {caster_char.name} 的压箱底绝活【{matched_ab.name}】尚未领悟解锁！\n"
+                                        f"领悟条件：{matched_ab.unlock_hint}\n"
+                                        "发送 `/trpg 技能` 查看当前已就绪的职业主动技。"
+                                    )
+                                )
                             return ReplyPayload(
                                 text=(
                                     f"🔒 {caster_char.name} 的高阶技能【{matched_ab.name}】尚未觉醒解锁！\n"
@@ -192,14 +201,26 @@ class TurnMixin:
                             )
                     elif caster_char.mp < matched_ab.mp_cost:
                         if is_explicit_cast:
+                            mp_word = "精力/MP" if is_coc_caster else "MP"
                             return ReplyPayload(
                                 text=(
-                                    f"⚠️ {caster_char.name} 当前 MP 不足（{caster_char.mp}/{matched_ab.mp_cost}），"
-                                    f"无法释放【{matched_ab.name}】！可先普通攻击或非战斗时 `/trpg 休整` 回蓝。"
+                                    f"⚠️ {caster_char.name} 当前 {mp_word} 不足（{caster_char.mp}/{matched_ab.mp_cost}），"
+                                    f"无法释放【{matched_ab.name}】！可先普通行动或非战斗时 `/trpg 休整` 恢复。"
+                                )
+                            )
+                    elif matched_ab.san_cost > 0 and caster_char.san < matched_ab.san_cost:
+                        if is_explicit_cast:
+                            san_word = "理智(SAN)" if is_coc_caster else "精神"
+                            return ReplyPayload(
+                                text=(
+                                    f"🧠 {caster_char.name} 当前 {san_word} 不足（{caster_char.san}/{matched_ab.san_cost}），"
+                                    f"强行发动禁忌技【{matched_ab.name}】将立刻崩溃！请先稳住心神或改用其他手段。"
                                 )
                             )
                     else:
                         spec_bits = [matched_ab.kind_label_zh, f"MP:{matched_ab.mp_cost}"]
+                        if matched_ab.san_cost > 0:
+                            spec_bits.append(f"代价:-{matched_ab.san_cost}SAN")
                         if matched_ab.damage_expr:
                             spec_bits.append(matched_ab.damage_expr)
                         if matched_ab.apply_condition:
@@ -508,6 +529,7 @@ class TurnMixin:
                     all_party = [character, *active_companions]
                     for ch in all_party:
                         ensure_character_abilities(ch)
+                    utility_investigate_notes: list[str] = []
                     for w in whispers:
                         m_cast = _CAST_MARKER_RE.search(w.content)
                         if not m_cast:
@@ -529,10 +551,13 @@ class TurnMixin:
                             or ab.kind not in ("heal", "buff", "defend", "utility")
                             or ab.cd_left > 0
                             or caster.mp < ab.mp_cost
+                            or (ab.san_cost > 0 and caster.san < ab.san_cost)
                             or (caster.name, ab.name) in out_of_combat_casts
                         ):
                             continue
                         caster.mp = max(0, caster.mp - ab.mp_cost)
+                        if ab.san_cost > 0:
+                            caster.san = max(0, caster.san - ab.san_cost)
                         if ab.cooldown > 0:
                             ab.cd_left = ab.cooldown
                         out_of_combat_casts.add((caster.name, ab.name))
@@ -540,6 +565,11 @@ class TurnMixin:
                         if ab.mp_cost > 0:
                             out_of_combat_changes.append(
                                 f"{prefix}✨ MP -{ab.mp_cost}({caster.mp}/{caster.mp_max})"
+                            )
+                        if ab.san_cost > 0:
+                            lbl = "SAN" if caster.rule_system == RuleSystem.COC7_LITE else "精神"
+                            out_of_combat_changes.append(
+                                f"{prefix}🧠 {lbl} -{ab.san_cost}({caster.san}/{caster.san_max})"
                             )
                         if ab.target_scope == "all_allies":
                             targets = list(all_party)
@@ -560,6 +590,8 @@ class TurnMixin:
                             else:
                                 targets = [caster]
                         sub_notes: list[str] = []
+                        if ab.san_cost > 0:
+                            sub_notes.append(f"代价-{ab.san_cost}SAN")
                         if ab.kind == "heal" or (ab.kind == "defend" and ab.damage_expr):
                             heal_amt, heal_detail = roll_damage(
                                 ab.damage_expr,
@@ -594,6 +626,10 @@ class TurnMixin:
                                     out_of_combat_changes.append(
                                         f"{t_pref}🧠 {lbl} {old_s}→{tgt.san} (+{tgt.san - old_s})"
                                     )
+                        if ab.kind == "utility":
+                            utility_investigate_notes.append(
+                                f"{caster.name}运用【{ab.name}】({ab.skill_or_stat or '调查'})"
+                            )
                         out_of_combat_logs.append(
                             f"⚡ {caster.name} 施放【{ab.name}】({'、'.join(sub_notes) or ab.kind_label_zh})"
                         )
@@ -602,11 +638,17 @@ class TurnMixin:
                     if out_of_combat_logs:
                         turn_segments.append(
                             ForwardSegment(
-                                sender="⚡ 主动技能结算（非战斗辅助）",
+                                sender="⚡ 主动技能结算（非战斗辅助/调查）",
                                 text="\n".join(out_of_combat_logs),
                             )
                         )
-                        bot_decision = f"{bot_decision}（已触发辅助技能：{'; '.join(out_of_combat_logs)}）"
+                        extra_utility_hint = (
+                            f"；已动用专业调查技：{'、'.join(utility_investigate_notes)}，"
+                            "请结合角色专业手段给予实质细节回报，若检定成功优先揭示隐藏线索、机关细节或目标弱点"
+                            if utility_investigate_notes
+                            else ""
+                        )
+                        bot_decision = f"{bot_decision}（已触发辅助技能：{'; '.join(out_of_combat_logs)}{extra_utility_hint}）"
 
                 # 2. DM 阶段 1：判断是否需要检定 / 展开或推进半战术先攻战斗轮
                 was_protag_dying = (

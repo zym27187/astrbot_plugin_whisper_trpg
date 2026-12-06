@@ -179,11 +179,11 @@ def test_advanced_ability_unlock_conditions_and_rest_cooldown_reset() -> None:
     warrior.marked_skills = ["运动"]
     assert check_and_unlock_advanced_abilities(warrior) and adv_w.unlocked
 
-    # 条件 3：无历练残血或血量在 20%~30% 区间均不解锁；有历练且血量 ≤20% 才绝境觉醒
+    # 条件 3：无历练残血或血量在 20%~30% 区间均不解锁；有历练且血量 ≤20% 才绝境领悟
     doctor = generate_random_character("g_adv", RuleSystem.COC7_LITE, occupation_hint="急诊医生")
     doctor.hp_max = 12
     doctor.hp = 2
-    adv_d = find_character_ability(doctor, "战地复苏术")
+    adv_d = find_character_ability(doctor, "外科清创稳症")
     assert adv_d is not None and not adv_d.unlocked
     assert check_and_unlock_advanced_abilities(doctor, event_type="combat") == []
     doctor.growth_points = 1
@@ -195,21 +195,21 @@ def test_advanced_ability_unlock_conditions_and_rest_cooldown_reset() -> None:
     # 条件 4：长休仅 1 战绩不解锁；需同时满足 战绩≥2 且 印记≥2 才长休领悟（并照常重置冷却）
     psych = generate_random_character("g_adv", RuleSystem.COC7_LITE, occupation_hint="心理医生")
     psych.growth_points = 1
-    sig_p = find_character_ability(psych, "深度精神分析")
+    sig_p = find_character_ability(psych, "现场精神分析")
     assert sig_p is not None
     sig_p.cd_left = 2
     rest_notes = apply_party_rest(psych, mode="long")
     assert sig_p.cd_left == 0
     assert any("技能冷却已重置" in n for n in rest_notes)
     assert apply_rest_growth(psych) == []
-    adv_p = find_character_ability(psych, "群体理性锚定")
+    adv_p = find_character_ability(psych, "深度认知锚定")
     assert adv_p is not None and not adv_p.unlocked
 
     psych.growth_points = 2
     psych.marked_skills = ["心理学", "精神分析"]
     growth_notes = apply_rest_growth(psych)
     assert adv_p.unlocked
-    assert any("高阶技能觉醒" in n for n in growth_notes)
+    assert any("压箱底绝活领悟" in n for n in growth_notes)
 
 
 def test_orchestrator_abilities_query_and_active_cast_flow(tmp_path: Path) -> None:
@@ -882,4 +882,205 @@ def test_ability_numeric_standards_and_runtime_learning() -> None:
     assert ab_found is not None and ab_found.name == "蕾娜菈的满月" and is_exp
     assert "【局内习得 / 秘传技】" in format_abilities_sheet_text(protag)
     assert any("蕾娜菈的满月(秘传/" in item for item in format_abilities_for_prompt(protag))
+
+
+def test_coc_grounded_abilities_san_cost_and_investigation_utility(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证 CoC 低魔写实技能池、写实状态词、神话技 SAN 代价拦截/扣除与非战斗探索技强化。"""
+    from astrbot_plugin_whisper_trpg.core.abilities import (
+        format_abilities_sheet_text,
+        learn_character_ability,
+    )
+    from astrbot_plugin_whisper_trpg.core.dice import perform_check
+    from astrbot_plugin_whisper_trpg.core.models import CheckRequest
+
+    # 1) 写实状态词 [洞察] 与 [戒备]/[掩护] 分别触发精准+10奖励骰与受击减伤，战后自动清理
+    detective = generate_random_character("g_coc", RuleSystem.COC7_LITE, occupation_hint="私家侦探")
+    detective.skills["侦查"] = 60
+    detective.conditions = ["洞察"]
+    res_spot = perform_check(detective, CheckRequest(skill_or_stat="侦查"))
+    assert res_spot.target == 70
+    assert "洞察精准+10" in res_spot.detail
+    assert clear_combat_temp_buffs([detective]) == 1
+
+    # 2) CoC 神秘学者高阶禁忌技与局内习得神话技均带 san_cost，且在战斗中真实扣除 SAN 并支持低 SAN 拦截
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: 3)
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice._RNG.randint", lambda a, b: 1)
+
+    occultist = generate_random_character("g_coc", RuleSystem.COC7_LITE, occupation_hint="神秘学者")
+    occultist.name = "林深"
+    occultist.mp = occultist.mp_max = 10
+    occultist.san = 50
+    occultist.skills["神秘学"] = 70
+    sig_def = find_character_ability(occultist, "旧俗盐圈避煞")
+    adv_seal = find_character_ability(occultist, "残缺旧印刻画")
+    assert sig_def is not None and sig_def.san_restore == 2
+    assert adv_seal is not None and adv_seal.san_cost == 2
+    adv_seal.unlocked = True
+
+    sheet_txt = format_abilities_sheet_text(occultist)
+    assert "调查员职业技能栏" in sheet_txt
+    assert "压箱底绝活" in sheet_txt
+    assert "代价 -2 SAN" in sheet_txt
+    assert any("-2SAN" in item for item in format_abilities_for_prompt(occultist))
+
+    # 局内习得神话法术《枯萎术》带 3 SAN 代价
+    learned_ok, learned_msg = learn_character_ability(occultist, "枯萎术")
+    assert learned_ok and "代价-3SAN" in learned_msg
+
+    combat = initialize_combat_state(
+        {
+            "summary": "钟楼对峙",
+            "enemies": [
+                {"name": "发条焦影", "hp": 18, "ac": 11, "attack_bonus": 45, "damage_expr": "1d4+1"}
+            ],
+        },
+        rule_system=RuleSystem.COC7_LITE,
+        character=occultist,
+    )
+    assert combat is not None
+    combat.initiative_order = [
+        {"name": "林深", "side": "ally", "initiative": 80},
+        {"name": "发条焦影", "side": "enemy", "initiative": 30},
+    ]
+
+    # 2a) 防御技【旧俗盐圈避煞】既附加[戒备]减伤又回 SAN
+    r_def = resolve_combat_round(
+        rule_system=RuleSystem.COC7_LITE,
+        combat=combat,
+        character=occultist,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(actor_name="林深", side="ally", action_type="defend", ability_name="旧俗盐圈避煞")
+        ],
+    )
+    assert "戒备" in occultist.conditions
+    assert occultist.san == 52
+    assert any("戒备减伤" in line for line in r_def.log_lines)
+
+    # 2b) 禁忌技【残缺旧印刻画】扣除 MP=3 与 SAN=2
+    r_seal = resolve_combat_round(
+        rule_system=RuleSystem.COC7_LITE,
+        combat=combat,
+        character=occultist,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(
+                actor_name="林深",
+                side="ally",
+                action_type="attack",
+                ability_name="残缺旧印刻画",
+                target_name="发条焦影",
+            )
+        ],
+    )
+    assert occultist.mp == 5  # 10 - 2(盐圈) - 3(旧印)
+    assert occultist.san == 50  # 52 - 2(旧印代价)
+    assert any("SAN-2" in line for line in r_seal.log_lines)
+
+    # 2c) 理智低于 san_cost 时，战斗引擎拒绝施放并降级为普通试探
+    occultist.san = 1
+    adv_seal.cd_left = 0
+    r_low_san = resolve_combat_round(
+        rule_system=RuleSystem.COC7_LITE,
+        combat=combat,
+        character=occultist,
+        companions=[],
+        planned_actions=[
+            CombatActionSpec(
+                actor_name="林深",
+                side="ally",
+                action_type="attack",
+                ability_name="残缺旧印刻画",
+                target_name="发条焦影",
+            )
+        ],
+    )
+    assert any("SAN不足" in line for line in r_low_san.log_lines)
+    assert occultist.san == 1
+
+    # 3) 端到端：CoC 私家侦探非战斗 `/w 用 现场细勘` 挂[洞察]并向 DM 注入专业调查提示；低 SAN 拦截禁忌技
+    async def _run() -> None:
+        storage = TrpgStorage(tmp_path / "coc_util.db")
+        plugin_root = Path(__file__).resolve().parent.parent
+        scenarios = ScenarioRepository(
+            builtin_dir=plugin_root / "scenarios",
+            user_dir=tmp_path / "user_scenarios",
+        )
+        renderer = CharacterCardRenderer(output_dir=tmp_path / "renders")
+        messenger = FakeMessenger()
+        backend = FakeLlmBackend(
+            responses=[
+                # 1) 开场 DM
+                json.dumps(
+                    {
+                        "scene_title": "钟楼门厅",
+                        "scene_location": "旧钟楼",
+                        "time_label": "23:15",
+                        "opening_narration": "暴雨拍打铁门，门厅弥漫铁锈味。",
+                        "suggested_actions": ["细勘门厅", "查忏悔室", "上二楼"],
+                    },
+                    ensure_ascii=False,
+                ),
+                # 2) 回合 DM 阶段 1
+                json.dumps(
+                    {
+                        "need_check": False,
+                        "narration": "你借着专业勘察敏锐发现了门轴缝隙里的黄铜碎屑。",
+                        "state_patch": {"suggested_actions": ["拾取碎屑", "上楼", "推开忏悔室"]},
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        orch = TrpgOrchestrator(
+            storage=storage,
+            llm_service=TrpgLlmService(backend),
+            scenarios=scenarios,
+            renderer=renderer,
+            messenger=messenger,
+            config=OrchestratorConfig(
+                pov_mode="dm_only",
+                adapt_persona_to_scenario=False,
+                whisper_collect_seconds=60,
+                idle_auto_advance_seconds=0,
+                enable_card_image=False,
+            ),
+        )
+        await orch.initialize()
+        umo = "group:coc_utility_e2e"
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "午夜钟楼的第七声")
+        await orch.create_random_character(umo, occupation_hint="私家侦探")
+        await orch.confirm_character(umo)
+        await orch.start_campaign(umo)
+
+        # 未领悟压箱底绝活提示贴合 CoC 文案
+        locked_reply = await orch.submit_whisper(umo, "u1", "玩家A", "用 全盘串联")
+        assert locked_reply is not None and "压箱底绝活" in locked_reply.text and "尚未领悟解锁" in locked_reply.text
+
+        # 施放【现场细勘】非战斗探索技
+        cast_reply = await orch.submit_whisper(umo, "u1", "玩家A", "用 现场细勘 排查门厅脚印")
+        assert cast_reply is not None and "已锁定主动技能【现场细勘】" in cast_reply.text
+        await orch.trigger_resolve_now(umo)
+
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        protag_after = await storage.get_character_by_id(camp.character_id)
+        assert protag_after is not None
+        assert "洞察" in protag_after.conditions
+        # 校验传给 DM 的行动文本包含专业调查技强化提示
+        assert any("已动用专业调查技" in call["user_prompt"] for call in backend.calls)
+
+        # 习得带 SAN 代价的《枯萎术》并在低 SAN 时被 `/w` 前置拦截
+        learn_character_ability(protag_after, "枯萎术")
+        protag_after.san = 1
+        await storage.save_character(protag_after)
+        san_blocked = await orch.submit_whisper(umo, "u1", "玩家A", "用 枯萎术")
+        assert san_blocked is not None and "理智(SAN) 不足" in san_blocked.text
+
+        await orch.shutdown()
+
+    asyncio.run(_run())
 

@@ -187,16 +187,21 @@ _BUFF_CONDITION_KEYWORDS: tuple[str, ...] = (
     "祝福",
     "鼓舞",
     "专注",
+    "洞察",
+    "沉着",
+    "定神",
     "加速",
     "护佑",
     "神佑",
+    "戒备",
+    "掩护",
     "狂热",
     "灵感爆发",
 )
-# 三类细分战斗增益：护佑(受击减伤)、加速(攻击增伤)、专注(精准命中修正)
-_WARD_BUFF_KEYWORDS: tuple[str, ...] = ("护佑", "神佑")
+# 三类细分战斗增益：护佑/戒备/掩护(受击减伤)、加速(攻击增伤)、专注/洞察(精准命中修正)
+_WARD_BUFF_KEYWORDS: tuple[str, ...] = ("护佑", "神佑", "戒备", "掩护")
 _HASTE_BUFF_KEYWORDS: tuple[str, ...] = ("加速", "狂热")
-_FOCUS_BUFF_KEYWORDS: tuple[str, ...] = ("专注",)
+_FOCUS_BUFF_KEYWORDS: tuple[str, ...] = ("专注", "洞察")
 
 
 def _has_condition_keyword(conditions: Sequence[str], keywords: tuple[str, ...]) -> bool:
@@ -283,7 +288,12 @@ def perform_check(character: CharacterSheet, request: CheckRequest) -> DiceResul
         result = _perform_freeform_check(character, effective_req)
 
     if debuffs or buffs:
-        focus_tip = f"/专注精准+{focus_mod}" if focus_mod > 0 else ""
+        focus_label = (
+            "专注精准"
+            if any("专注" in str(c) for c in character.conditions)
+            else "洞察精准"
+        )
+        focus_tip = f"/{focus_label}+{focus_mod}" if focus_mod > 0 else ""
         if cond_shift < 0:
             note = f"（⚠️受[{'/'.join(debuffs[:2])}]影响：惩罚/劣势）"
         elif cond_shift > 0:
@@ -849,17 +859,27 @@ def resolve_combat_round(
         actor: CharacterSheet,
         *,
         mp_cost: int,
+        san_cost: int = 0,
         consume_item: str,
     ) -> tuple[bool, str]:
-        """扣除动作消耗的 MP 与背包消耗品；若蓝量不足返回 (False, 提示)。"""
+        """扣除动作消耗的 MP、理智代价（SAN）与背包消耗品；若资源不足返回 (False, 提示)。"""
         notes: list[str] = []
+        if mp_cost > 0 and actor.mp < mp_cost:
+            return False, f"✨MP不足({actor.mp}/{mp_cost})"
+        if san_cost > 0 and actor.san < san_cost:
+            san_lbl = "SAN" if actor.rule_system == RuleSystem.COC7_LITE else "精神"
+            return False, f"🧠{san_lbl}不足({actor.san}/{san_cost})"
         if mp_cost > 0:
-            if actor.mp < mp_cost:
-                return False, f"✨MP不足({actor.mp}/{mp_cost})"
             actor.mp = max(0, actor.mp - mp_cost)
             notes.append(f"✨MP-{mp_cost}")
             prefix = f"[{actor.name}] " if actor.name != character.name else ""
             outcome.changes.append(f"{prefix}✨ MP -{mp_cost}({actor.mp}/{actor.mp_max})")
+        if san_cost > 0:
+            actor.san = max(0, actor.san - san_cost)
+            san_lbl = "SAN" if actor.rule_system == RuleSystem.COC7_LITE else "精神"
+            notes.append(f"🧠{san_lbl}-{san_cost}")
+            prefix = f"[{actor.name}] " if actor.name != character.name else ""
+            outcome.changes.append(f"{prefix}🧠 {san_lbl} -{san_cost}({actor.san}/{actor.san_max})")
         if consume_item:
             ok, consumed_label = consume_inventory_item(actor.inventory, consume_item)
             if ok:
@@ -980,6 +1000,7 @@ def resolve_combat_round(
             eff_cond = spec.apply_condition
             eff_scope = spec.target_scope
             eff_san_restore = 0
+            eff_san_cost = 0
             ability_banner = ""
 
             if active_ability is not None:
@@ -992,6 +1013,7 @@ def resolve_combat_round(
                 eff_cond = active_ability.apply_condition or spec.apply_condition
                 eff_scope = active_ability.target_scope or spec.target_scope
                 eff_san_restore = active_ability.san_restore
+                eff_san_cost = active_ability.san_cost
                 tier_icon = "🌟" if active_ability.tier == "advanced" else "⚡"
                 ability_banner = f"{tier_icon}发动【{active_ability.name}】"
             elif spec.aoe and eff_action_type == "attack":
@@ -1011,6 +1033,7 @@ def resolve_combat_round(
                     f"{step_no}. [先攻 {init_val}] 🛡️ {actor.name} {ability_block_reason}，改以常规动作试探"
                 )
                 eff_mp_cost = 0
+                eff_san_cost = 0
                 eff_damage_expr = ""
                 eff_cond = ""
                 eff_scope = ""
@@ -1042,6 +1065,7 @@ def resolve_combat_round(
             res_ok, res_tag = _consume_ally_resources(
                 actor,
                 mp_cost=eff_mp_cost,
+                san_cost=eff_san_cost,
                 consume_item=spec.consume_item,
             )
             if not res_ok:
@@ -1052,6 +1076,7 @@ def resolve_combat_round(
                 ability_banner = ""
                 eff_cond = ""
                 eff_san_restore = 0
+                eff_san_cost = 0
                 if eff_action_type in ("aoe", "buff", "debuff"):
                     eff_action_type = "attack"
             elif active_ability is not None:
@@ -1403,6 +1428,7 @@ def resolve_combat_round(
                         rule_system=rule_system,
                         is_heal=True,
                     )
+                san_restored_any = False
                 for p_ally in protected_list:
                     defending_allies.add(p_ally.name)
                     prefix = f"[{p_ally.name}] " if p_ally.name != character.name else ""
@@ -1415,6 +1441,16 @@ def resolve_combat_round(
                             outcome.changes.append(
                                 f"{prefix}💚 HP {old_hp}→{p_ally.hp} (+{p_ally.hp - old_hp})"
                             )
+                    if eff_san_restore > 0 and p_ally.san < p_ally.san_max:
+                        old_san = p_ally.san
+                        p_ally.san = min(p_ally.san_max, p_ally.san + eff_san_restore)
+                        delta_s = p_ally.san - old_san
+                        if delta_s > 0:
+                            san_restored_any = True
+                            san_lbl = "SAN" if p_ally.rule_system == RuleSystem.COC7_LITE else "精神"
+                            outcome.changes.append(
+                                f"{prefix}🧠 {san_lbl} {old_san}→{p_ally.san} (+{delta_s})"
+                            )
                 if skill_prefix or eff_scope == "all_allies":
                     scope_desc = (
                         "全队防御掩护"
@@ -1424,8 +1460,13 @@ def resolve_combat_round(
                     label_txt = f"{skill_prefix} " if skill_prefix else ""
                     cond_tip = f"并附加[{eff_cond}]" if eff_cond else ""
                     heal_tip = f"｜全员回血 {defend_heal_detail}" if defend_heal_amt > 0 else ""
+                    san_tip = (
+                        f"｜稳固{'SAN' if rule_system == RuleSystem.COC7_LITE else '精神'}+{eff_san_restore}"
+                        if san_restored_any
+                        else ""
+                    )
                     outcome.log_lines.append(
-                        f"{step_no}. [先攻 {init_val}] 🔰 {actor.name}{res_tag if res_ok else ''} {label_txt}展开{scope_desc}{cond_tip}{heal_tip}（本轮受击附加敌方劣势/减伤）"
+                        f"{step_no}. [先攻 {init_val}] 🔰 {actor.name}{res_tag if res_ok else ''} {label_txt}展开{scope_desc}{cond_tip}{heal_tip}{san_tip}（本轮受击附加敌方劣势/减伤）"
                     )
                 else:
                     outcome.log_lines.append(
@@ -1600,7 +1641,12 @@ def resolve_combat_round(
                 if is_def:
                     mitigate_parts.append("防御减伤")
                 if has_ward:
-                    mitigate_parts.append("护佑减伤")
+                    ward_lbl = (
+                        "护佑减伤"
+                        if _has_condition_keyword(target_ally.conditions, ("护佑", "神佑"))
+                        else "戒备减伤"
+                    )
+                    mitigate_parts.append(ward_lbl)
                 def_note = f"（{'/'.join(mitigate_parts)}）" if mitigate_parts else ""
                 outcome.log_lines.append(
                     f"{step_no}. [先攻 {init_val}] 👹 {enemy.name} 袭击【{target_ally.name}】｜{atk_detail}｜伤害 {dmg_detail}{def_note}｜HP {old_hp}→{target_ally.hp}{dying_tag}"

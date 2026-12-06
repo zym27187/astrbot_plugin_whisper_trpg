@@ -109,6 +109,7 @@ class CharacterAbility:
     damage_expr: str = ""
     apply_condition: str = ""
     san_restore: int = 0
+    san_cost: int = 0
     target_scope: str = "enemy"  # "enemy" | "all_enemies" | "ally" | "all_allies" | "self"
     description: str = ""
     unlock_hint: str = ""
@@ -145,6 +146,7 @@ class CharacterAbility:
             "damage_expr": self.damage_expr,
             "apply_condition": self.apply_condition,
             "san_restore": self.san_restore,
+            "san_cost": self.san_cost,
             "target_scope": self.target_scope,
             "description": self.description,
             "unlock_hint": self.unlock_hint,
@@ -174,6 +176,7 @@ class CharacterAbility:
             damage_expr=str(data.get("damage_expr", "")).strip()[:16],
             apply_condition=str(data.get("apply_condition", "")).strip()[:20],
             san_restore=max(0, min(15, _int_val(data.get("san_restore", 0), 0))),
+            san_cost=max(0, min(10, _int_val(data.get("san_cost", 0), 0))),
             target_scope=str(data.get("target_scope", "enemy")).strip().lower() or "enemy",
             description=str(data.get("description", "")).strip()[:120],
             unlock_hint=str(data.get("unlock_hint", "")).strip()[:120],
