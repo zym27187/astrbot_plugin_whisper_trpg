@@ -56,6 +56,13 @@ class MediaMixin:
                 ref_labels.append(f"{role} {ch.name}（{ch.race}{ch.occupation}）")
         return ref_paths, ref_labels
 
+    def _resolve_style_reference_path(self) -> str:
+        raw = str(getattr(self._config, "image_style_reference_path", "") or "").strip()
+        if not raw:
+            return ""
+        p = Path(raw)
+        return str(p) if p.is_file() else ""
+
     def _schedule_portrait_generation(
         self,
         group_umo: str,
@@ -65,19 +72,26 @@ class MediaMixin:
         reference_path: str = "",
         notify_on_fail: bool = False,
     ) -> bool:
-        """后台异步生成角色日系半身立绘，完成后回写角色卡并补发立绘与更新后卡面。"""
+        """后台异步生成角色日系立绘，完成后回写角色卡并补发立绘与更新后卡面。"""
         if not self._is_image_gen_ready() or character.id is None:
             return False
         char_id = int(character.id)
         char_snapshot = CharacterSheet.from_dict(character.to_dict())
+        style_ref = self._resolve_style_reference_path()
         prompt = build_portrait_prompt(
             char_snapshot,
             extra_hint=extra_hint,
             has_reference=bool(reference_path),
+            has_style_reference=bool(style_ref),
             style_preset=self._config.image_style_preset,
             custom_style_prompt=self._config.image_style_custom_prompt,
         )
-        ref_list = [reference_path] if reference_path else None
+        refs: list[str] = []
+        if style_ref:
+            refs.append(style_ref)
+        if reference_path:
+            refs.append(reference_path)
+        ref_list = refs or None
 
         async def _worker() -> None:
             assert self._image_backend is not None
@@ -160,7 +174,12 @@ class MediaMixin:
         if not self._is_image_gen_ready():
             return False
 
+        style_ref = self._resolve_style_reference_path()
         ref_paths, ref_labels = self._collect_portrait_references(character, companions)
+        if style_ref:
+            # 最多 3 张参考图：优先保留画风锚点 + 最多 2 张角色立绘
+            ref_paths = [style_ref, *ref_paths[:2]]
+            ref_labels = ref_labels[:2]
         prompt = build_scene_cg_prompt(
             campaign=campaign,
             character=character,
@@ -169,6 +188,7 @@ class MediaMixin:
             trigger_reason=trigger_reason,
             cg_hint=cg_hint,
             ref_labels=ref_labels,
+            has_style_reference=bool(style_ref),
             extra_hint=extra_hint,
             style_preset=self._config.image_style_preset,
             custom_style_prompt=self._config.image_style_custom_prompt,

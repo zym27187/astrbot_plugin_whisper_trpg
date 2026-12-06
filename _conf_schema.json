@@ -150,6 +150,12 @@
     "default": "",
     "hint": "当上方预设选为 custom 时作为完整主画风生效；选择内置预设时若填写本项，则会作为额外画风强调附加在预设后（留空则纯用预设）。"
   },
+  "image_style_reference_path": {
+    "description": "全局画风参考图路径（可选高级项）",
+    "type": "string",
+    "default": "",
+    "hint": "留空则纯用提示词控制画风（推荐，零串脸风险）。如需进一步锁死特定画师/游戏笔触，可填写服务器本地样图路径（PNG/JPG），生图时将作为纯画风锚点参考并严禁照抄其中的角色。"
+  },
   "image_request_timeout_seconds": {
     "description": "单次 GPT 生图超时时间（秒）",
     "type": "int",

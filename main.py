@@ -123,6 +123,9 @@ class WhisperTrpgPlugin(Star):
             image_style_custom_prompt=str(
                 config.get("image_style_custom_prompt", "") or ""
             ),
+            image_style_reference_path=str(
+                config.get("image_style_reference_path", "") or ""
+            ),
             cg_cooldown_turns=max(
                 0,
                 int(
