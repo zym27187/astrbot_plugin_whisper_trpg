@@ -14,12 +14,13 @@ from .abilities import (
     reset_ability_cooldowns,
     resolve_canonical_occupation,
 )
-from .dice import dnd_ability_modifier, pick_random, roll_die, roll_ndm
+from .dice import dnd_ability_modifier, dnd_proficiency_bonus, pick_random, roll_die, roll_ndm
 from .models import (
     CharacterRole,
     CharacterSheet,
     CharacterStatus,
     CheckOutcome,
+    CombatEnemy,
     DiceResult,
     RuleSystem,
     StatePatch,
@@ -209,6 +210,475 @@ _DND_SKILL_ATTR_MAP: dict[str, str] = {
     "表演": "CHA",
     "说服": "CHA",
 }
+
+# ------------------------------------------------------------------
+# D&D 5e 精简版专属 XP 升级体系（Lv.1 ~ Lv.10）
+# ------------------------------------------------------------------
+DND_MAX_LEVEL = 10
+DND_XP_THRESHOLDS: dict[int, int] = {
+    1: 0,
+    2: 100,
+    3: 250,
+    4: 450,
+    5: 700,
+    6: 1000,
+    7: 1350,
+    8: 1750,
+    9: 2200,
+    10: 2700,
+}
+DND_ASI_LEVELS: frozenset[int] = frozenset({4, 8, 10})
+DND_SKILL_BOOST_LEVELS: frozenset[int] = frozenset({2, 6})
+DND_EXTRA_MP_LEVELS: frozenset[int] = frozenset({7, 10})
+DND_ATTR_LABELS_ZH: dict[str, str] = {
+    "STR": "力量",
+    "DEX": "敏捷",
+    "CON": "体质",
+    "INT": "智力",
+    "WIS": "感知",
+    "CHA": "魅力",
+}
+DND_ATTR_ALIASES: dict[str, str] = {
+    "str": "STR",
+    "力量": "STR",
+    "力": "STR",
+    "dex": "DEX",
+    "敏捷": "DEX",
+    "敏": "DEX",
+    "con": "CON",
+    "体质": "CON",
+    "体": "CON",
+    "int": "INT",
+    "智力": "INT",
+    "智": "INT",
+    "wis": "WIS",
+    "感知": "WIS",
+    "感": "WIS",
+    "cha": "CHA",
+    "魅力": "CHA",
+    "魅": "CHA",
+}
+
+
+def dnd_next_level_xp(level: int) -> int | None:
+    """返回 D&D 5e 下一等级所需累计 XP；满级返回 None。"""
+    lv = max(1, int(level))
+    if lv >= DND_MAX_LEVEL:
+        return None
+    return DND_XP_THRESHOLDS.get(lv + 1)
+
+
+def dnd_level_progress_text(character: CharacterSheet) -> str:
+    """格式化 D&D 角色当前等级与 XP 进度短语。"""
+    next_xp = dnd_next_level_xp(character.level)
+    if next_xp is None:
+        return f"Lv.{character.level} ({character.xp} XP · MAX)"
+    return f"Lv.{character.level} ({character.xp}/{next_xp} XP)"
+
+
+def _resolve_dnd_class_key(occupation: str) -> str | None:
+    """将 D&D 角色职业名归一化为内置标准职业键。"""
+    raw = occupation.strip()
+    if not raw:
+        return None
+    aliased = _DND_CLASS_ALIASES.get(raw, raw)
+    if aliased in _DND_CLASSES:
+        return aliased
+    canonical = resolve_canonical_occupation(RuleSystem.DND5E_LITE, raw)
+    if canonical in _DND_CLASSES:
+        return canonical
+    return None
+
+
+def estimate_dnd_enemy_xp(enemy: CombatEnemy) -> int:
+    """根据敌方单位数值面板估算单个敌人提供的 D&D 精简 XP（5 的倍数，15~200）。"""
+    raw = (
+        enemy.hp_max * 1.5
+        + max(0, enemy.ac - 10) * 4
+        + max(0, enemy.attack_bonus) * 3
+        + (20 if enemy.aoe_damage_expr else 0)
+    )
+    rounded = int(round(raw / 5.0) * 5)
+    return max(15, min(200, rounded))
+
+
+def calculate_dnd_combat_xp(
+    enemies: list[CombatEnemy],
+    survivor_count: int,
+) -> int:
+    """核算 D&D 战斗胜利后每名存活参战成员可获得的 XP（按人数平滑分摊，20~250）。"""
+    if not enemies or survivor_count <= 0:
+        return 0
+    total = sum(estimate_dnd_enemy_xp(e) for e in enemies)
+    per_member = total / (1.0 + 0.35 * max(0, survivor_count - 1))
+    rounded = int(round(per_member / 5.0) * 5)
+    return max(20, min(250, rounded))
+
+
+def _boost_one_dnd_skill(character: CharacterSheet, cls_key: str | None) -> str:
+    """在 D&D Lv.2 / Lv.6 职业精进节点为一项熟练专长 +1。"""
+    if not character.skills:
+        return ""
+    preferred: list[str] = []
+    if cls_key and cls_key in _DND_CLASSES:
+        preferred = [sk for sk in _DND_CLASSES[cls_key][2] if sk in character.skills]
+    ordered = preferred + [sk for sk in character.skills if sk not in preferred]
+    for sk in ordered:
+        cur = character.skills[sk]
+        if cur < 12:
+            character.skills[sk] = cur + 1
+            return f"专长「{sk}」{cur:+d}→{cur + 1:+d}"
+    return ""
+
+
+def grant_dnd_xp(
+    character: CharacterSheet,
+    amount: int,
+    *,
+    reason: str = "",
+    emit_gain_notice: bool = True,
+    prefix: str = "",
+) -> list[str]:
+    """向单个 D&D 5e 角色发放 XP 并自动结算逐级升级收益。"""
+    if character.rule_system != RuleSystem.DND5E_LITE or amount <= 0:
+        return []
+    gain = max(0, min(500, int(amount)))
+    if gain <= 0:
+        return []
+
+    tag = f"[{prefix}] " if prefix else ""
+    character.xp = max(0, character.xp) + gain
+    changes: list[str] = []
+
+    if emit_gain_notice:
+        reason_part = f"（{reason}）" if reason else ""
+        changes.append(
+            f"{tag}⭐ 获得经验 +{gain} XP{reason_part}｜当前 {dnd_level_progress_text(character)}"
+        )
+
+    cls_key = _resolve_dnd_class_key(character.occupation)
+    hit_die = _DND_CLASSES[cls_key][0] if cls_key and cls_key in _DND_CLASSES else 8
+    con_mod = dnd_ability_modifier(character.attributes.get("CON", 10))
+
+    while True:
+        next_xp = dnd_next_level_xp(character.level)
+        if next_xp is None or character.xp < next_xp:
+            break
+        old_lv = character.level
+        new_lv = old_lv + 1
+        character.level = new_lv
+        lv_notes: list[str] = []
+
+        # 1) 生命上限成长（D&D 生命骰均值 + CON 调整值，至少 +2，上限 80）
+        hp_step = max(2, (hit_die // 2) + 1 + max(0, con_mod))
+        if character.hp_max < 80:
+            old_hp_max = character.hp_max
+            character.hp_max = min(80, character.hp_max + hp_step)
+            actual_hp = character.hp_max - old_hp_max
+            if actual_hp > 0:
+                if character.hp > 0:
+                    character.hp = min(character.hp_max, character.hp + actual_hp)
+                lv_notes.append(f"❤️ HP上限 {old_hp_max}→{character.hp_max}(+{actual_hp})")
+
+        # 2) 精力/法术位上限成长（每级 +1，Lv.7/Lv.10 额外 +1，上限 20）
+        mp_step = 2 if new_lv in DND_EXTRA_MP_LEVELS else 1
+        if character.mp_max < 20:
+            old_mp_max = character.mp_max
+            character.mp_max = min(20, character.mp_max + mp_step)
+            actual_mp = character.mp_max - old_mp_max
+            if actual_mp > 0:
+                character.mp = min(character.mp_max, character.mp + actual_mp)
+                lv_notes.append(f"✨ MP上限 {old_mp_max}→{character.mp_max}(+{actual_mp})")
+
+        # 3) 熟练加值跃迁（Lv.5: +2→+3, Lv.9: +3→+4），同步提升全部已熟练专长
+        old_pb = dnd_proficiency_bonus(old_lv)
+        new_pb = dnd_proficiency_bonus(new_lv)
+        if new_pb > old_pb:
+            pb_diff = new_pb - old_pb
+            for sk, val in list(character.skills.items()):
+                if val < 12:
+                    character.skills[sk] = min(12, val + pb_diff)
+            lv_notes.append(f"🎯 熟练加值 +{old_pb}→+{new_pb}（全专长 +{pb_diff}）")
+
+        # 4) Lv.2 / Lv.6 职业专长精进
+        if new_lv in DND_SKILL_BOOST_LEVELS:
+            sk_note = _boost_one_dnd_skill(character, cls_key)
+            if sk_note:
+                lv_notes.append(f"📘 {sk_note}")
+
+        # 5) Lv.4 / Lv.8 / Lv.10 经典属性提升 ASI（+2 自由属性点）
+        asi_granted = False
+        if new_lv in DND_ASI_LEVELS:
+            character.unspent_stat_points = min(12, character.unspent_stat_points + 2)
+            lv_notes.append("🌟 属性点 +2 (ASI)")
+            asi_granted = True
+
+        changes.append(
+            f"🎉 【升级！】{character.name} Lv.{old_lv} → Lv.{new_lv}！"
+            + (f"（{'｜'.join(lv_notes)}）" if lv_notes else "")
+        )
+        if asi_granted:
+            changes.append(
+                f"💡 {character.name} 当前有 {character.unspent_stat_points} 点待分配属性点，"
+                "发送 `/trpg 加点 <属性> [点数]` 或 `/trpg 加点 自动` 即可分配！"
+            )
+
+        # 6) Lv.3 职业进阶突破：自动觉醒高阶主动技
+        if new_lv >= 3:
+            changes.extend(
+                check_and_unlock_advanced_abilities(character, event_type="dnd_level_up")
+            )
+
+    character.updated_at = utc_now_iso()
+    return changes
+
+
+def grant_party_dnd_xp(
+    character: CharacterSheet,
+    companions: list[CharacterSheet] | None,
+    amount: int,
+    *,
+    reason: str = "",
+) -> list[str]:
+    """向全队存活的 D&D 5e 成员发放等量 XP（合并一条总播报，升级细节单独高亮）。"""
+    gain = max(0, min(500, int(amount)))
+    if gain <= 0:
+        return []
+    recipients = [
+        ch
+        for ch in (character, *(companions or []))
+        if ch.rule_system == RuleSystem.DND5E_LITE and ch.hp > 0
+    ]
+    if not recipients:
+        return []
+
+    changes: list[str] = []
+    reason_part = f"（{reason}）" if reason else ""
+    if len(recipients) == 1:
+        ch = recipients[0]
+        changes.extend(grant_dnd_xp(ch, gain, reason=reason, emit_gain_notice=True))
+        return changes
+
+    level_up_notices: list[str] = []
+    for ch in recipients:
+        level_up_notices.extend(
+            grant_dnd_xp(ch, gain, reason=reason, emit_gain_notice=False)
+        )
+    progress_preview = " · ".join(
+        f"{ch.name} {dnd_level_progress_text(ch)}" for ch in recipients[:4]
+    )
+    changes.append(f"⭐ 全队获得经验 +{gain} XP{reason_part}｜{progress_preview}")
+    changes.extend(level_up_notices)
+    return changes
+
+
+def parse_dnd_stat_allocations(text: str) -> tuple[bool, list[tuple[str, int]], str]:
+    """解析群友输入的 D&D 属性加点参数（支持 `力量 2`、`STR+1 DEX+1`、`力量 体质`）。"""
+    cleaned = text.strip()
+    if not cleaned:
+        return False, [], "请指定要加点的属性名。"
+    tokens = [tok for tok in re.split(r"[\s,，、；;]+", cleaned) if tok]
+    merged: dict[str, int] = {}
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        # 兼容 `STR+2` / `力量+1` / `STR2` 写法
+        m_compact = re.match(r"^([A-Za-z\u4e00-\u9fff]+)\s*[+:]?\s*(\d+)$", tok)
+        if m_compact:
+            attr_raw, pts_raw = m_compact.group(1), int(m_compact.group(2))
+            attr_key = DND_ATTR_ALIASES.get(attr_raw.lower())
+            if not attr_key:
+                return False, [], f"无法识别属性「{attr_raw}」，可选：力量(STR)/敏捷(DEX)/体质(CON)/智力(INT)/感知(WIS)/魅力(CHA)。"
+            if pts_raw <= 0:
+                return False, [], "加点数量必须为正整数。"
+            merged[attr_key] = merged.get(attr_key, 0) + pts_raw
+            idx += 1
+            continue
+
+        attr_key = DND_ATTR_ALIASES.get(tok.lower())
+        if not attr_key:
+            return False, [], f"无法识别属性「{tok}」，可选：力量(STR)/敏捷(DEX)/体质(CON)/智力(INT)/感知(WIS)/魅力(CHA)。"
+        pts = 1
+        if idx + 1 < len(tokens) and re.fullmatch(r"\+?\d+", tokens[idx + 1]):
+            pts = int(tokens[idx + 1].lstrip("+"))
+            idx += 2
+        else:
+            idx += 1
+        if pts <= 0:
+            return False, [], "加点数量必须为正整数。"
+        merged[attr_key] = merged.get(attr_key, 0) + pts
+
+    if not merged:
+        return False, [], "未解析到有效的属性加点项。"
+    return True, list(merged.items()), ""
+
+
+def allocate_dnd_stat_points(
+    character: CharacterSheet,
+    allocations: list[tuple[str, int]] | None = None,
+    *,
+    auto: bool = False,
+) -> tuple[bool, list[str], str]:
+    """为 D&D 5e 角色分配待用属性点（ASI），并自动联动重算技能、体质生命上限与 AC。"""
+    if character.rule_system != RuleSystem.DND5E_LITE:
+        return False, [], "仅 D&D 5e 精简版角色支持 XP 升级属性加点。"
+    if character.unspent_stat_points <= 0:
+        return False, [], f"ℹ️ {character.name} 当前没有可分配的升级属性点（Lv.4 / Lv.8 / Lv.10 升级时各获 +2 点）。"
+
+    cls_key = _resolve_dnd_class_key(character.occupation)
+    plan: list[tuple[str, int]] = []
+    if auto:
+        priority = (
+            _DND_CLASS_PROFILES[cls_key][2]
+            if cls_key and cls_key in _DND_CLASS_PROFILES
+            else ("STR", "DEX", "CON", "INT", "WIS", "CHA")
+        )
+        temp_attrs = dict(character.attributes)
+        pts_left = character.unspent_stat_points
+        auto_map: dict[str, int] = {}
+        # 优先给高优先级属性补齐奇数→偶数（立刻提升调整值），再顺着主属性堆满至 20
+        while pts_left > 0:
+            picked = next(
+                (k for k in priority[:3] if temp_attrs.get(k, 10) < 20 and temp_attrs.get(k, 10) % 2 == 1),
+                None,
+            ) or next(
+                (k for k in priority if temp_attrs.get(k, 10) < 20),
+                None,
+            )
+            if picked is None:
+                break
+            temp_attrs[picked] = temp_attrs.get(picked, 10) + 1
+            auto_map[picked] = auto_map.get(picked, 0) + 1
+            pts_left -= 1
+        if not auto_map:
+            return False, [], f"ℹ️ {character.name} 全部六维属性已达 20 满值上限，无需继续加点。"
+        plan = list(auto_map.items())
+    else:
+        if not allocations:
+            return False, [], "请提供属性加点方案，例如 `/trpg 加点 力量 2` 或 `/trpg 加点 自动`。"
+        total_need = sum(pts for _, pts in allocations)
+        if total_need <= 0:
+            return False, [], "加点总数必须大于 0。"
+        if total_need > character.unspent_stat_points:
+            return (
+                False,
+                [],
+                f"⚠️ 可用属性点不足：需要 {total_need} 点，当前仅剩 {character.unspent_stat_points} 点。",
+            )
+        for attr_key, pts in allocations:
+            if attr_key not in DND_ATTR_LABELS_ZH:
+                return False, [], f"⚠️ 无效属性：{attr_key}。"
+            cur = int(character.attributes.get(attr_key, 10))
+            if cur + pts > 20:
+                return (
+                    False,
+                    [],
+                    f"⚠️ {DND_ATTR_LABELS_ZH[attr_key]}({attr_key}) 当前已为 {cur}，单属性上限为 20，最多还可加 {max(0, 20 - cur)} 点。",
+                )
+        plan = list(allocations)
+
+    changes: list[str] = []
+    spent = 0
+    for attr_key, pts in plan:
+        old_val = int(character.attributes.get(attr_key, 10))
+        new_val = min(20, old_val + pts)
+        actual_pts = new_val - old_val
+        if actual_pts <= 0:
+            continue
+        old_mod = dnd_ability_modifier(old_val)
+        new_mod = dnd_ability_modifier(new_val)
+        character.attributes[attr_key] = new_val
+        spent += actual_pts
+        zh_lbl = DND_ATTR_LABELS_ZH[attr_key]
+        changes.append(
+            f"📈 {zh_lbl}({attr_key}) {old_val}({old_mod:+d}) → {new_val}({new_mod:+d})"
+        )
+
+        mod_delta = new_mod - old_mod
+        if mod_delta > 0:
+            # 1) 联动刷新对应熟练专长
+            boosted_skills: list[str] = []
+            for sk_name, sk_attr in _DND_SKILL_ATTR_MAP.items():
+                if sk_attr == attr_key and sk_name in character.skills:
+                    old_sk = character.skills[sk_name]
+                    new_sk = min(12, old_sk + mod_delta)
+                    if new_sk > old_sk:
+                        character.skills[sk_name] = new_sk
+                        boosted_skills.append(f"{sk_name} {old_sk:+d}→{new_sk:+d}")
+            if boosted_skills:
+                changes.append(f"📘 专长联动：{'、'.join(boosted_skills)}")
+
+            # 2) 体质 CON 调整值提升：按 D&D 5e 追溯每级补足生命上限
+            if attr_key == "CON" and character.hp_max < 80:
+                hp_bonus = mod_delta * max(1, character.level)
+                old_hp_max = character.hp_max
+                character.hp_max = min(80, character.hp_max + hp_bonus)
+                actual_hp = character.hp_max - old_hp_max
+                if actual_hp > 0:
+                    if character.hp > 0:
+                        character.hp = min(character.hp_max, character.hp + actual_hp)
+                    changes.append(
+                        f"❤️ 体质追溯：HP上限 {old_hp_max}→{character.hp_max} (+{actual_hp})"
+                    )
+
+            # 3) DEX/WIS/CON 联动刷新护甲等级 AC（只升不降）
+            if attr_key in ("DEX", "WIS", "CON"):
+                _, new_ac, _ = _compute_dnd_vitals(cls_key, character.attributes)
+                if new_ac > character.ac:
+                    old_ac = character.ac
+                    character.ac = new_ac
+                    changes.append(f"🛡️ 护甲等级 AC {old_ac} → {new_ac}")
+
+    character.unspent_stat_points = max(0, character.unspent_stat_points - spent)
+    character.updated_at = utc_now_iso()
+    summary = (
+        f"✨ 【属性加点完成】{character.name}（Lv.{character.level} {character.occupation}）"
+        f"已分配 {spent} 点，剩余待分配：{character.unspent_stat_points} 点"
+    )
+    return True, changes, summary
+
+
+def format_dnd_progression_text(character: CharacterSheet) -> str:
+    """格式化 D&D 5e 角色成长面板（等级、XP 进度、熟练加值、下级预告与加点指引）。"""
+    pb = dnd_proficiency_bonus(character.level)
+    next_xp = dnd_next_level_xp(character.level)
+    lines = [
+        f"⭐ 【{character.name} · D&D 冒险等级与成长】",
+        f"身份：{character.race} · {character.occupation}｜当前等级：Lv.{character.level}（熟练加值 +{pb}）",
+    ]
+    if next_xp is not None:
+        need = max(0, next_xp - character.xp)
+        next_lv = character.level + 1
+        preview_parts = ["生命上限↑", "MP上限+1"]
+        if next_lv in DND_SKILL_BOOST_LEVELS:
+            preview_parts.append("职业专长+1")
+        if next_lv == 3:
+            preview_parts.append("觉醒职业高阶技")
+        if next_lv in DND_ASI_LEVELS:
+            preview_parts.append("获得 2 点自由属性点(ASI)")
+        if dnd_proficiency_bonus(next_lv) > pb:
+            preview_parts.append(f"熟练加值→+{dnd_proficiency_bonus(next_lv)}(全专长+1)")
+        if next_lv in DND_EXTRA_MP_LEVELS:
+            preview_parts.append("精力进阶(额外+1 MP)")
+        lines.append(f"经验进度：{character.xp} / {next_xp} XP（距 Lv.{next_lv} 还差 {need} XP）")
+        lines.append(f"下级预告（Lv.{next_lv}）：{' · '.join(preview_parts)}")
+    else:
+        lines.append(f"经验进度：{character.xp} XP（已达 Lv.{DND_MAX_LEVEL} 满级宗师！）")
+
+    attr_line = "  ".join(
+        f"{DND_ATTR_LABELS_ZH.get(k, k)}({k}):{v}({dnd_ability_modifier(v):+d})"
+        for k, v in character.attributes.items()
+    )
+    lines.append(f"当前属性：{attr_line}")
+    lines.append(
+        f"待分配属性点：{character.unspent_stat_points} 点"
+        + ("（🌟 可立即加点！）" if character.unspent_stat_points > 0 else "（Lv.4 / Lv.8 / Lv.10 升级各获 +2 点）")
+    )
+    lines.append("")
+    lines.append("💡 经验来源：战斗胜利（按敌方强度结算）、探索检定成功/大成功、发现新线索、DM 剧情解谜里程碑与长休营火复盘。")
+    if character.unspent_stat_points > 0:
+        lines.append("💡 加点指令：`/trpg 加点 力量 2`｜`/trpg 加点 力量 体质`｜`/trpg 加点 自动`（加主角可在最前写 `主角`）")
+    return "\n".join(lines)
 
 _FREEFORM_ARCHETYPES: dict[str, tuple[list[str], list[str], list[str]]] = {
     "倒霉夜班便利店员": (
@@ -886,7 +1356,7 @@ def apply_rest_growth(
     character: CharacterSheet,
     companions: list[CharacterSheet] | None = None,
 ) -> list[str]:
-    """长休幕间轻量成长结算：COC 成长检定 1d10；D&D/Freeform 凭战绩点与印记小幅提升。"""
+    """长休幕间轻量成长结算：COC 成长检定 1d10；D&D 营火复盘转化 XP；Freeform 凭战绩点与印记提升。"""
     changes: list[str] = []
     targets: list[tuple[CharacterSheet, str]] = [(character, "")]
     for comp in companions or []:
@@ -914,25 +1384,41 @@ def apply_rest_growth(
                     )
             ch.marked_skills.clear()
             ch.updated_at = utc_now_iso()
+        elif ch.rule_system == RuleSystem.DND5E_LITE:
+            # D&D 5e 走专属 XP 升级规则：营火复盘将大成功印记转化为复盘经验 XP
+            if ch.marked_skills:
+                mark_count = min(2, len(ch.marked_skills))
+                review_xp = mark_count * 15
+                ch.marked_skills.clear()
+                changes.extend(
+                    grant_dnd_xp(
+                        ch,
+                        review_xp,
+                        reason=f"长休营火复盘×{mark_count}",
+                        emit_gain_notice=True,
+                        prefix=ch.name if tag else "",
+                    )
+                )
+            if ch.unspent_stat_points > 0:
+                changes.append(
+                    f"{tag}💡 尚有 {ch.unspent_stat_points} 点升级属性点未分配（发送 `/trpg 加点 <属性>` 或 `/trpg 加点 自动`）"
+                )
         else:
             grew = False
             if ch.marked_skills:
-                cap = 3 if ch.rule_system == RuleSystem.FREEFORM else 8
                 for sk in list(ch.marked_skills)[:2]:
                     cur = ch.skills.get(sk)
-                    if cur is not None and cur < cap:
+                    if cur is not None and cur < 3:
                         ch.skills[sk] = cur + 1
                         changes.append(f"{tag}🌟 技能领悟：「{sk}」+{cur}→+{cur + 1}")
                         grew = True
                 ch.marked_skills.clear()
             if ch.growth_points >= 2:
                 ch.growth_points -= 2
-                hp_step = 1 if ch.rule_system == RuleSystem.FREEFORM else 2
-                max_cap = 12 if ch.rule_system == RuleSystem.FREEFORM else 36
-                if ch.hp_max < max_cap:
+                if ch.hp_max < 12:
                     old_max = ch.hp_max
-                    ch.hp_max = min(max_cap, ch.hp_max + hp_step)
-                    ch.hp = min(ch.hp_max, ch.hp + hp_step)
+                    ch.hp_max = min(12, ch.hp_max + 1)
+                    ch.hp = min(ch.hp_max, ch.hp + 1)
                     changes.append(
                         f"{tag}🌟 历练突破：生命上限 {old_max}→{ch.hp_max} (+{ch.hp_max - old_max})"
                     )
@@ -1159,11 +1645,51 @@ def apply_state_patch(
                 continue
             sub_patch = StatePatch.from_dict(raw_sub)
             changes.extend(_apply_character_deltas(matched, sub_patch, prefix=matched.name))
+            if (
+                matched.rule_system == RuleSystem.DND5E_LITE
+                and sub_patch.xp_delta > 0
+                and matched.hp > 0
+            ):
+                personal_xp = min(60, sub_patch.xp_delta)
+                changes.extend(
+                    grant_dnd_xp(
+                        matched,
+                        personal_xp,
+                        reason="个人高光",
+                        emit_gain_notice=True,
+                        prefix=matched.name,
+                    )
+                )
 
+    new_clues_added = 0
     for clue in patch.add_clues:
         if clue not in world.clues and len(world.clues) < 25:
             world.clues.append(clue)
+            new_clues_added += 1
             changes.append(f"🔎 新线索：{clue}")
+
+    # D&D 5e 专属：DM 剧情里程碑 XP（上限 120）与新线索探索 XP（每条 +10，单回合上限 +30）
+    if character.rule_system == RuleSystem.DND5E_LITE:
+        milestone_xp = max(0, min(120, patch.xp_delta))
+        if milestone_xp > 0:
+            changes.extend(
+                grant_party_dnd_xp(
+                    character,
+                    companions,
+                    milestone_xp,
+                    reason="剧情里程碑",
+                )
+            )
+        if new_clues_added > 0:
+            clue_xp = min(30, new_clues_added * 10)
+            changes.extend(
+                grant_party_dnd_xp(
+                    character,
+                    companions,
+                    clue_xp,
+                    reason=f"探索发现线索×{new_clues_added}",
+                )
+            )
 
     if patch.scene_title:
         world.scene_title = patch.scene_title[:40]
@@ -1240,6 +1766,15 @@ def format_character_text(character: CharacterSheet) -> str:
             f" ｜ ✨ MP {character.mp}/{character.mp_max} ｜ 🍀 幸运 {character.luck}"
         )
     elif character.rule_system == RuleSystem.DND5E_LITE:
+        pb = dnd_proficiency_bonus(character.level)
+        asi_tag = (
+            f" ｜ 🌟 待加点 {character.unspent_stat_points}"
+            if character.unspent_stat_points > 0
+            else ""
+        )
+        lines.append(
+            f"等级：⭐ {dnd_level_progress_text(character)} ｜ 🎯 熟练 +{pb}{asi_tag}"
+        )
         lines.append(
             f"状态：❤️ HP {character.hp}/{character.hp_max} ｜ 🛡️ AC {character.ac} ｜ ✨ 精力 {character.mp}/{character.mp_max}"
         )

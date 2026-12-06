@@ -725,16 +725,27 @@ def test_expanded_scenarios_and_character_growth(monkeypatch: pytest.MonkeyPatch
     assert coc_char.marked_skills == []
     assert any("技能成长" in n for n in grow_notes)
 
-    # D&D 累计 2 点战绩点 + 印记 -> 长休生命上限 +2 且技能 +1
-    dnd_char = generate_random_character("g_grow", RuleSystem.DND5E_LITE, name_hint="铁砧")
-    dnd_char.hp_max = 16
-    dnd_char.hp = 16
-    dnd_char.skills["察觉"] = 3
+    # Freeform 累计 2 点战绩点 + 印记 -> 长休生命上限 +1 且技能 +1
+    free_char = generate_random_character("g_grow", RuleSystem.FREEFORM, name_hint="阿明")
+    free_char.hp_max = 6
+    free_char.hp = 6
+    first_sk = next(iter(free_char.skills))
+    free_char.skills[first_sk] = 1
+    free_char.marked_skills = [first_sk]
+    free_char.growth_points = 2
+    free_notes = apply_rest_growth(free_char)
+    assert free_char.hp_max == 7 and free_char.skills[first_sk] == 2 and free_char.growth_points == 0
+    assert any("生命上限" in n for n in free_notes)
+
+    # D&D 走专属 XP 升级规则：长休营火复盘将成长印记转化为 XP 并可触发升级
+    dnd_char = generate_random_character("g_grow", RuleSystem.DND5E_LITE, name_hint="铁砧", occupation_hint="战士")
+    dnd_char.xp = 90
     dnd_char.marked_skills = ["察觉"]
-    dnd_char.growth_points = 2
+    old_hp_max = dnd_char.hp_max
     dnd_notes = apply_rest_growth(dnd_char)
-    assert dnd_char.hp_max == 18 and dnd_char.skills["察觉"] == 4 and dnd_char.growth_points == 0
-    assert any("生命上限" in n for n in dnd_notes)
+    assert dnd_char.xp == 105 and dnd_char.level == 2 and dnd_char.hp_max > old_hp_max
+    assert dnd_char.marked_skills == []
+    assert any("升级" in n for n in dnd_notes)
 
 
 def test_plugin_version_consistency() -> None:

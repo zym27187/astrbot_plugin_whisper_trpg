@@ -41,7 +41,7 @@ from .render.image_gen import (
     "astrbot_plugin_whisper_trpg",
     "zym27187",
     "以 Bot 为第一视角主角、DM LLM 主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
-    "0.3.0-beta.2",
+    "0.3.0-beta.3",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
@@ -478,6 +478,23 @@ class WhisperTrpgPlugin(Star):
                 target_user_name=target_name,
                 target_query=cleaned_rest,
                 explicit_target=explicit_at,
+            )
+
+        if sub in ("加点", "升级", "属性加点", "经验", "等级", "levelup", "level", "xp", "asi"):
+            sender_id = str(event.get_sender_id())
+            target_id, target_name, _, cleaned_rest = self._resolve_target_member(event, rest)
+            explicit_at = target_id != sender_id or any(
+                isinstance(seg, At) and str(seg.qq or "").strip() not in ("", str(event.get_self_id() or ""), "all")
+                for seg in event.get_messages()
+            )
+            return await self.orchestrator.allocate_stat_points_payload(
+                umo,
+                requester_user_id=sender_id,
+                target_user_id=target_id,
+                target_user_name=target_name,
+                args_text=cleaned_rest,
+                explicit_target=explicit_at,
+                is_admin=self._is_manager(event),
             )
 
         if sub in ("微调", "tweak", "adapt"):

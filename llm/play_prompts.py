@@ -12,6 +12,7 @@ from ..core.models import (
     CheckRequest,
     CombatActionSpec,
     DiceResult,
+    RuleSystem,
     StatePatch,
     TurnRecord,
     WhisperMessage,
@@ -269,6 +270,12 @@ class PlayLlmMixin:
     ) -> DmAdjudicationResult:
         """DM 阶段 1：判断行动是否需要检定；战斗中则输出按先攻逐条结算的动作清单。"""
         in_combat = bool(campaign.world_state.combat and campaign.world_state.combat.active)
+        dnd_xp_rule = (
+            "- 【D&D 里程碑经验奖励】仅当小队通过解谜、智取避战、完成阶段目标或精彩角色扮演推进主线时，可在 state_patch.xp_delta 填入 15~80 的全队里程碑经验值（常规小互动填 0；战斗击杀经验已由引擎自动核算，严禁重复发放）。\n"
+            if campaign.rule_system == RuleSystem.DND5E_LITE
+            else ""
+        )
+        dnd_xp_field = ' "xp_delta": 0,' if campaign.rule_system == RuleSystem.DND5E_LITE else ""
         if in_combat:
             system_prompt = (
                 "你是严谨、节奏紧凑、守规矩的 TRPG 守秘人（DM）。当前正处于【半战术先攻战斗轮】！\n"
@@ -315,6 +322,7 @@ class PlayLlmMixin:
                 "  start_combat 格式：{\"summary\": \"遭遇简述\", \"enemies\": [{\"name\": \"敌人名\", \"hp\": 16, \"ac\": 13, \"attack_bonus\": 4, \"damage_expr\": \"1d6+2\", \"aoe_name\": \"可选范围技\", \"aoe_damage_expr\": \"\", \"intent\": \"下轮意图\"}]}（敌人最多 4~6 个，按小队人数动态平衡难度）。\n"
                 "- 【能力边界铁律】角色严禁凭空施放角色卡 abilities、背包物品或已知线索中未习得的技能、法术或超自然能力；若玩家试图诱导使用未掌握的技能，请让其自然落空或改为基于现有属性的普通尝试（必要时提高难度检定），绝不顺着口胡白给强力效果。\n"
                 "- 【队友自主意志铁律】每位随行队友都拥有独立性格、弱点与自保本能；若托管中的队友被要求去明显送死、无意义趟雷或严重违背其性格，DM 应让该队友自主拒绝、反吐槽或提出稳妥替代方案，绝不机械服从送人头。\n"
+                f"{dnd_xp_rule}"
                 "- 只有当行动完全安全、纯对话或无需检定时，才设 need_check=false，并直接给出 narration 和 state_patch。\n"
                 "- 若本回合有【候补待合流队友】或【申请离队队友】，请在最终 narration 中为他们安排自然合理的剧情登场或体面退场！\n"
                 "严格只输出一个 JSON 对象：\n"
@@ -335,7 +343,7 @@ class PlayLlmMixin:
                 "  },\n"
                 '  "narration": "仅当 need_check=false 时填写，150~300字第二人称沉浸描写（自然涵盖随行队友互动）",\n'
                 '  "state_patch": {\n'
-                '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
+                f'    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,{dnd_xp_field}\n'
                 '    "add_items": [], "remove_items": [],\n'
                 '    "add_conditions": [], "remove_conditions": [],\n'
                 '    "add_clues": [],\n'
@@ -497,9 +505,16 @@ class PlayLlmMixin:
                 "- 若本回合触发新遭遇战（敌对怪物现身/埋伏开打），可在 state_patch.start_combat 填入结构化敌方列表以展开先攻面板。\n"
             )
 
+        dnd_xp_rule = (
+            "- 【D&D 里程碑经验奖励】仅当本回合完成关键解谜、智取危机或重大剧情突破时，可在 state_patch.xp_delta 填入 15~80 的全队里程碑 XP（常规回合填 0；战斗胜利与检定/线索 XP 已由引擎自动结算，严禁重复发放）。\n"
+            if campaign.rule_system == RuleSystem.DND5E_LITE
+            else ""
+        )
+        dnd_xp_field = ' "xp_delta": 0,' if campaign.rule_system == RuleSystem.DND5E_LITE else ""
         system_prompt = (
             "你是严谨且富有画面感的 TRPG 守秘人（DM）。\n"
             f"{combat_rule}"
+            f"{dnd_xp_rule}"
             "- 若本回合有随行队友参与行动、受伤、获得物品或有【候补待合流/申请离队队友】，请在 narration 中生动演绎并在 companion_patches 中同步更新对应队友状态！\n"
             "- 【局内学习新技能】仅当主角或队友在剧情中真正解开秘门传承、获得 NPC 传授或研读秘典/魔导书习得新法术或招式时，可在 state_patch.grant_abilities（或对应队友的 companion_patches.*.grant_abilities）填入技能名（如 \"蕾娜菈的满月\"）或结构化技能对象（含 name/kind/mp_cost/cooldown/skill_or_stat/damage_expr/apply_condition/target_scope/description），引擎会自动按规则数值标准校验并写入技能栏（单人最多新学 2 个，严禁无故白送）。\n"
             "- 尊重每位随行队友的独立性格与自保本能，不要让未发言的托管队友无脑送死或违背自身人设。\n"
@@ -507,7 +522,7 @@ class PlayLlmMixin:
             "{\n"
             '  "narration": "160~340字第二人称沉浸式场景演绎，自然刻画主角与随行队友的互动，结尾留出抉择张力",\n'
             '  "state_patch": {\n'
-            '    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,\n'
+            f'    "hp_delta": 0, "san_delta": 0, "mp_delta": 0,{dnd_xp_field}\n'
             '    "add_items": [], "remove_items": [],\n'
             '    "add_conditions": [], "remove_conditions": [],\n'
             '    "add_clues": [],\n'

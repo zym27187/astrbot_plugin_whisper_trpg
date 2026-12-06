@@ -2085,7 +2085,13 @@ def check_and_unlock_advanced_abilities(
     desperate_hp_cap = max(1, int(character.hp_max * 0.2))
 
     reason = ""
-    if event_type == "combat_critical" and (gp >= 1 or marks >= 2):
+    if (
+        character.rule_system == RuleSystem.DND5E_LITE
+        and character.level >= 3
+        and event_type in ("dnd_level_up", "long_rest", "combat", "combat_critical", "revive", "")
+    ):
+        reason = f"晋升至 Lv.{character.level} 完成职业进阶突破"
+    elif event_type == "combat_critical" and (gp >= 1 or marks >= 2):
         reason = "历经历练后在激战中掷出大成功顿悟"
     elif event_type == "revive" and has_foundation:
         reason = "自濒死鬼门关折返、突破生死极限"
@@ -2210,9 +2216,23 @@ def format_abilities_sheet_text(character: CharacterSheet) -> str:
     """格式化面向群聊展示的职业主动技能栏详情（含解锁进度与释放语法）。"""
     ensure_character_abilities(character)
     mp_label = "精力 MP" if character.rule_system == RuleSystem.DND5E_LITE else "MP"
+    if character.rule_system == RuleSystem.DND5E_LITE:
+        pb = 2 + (max(1, min(10, character.level)) - 1) // 4
+        xp_thresholds = {1: 0, 2: 100, 3: 250, 4: 450, 5: 700, 6: 1000, 7: 1350, 8: 1750, 9: 2200, 10: 2700}
+        next_xp = xp_thresholds.get(character.level + 1)
+        xp_part = f"Lv.{character.level} ({character.xp}/{next_xp} XP)" if next_xp else f"Lv.{character.level} ({character.xp} XP · MAX)"
+        asi_part = f"｜🌟 待加点：{character.unspent_stat_points}" if character.unspent_stat_points > 0 else ""
+        meta_line = (
+            f"身份：{character.occupation}｜{xp_part}｜熟练 +{pb}｜当前 {mp_label}：{character.mp}/{character.mp_max}{asi_part}"
+        )
+    else:
+        meta_line = (
+            f"身份：{character.occupation}｜当前 {mp_label}：{character.mp}/{character.mp_max}"
+            f"｜战绩点：{character.growth_points}｜成长印记：{len(character.marked_skills)}"
+        )
     lines = [
         f"⚡ 【{character.name} · 职业主动技能栏】",
-        f"身份：{character.occupation}｜当前 {mp_label}：{character.mp}/{character.mp_max}｜战绩点：{character.growth_points}｜成长印记：{len(character.marked_skills)}",
+        meta_line,
         "",
     ]
 
@@ -2235,7 +2255,11 @@ def format_abilities_sheet_text(character: CharacterSheet) -> str:
         lines.append("")
         lines.append("【高阶觉醒技】")
         for ab in advanced:
-            lines.extend(_format_single_ability_lines(ab, character.mp))
+            lines.extend(
+                _format_single_ability_lines(
+                    ab, character.mp, rule_system=character.rule_system
+                )
+            )
 
     ready_example = next(
         (ab.name for ab in character.abilities if ab.unlocked),
@@ -2248,7 +2272,12 @@ def format_abilities_sheet_text(character: CharacterSheet) -> str:
     return "\n".join(lines)
 
 
-def _format_single_ability_lines(ab: CharacterAbility, current_mp: int) -> list[str]:
+def _format_single_ability_lines(
+    ab: CharacterAbility,
+    current_mp: int,
+    *,
+    rule_system: RuleSystem | None = None,
+) -> list[str]:
     kind_icon = {
         "attack": "⚔️",
         "aoe": "🌪️",
@@ -2278,10 +2307,13 @@ def _format_single_ability_lines(ab: CharacterAbility, current_mp: int) -> list[
 
     if not ab.unlocked:
         status_tag = "🔒 未觉醒"
+        base_hint = ab.unlock_hint or _ADV_UNLOCK_HINT
+        if rule_system == RuleSystem.DND5E_LITE and "Lv.3" not in base_hint:
+            base_hint = f"升至 Lv.3 自动觉醒 / {base_hint}"
         out = [
             f"  🔒 【{ab.name}】｜{' · '.join(effect_parts)}｜消耗 {ab.mp_cost} MP｜冷却 {ab.cooldown} 轮（{status_tag}）",
             f"     效果：{ab.description}",
-            f"     觉醒条件：{ab.unlock_hint or _ADV_UNLOCK_HINT}",
+            f"     觉醒条件：{base_hint}",
         ]
         return out
 

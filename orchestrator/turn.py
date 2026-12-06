@@ -41,7 +41,14 @@ from ..core.models import (
     TurnRecord,
     WhisperMessage,
 )
-from ..core.rules import apply_state_patch, apply_turn_condition_effects, record_check_growth
+from ..core.rules import (
+    apply_state_patch,
+    apply_turn_condition_effects,
+    calculate_dnd_combat_xp,
+    grant_dnd_xp,
+    grant_party_dnd_xp,
+    record_check_growth,
+)
 from ..core.storage import build_snapshot
 from ..llm import format_llm_error
 from ..render.image_gen import evaluate_key_moment
@@ -731,19 +738,45 @@ class TurnMixin:
                     if combat_outcome.all_enemies_defeated:
                         campaign.world_state.combat.active = False
                         combat_ended_notice = "🏆 战斗胜利！全部敌方目标已被击倒，退出战斗轮。"
-                        for member_ch in (character, *active_companions):
-                            if member_ch.hp > 0:
-                                member_ch.growth_points += 1
+                        living_members = [
+                            m_ch for m_ch in (character, *active_companions) if m_ch.hp > 0
+                        ]
+                        for member_ch in living_members:
+                            member_ch.growth_points += 1
+                        if campaign.rule_system == RuleSystem.DND5E_LITE:
+                            combat_xp = calculate_dnd_combat_xp(
+                                campaign.world_state.combat.enemies,
+                                len(living_members),
+                            )
+                            combat_changes.extend(
+                                grant_party_dnd_xp(
+                                    character,
+                                    active_companions,
+                                    combat_xp,
+                                    reason="战斗胜利",
+                                )
+                            )
                     elif combat_outcome.escaped:
                         campaign.world_state.combat.active = False
                         combat_ended_notice = "🏃 撤退成功！小队顺利脱离战局。"
                     # 战斗轮高阶技能觉醒判定（需前置历练：战斗大成功顿悟 / 血量≤20%绝境突破 / 高阶战绩达标）
                     for member_ch in (character, *active_companions):
-                        ev_type = (
-                            "combat_critical"
-                            if member_ch.name in combat_outcome.critical_actors
-                            else "combat"
-                        )
+                        is_crit_actor = member_ch.name in combat_outcome.critical_actors
+                        if (
+                            campaign.rule_system == RuleSystem.DND5E_LITE
+                            and is_crit_actor
+                            and member_ch.hp > 0
+                        ):
+                            combat_changes.extend(
+                                grant_dnd_xp(
+                                    member_ch,
+                                    10,
+                                    reason="战斗大成功",
+                                    emit_gain_notice=True,
+                                    prefix=member_ch.name if member_ch.name != character.name else "",
+                                )
+                            )
+                        ev_type = "combat_critical" if is_crit_actor else "combat"
                         combat_changes.extend(
                             check_and_unlock_advanced_abilities(member_ch, event_type=ev_type)
                         )
@@ -770,6 +803,51 @@ class TurnMixin:
                         mark_note = record_check_growth(actor_char, res_item)
                         if mark_note:
                             combat_changes.append(mark_note)
+                        if campaign.rule_system == RuleSystem.DND5E_LITE and actor_char.hp > 0:
+                            chk_xp = (
+                                20
+                                if res_item.outcome == CheckOutcome.CRITICAL_SUCCESS
+                                else (10 if res_item.outcome == CheckOutcome.SUCCESS else 0)
+                            )
+                            if chk_xp > 0:
+                                combat_changes.extend(
+                                    grant_dnd_xp(
+                                        actor_char,
+                                        chk_xp,
+                                        reason=f"{res_item.skill_or_stat}检定{res_item.outcome.label_zh}",
+                                        emit_gain_notice=True,
+                                        prefix=actor_char.name
+                                        if actor_char.name != character.name
+                                        else "",
+                                    )
+                                )
+                                if req_item.assist_by:
+                                    helper = next(
+                                        (
+                                            h
+                                            for h in (character, *active_companions)
+                                            if h.hp > 0
+                                            and h.name != actor_char.name
+                                            and (
+                                                h.name == req_item.assist_by
+                                                or req_item.assist_by in h.name
+                                                or (h.owner_name and h.owner_name == req_item.assist_by)
+                                            )
+                                        ),
+                                        None,
+                                    )
+                                    if helper is not None:
+                                        combat_changes.extend(
+                                            grant_dnd_xp(
+                                                helper,
+                                                5,
+                                                reason="协助检定",
+                                                emit_gain_notice=True,
+                                                prefix=helper.name
+                                                if helper.name != character.name
+                                                else "",
+                                            )
+                                        )
                         combat_changes.extend(
                             check_and_unlock_advanced_abilities(
                                 actor_char,
@@ -826,6 +904,51 @@ class TurnMixin:
                     mark_note = record_check_growth(actor_char, dice_res)
                     if mark_note:
                         combat_changes.append(mark_note)
+                    if campaign.rule_system == RuleSystem.DND5E_LITE and actor_char.hp > 0:
+                        chk_xp = (
+                            20
+                            if dice_res.outcome == CheckOutcome.CRITICAL_SUCCESS
+                            else (10 if dice_res.outcome == CheckOutcome.SUCCESS else 0)
+                        )
+                        if chk_xp > 0:
+                            combat_changes.extend(
+                                grant_dnd_xp(
+                                    actor_char,
+                                    chk_xp,
+                                    reason=f"{dice_res.skill_or_stat}检定{dice_res.outcome.label_zh}",
+                                    emit_gain_notice=True,
+                                    prefix=actor_char.name
+                                    if actor_char.name != character.name
+                                    else "",
+                                )
+                            )
+                            if check_req.assist_by:
+                                helper = next(
+                                    (
+                                        h
+                                        for h in (character, *active_companions)
+                                        if h.hp > 0
+                                        and h.name != actor_char.name
+                                        and (
+                                            h.name == check_req.assist_by
+                                            or check_req.assist_by in h.name
+                                            or (h.owner_name and h.owner_name == check_req.assist_by)
+                                        )
+                                    ),
+                                    None,
+                                )
+                                if helper is not None:
+                                    combat_changes.extend(
+                                        grant_dnd_xp(
+                                            helper,
+                                            5,
+                                            reason="协助检定",
+                                            emit_gain_notice=True,
+                                            prefix=helper.name
+                                            if helper.name != character.name
+                                            else "",
+                                        )
+                                    )
                     combat_changes.extend(
                         check_and_unlock_advanced_abilities(
                             actor_char,
@@ -902,7 +1025,7 @@ class TurnMixin:
                         combat_started_summary = new_combat.summary
                         changes.append("⚔️ 遭遇战斗！已掷出全员先攻顺位")
 
-                # 若因环境补丁导致敌人全灭，自动结束战斗
+                # 若因环境补丁导致敌人全灭，自动结束战斗并补发战利品经验
                 if (
                     campaign.world_state.combat is not None
                     and campaign.world_state.combat.active
@@ -911,6 +1034,24 @@ class TurnMixin:
                     campaign.world_state.combat.active = False
                     if not combat_ended_notice:
                         combat_ended_notice = "🏆 战斗胜利！全部敌方目标已被击倒，退出战斗轮。"
+                    living_after_patch = [
+                        m_ch for m_ch in (character, *active_companions) if m_ch.hp > 0
+                    ]
+                    for member_ch in living_after_patch:
+                        member_ch.growth_points += 1
+                    if campaign.rule_system == RuleSystem.DND5E_LITE:
+                        combat_xp = calculate_dnd_combat_xp(
+                            campaign.world_state.combat.enemies,
+                            len(living_after_patch),
+                        )
+                        changes.extend(
+                            grant_party_dnd_xp(
+                                character,
+                                active_companions,
+                                combat_xp,
+                                reason="战斗胜利",
+                            )
+                        )
                 if combat_ended_notice:
                     changes.append(combat_ended_notice)
 

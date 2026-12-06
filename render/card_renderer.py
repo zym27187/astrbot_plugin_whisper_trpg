@@ -9,9 +9,9 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from ..core.abilities import ensure_character_abilities
-from ..core.dice import dnd_ability_modifier
+from ..core.dice import dnd_ability_modifier, dnd_proficiency_bonus
 from ..core.models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
-from ..core.rules import rule_system_label
+from ..core.rules import dnd_next_level_xp, rule_system_label
 from .manual_renderer import ManualRendererMixin
 
 try:
@@ -480,11 +480,16 @@ class CharacterCardRenderer(ManualRendererMixin):
                 fill=theme.accent,
             )
 
-        # 规则徽章
-        badge_str = (
-            f"队友 · {theme.badge_text}"
-            if character.role_type == CharacterRole.COMPANION
+        # 规则徽章（D&D 5e 附带当前冒险等级 Lv.X）
+        base_badge = (
+            f"{theme.badge_text} · Lv.{character.level}"
+            if character.rule_system == RuleSystem.DND5E_LITE
             else theme.badge_text
+        )
+        badge_str = (
+            f"队友 · {base_badge}"
+            if character.role_type == CharacterRole.COMPANION
+            else base_badge
         )
         badge_box = draw.textbbox((0, 0), badge_str, font=f_badge)
         bw = badge_box[2] - badge_box[0] + 24
@@ -523,9 +528,18 @@ class CharacterCardRenderer(ManualRendererMixin):
             extra_tag = f"  ｜  操控者：{character.owner_name or character.owner_user_id}"
         elif character.persona_name:
             extra_tag = f"  ｜  人格：{character.persona_name}"
+        dnd_pb_tag = ""
+        if character.rule_system == RuleSystem.DND5E_LITE:
+            pb = dnd_proficiency_bonus(character.level)
+            asi_part = (
+                f" · 待加点×{character.unspent_stat_points}"
+                if character.unspent_stat_points > 0
+                else ""
+            )
+            dnd_pb_tag = f"  ｜  熟练 +{pb}{asi_part}"
         subtitle = (
             f"{character.race}  ·  {character.occupation}  ·  {character.age}岁"
-            f"  ｜  {rule_system_label(character.rule_system)}{extra_tag}"
+            f"  ｜  {rule_system_label(character.rule_system)}{dnd_pb_tag}{extra_tag}"
         )
         max_sub_w = (width - pad - 24) - text_left
         sub_font = f_sub
@@ -558,10 +572,15 @@ class CharacterCardRenderer(ManualRendererMixin):
                 ("幸运 LUCK", character.luck, 99, theme.accent),
             ]
         elif character.rule_system == RuleSystem.DND5E_LITE:
+            next_xp = dnd_next_level_xp(character.level)
+            xp_cur = character.xp
+            xp_max = next_xp if next_xp is not None else max(1, character.xp)
+            xp_label = "经验 XP" if next_xp is not None else "经验 MAX"
             bars = [
                 ("生命 HP", character.hp, character.hp_max, theme.hp_color),
                 ("护甲 AC", character.ac, 22, theme.san_color),
                 ("精力 MP", character.mp, character.mp_max, theme.mp_color),
+                (xp_label, xp_cur, xp_max, theme.accent),
             ]
         else:
             bars = [

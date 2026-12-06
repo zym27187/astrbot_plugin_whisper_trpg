@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from ..core.abilities import format_abilities_for_prompt
-from ..core.dice import pick_random
+from ..core.dice import dnd_proficiency_bonus, pick_random
 from ..core.models import (
     CharacterSheet,
     CheckRequest,
@@ -321,6 +321,8 @@ def _format_character_snapshot(
         data["san"] = f"{character.san}/{character.san_max}"
         data["luck"] = character.luck
     elif character.rule_system == RuleSystem.DND5E_LITE:
+        data["lv"] = character.level
+        data["pb"] = dnd_proficiency_bonus(character.level)
         data["ac"] = character.ac
     else:
         data["san"] = f"{character.san}/{character.san_max}"

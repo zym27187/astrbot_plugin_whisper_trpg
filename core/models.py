@@ -220,6 +220,9 @@ class CharacterSheet:
     reroll_count: int = 0
     marked_skills: list[str] = field(default_factory=list)
     growth_points: int = 0
+    level: int = 1
+    xp: int = 0
+    unspent_stat_points: int = 0
     abilities: list[CharacterAbility] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
@@ -262,6 +265,9 @@ class CharacterSheet:
             "reroll_count": self.reroll_count,
             "marked_skills": list(self.marked_skills),
             "growth_points": self.growth_points,
+            "level": self.level,
+            "xp": self.xp,
+            "unspent_stat_points": self.unspent_stat_points,
             "abilities": [ab.to_dict() for ab in self.abilities],
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -308,6 +314,9 @@ class CharacterSheet:
             reroll_count=int(data.get("reroll_count", 0)),
             marked_skills=[str(x) for x in list(data.get("marked_skills", []))],
             growth_points=max(0, int(data.get("growth_points", 0))),
+            level=max(1, min(10, int(data.get("level", 1)))),
+            xp=max(0, int(data.get("xp", 0))),
+            unspent_stat_points=max(0, min(12, int(data.get("unspent_stat_points", 0)))),
             abilities=[
                 CharacterAbility.from_dict(item)
                 for item in list(data.get("abilities", []))
@@ -718,6 +727,7 @@ class StatePatch:
     hp_delta: int = 0
     san_delta: int = 0
     mp_delta: int = 0
+    xp_delta: int = 0
     add_items: list[str] = field(default_factory=list)
     remove_items: list[str] = field(default_factory=list)
     add_conditions: list[str] = field(default_factory=list)
@@ -744,6 +754,7 @@ class StatePatch:
             "hp_delta": self.hp_delta,
             "san_delta": self.san_delta,
             "mp_delta": self.mp_delta,
+            "xp_delta": self.xp_delta,
             "add_items": list(self.add_items),
             "remove_items": list(self.remove_items),
             "add_conditions": list(self.add_conditions),
@@ -822,6 +833,7 @@ class StatePatch:
             hp_delta=_safe_int(data.get("hp_delta", 0)),
             san_delta=_safe_int(data.get("san_delta", 0)),
             mp_delta=_safe_int(data.get("mp_delta", 0)),
+            xp_delta=_safe_int(data.get("xp_delta", 0)),
             add_items=_safe_str_list(data.get("add_items")),
             remove_items=_safe_str_list(data.get("remove_items")),
             add_conditions=_safe_str_list(data.get("add_conditions")),

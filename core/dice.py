@@ -106,6 +106,12 @@ def dnd_ability_modifier(score: int) -> int:
     return (score - 10) // 2
 
 
+def dnd_proficiency_bonus(level: int) -> int:
+    """按 D&D 5e 规则返回当前等级的熟练加值（Lv.1~4: +2，Lv.5~8: +3，Lv.9~10: +4）。"""
+    clamped = max(1, min(10, int(level)))
+    return 2 + (clamped - 1) // 4
+
+
 def _resolve_character_value(character: CharacterSheet, key: str) -> tuple[str, int]:
     """在角色卡中解析检定目标数值。
 
@@ -884,11 +890,16 @@ def resolve_combat_round(
         is_ability: bool,
         skill_key: str,
     ) -> int:
-        """D&D 5e 职业主动技若使用裸属性检定（非已含+2熟练的技能表），自动补齐 +2 职业熟练加值。"""
-        if rule_system != RuleSystem.DND5E_LITE or not is_ability or not skill_key:
+        """D&D 5e 职业主动技若使用裸属性检定（非已含熟练的技能表），自动补齐当前等级的熟练加值。"""
+        if rule_system != RuleSystem.DND5E_LITE or not skill_key:
             return 0
+        pb = dnd_proficiency_bonus(actor.level)
         resolved_lbl, _ = _resolve_character_value(actor, skill_key)
-        return 0 if resolved_lbl in actor.skills else 2
+        if resolved_lbl in actor.skills:
+            return 0
+        if is_ability:
+            return pb
+        return max(0, pb - 2)
 
     def _haste_damage_bonus(actor: CharacterSheet) -> int:
         """拥有[加速/狂热]增益的角色命中时附带额外伤害（D&D/COC +2，Freeform +1）。"""
