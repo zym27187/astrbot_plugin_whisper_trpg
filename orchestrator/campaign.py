@@ -934,10 +934,107 @@ class CampaignMixin:
                 )
             )
 
-    async def get_archive_payload(self, group_umo: str, query: str = "") -> ReplyPayload:
-        """查看本群已归档/阵亡的历史角色卡列表，或按序号查看指定历史卡面。"""
+    async def get_archive_payload(
+        self, group_umo: str, query: str = "", *, is_admin: bool = True
+    ) -> ReplyPayload:
+        """查看本群已归档/阵亡的历史角色卡列表、按序号查看指定历史卡面，或安全清理未参团废卡。"""
         if not await self._storage.is_group_bound(group_umo):
             return ReplyPayload(text="ℹ️ 本群尚未绑定跑团，发送 `/trpg 绑定` 即可启用。")
+
+        raw_q = query.strip()
+        tokens = raw_q.split()
+        head = tokens[0].lower() if tokens else ""
+
+        if head in ("清理", "清空", "清理废卡", "清空废卡", "prune", "clean"):
+            if self._config.restrict_sensitive_commands and not is_admin:
+                return ReplyPayload(
+                    text="⚠️ 为防大群误删历史档案，仅管理员可执行 `/trpg 档案 清理`。"
+                )
+            keep_recent = 0
+            tail_tokens = [t for t in tokens[1:] if t.lower() not in ("保留", "keep")]
+            if tail_tokens:
+                if not tail_tokens[0].isdigit():
+                    return ReplyPayload(
+                        text="⚠️ 参数格式不正确，用法：`/trpg 档案 清理`（清理全部未参团废卡）或 `/trpg 档案 清理 5`（保留最近 5 张未参团废卡）。"
+                    )
+                keep_recent = max(0, int(tail_tokens[0]))
+            async with self._get_lock(group_umo):
+                deleted = await self._storage.prune_archived_characters(
+                    group_umo,
+                    keep_recent=keep_recent,
+                )
+                removed_files = self._remove_character_media_files(deleted)
+                remain_total, remain_cleanable = await self._storage.count_archived_characters(
+                    group_umo
+                )
+            protected = max(0, remain_total - remain_cleanable)
+            if not deleted:
+                if remain_total == 0:
+                    return ReplyPayload(text="ℹ️ 本群当前没有任何历史归档角色卡，无需清理。")
+                if remain_cleanable == 0:
+                    return ReplyPayload(
+                        text=(
+                            f"ℹ️ 本群没有可清理的未参团归档废卡（当前共 {remain_total} 张历史档案，"
+                            "均已关联历届跑团战报或为阵亡留念卡，已自动保护）。"
+                        )
+                    )
+                return ReplyPayload(
+                    text=(
+                        f"ℹ️ 当前未参团归档废卡仅 {remain_cleanable} 张（不超过保留数 {keep_recent} 张），无需清理。"
+                    )
+                )
+            file_tip = f"，同步回收 {removed_files} 个立绘/卡面缓存文件" if removed_files > 0 else ""
+            protect_tip = (
+                f"（其中 {protected} 张关联历届战报或阵亡留念，已自动保护）"
+                if protected > 0
+                else ""
+            )
+            return ReplyPayload(
+                text=(
+                    f"🧹 已清理 {len(deleted)} 张未参团的历史归档废卡{file_tip}。\n"
+                    f"当前本群剩余历史档案 {remain_total} 张{protect_tip}。"
+                )
+            )
+
+        if head in ("删除", "删", "移除", "del", "delete", "rm"):
+            if self._config.restrict_sensitive_commands and not is_admin:
+                return ReplyPayload(
+                    text="⚠️ 为防大群误删历史档案，仅管理员可执行 `/trpg 档案 删除`。"
+                )
+            if len(tokens) < 2 or not tokens[1].lstrip("#").isdigit():
+                return ReplyPayload(
+                    text="⚠️ 请指定要删除的档案序号，例如：`/trpg 档案 删除 1`（先发 `/trpg 档案` 查看序号）。"
+                )
+            target_num = int(tokens[1].lstrip("#"))
+            async with self._get_lock(group_umo):
+                archived_list = await self._storage.list_archived_characters(group_umo, limit=10)
+                if 1 <= target_num <= len(archived_list):
+                    target_id = int(archived_list[target_num - 1].id or 0)
+                else:
+                    target_id = target_num
+                if target_id <= 0:
+                    return ReplyPayload(
+                        text=f"⚠️ 未找到编号为 `{target_num}` 的归档角色卡，请先发 `/trpg 档案` 查看可用序号。"
+                    )
+                removed_char, reason = await self._storage.delete_archived_character_by_id(
+                    group_umo, target_id
+                )
+                if reason == "referenced" and removed_char is not None:
+                    return ReplyPayload(
+                        text=(
+                            f"🛡️ 角色「{removed_char.name}」关联了本群的历史跑团/战报记录，"
+                            "为避免破坏战报回看与参战档案已自动保护，不可直接删除。"
+                        )
+                    )
+                if reason != "deleted" or removed_char is None:
+                    return ReplyPayload(
+                        text=f"⚠️ 未找到编号为 `{target_num}` 的归档角色卡，请先发 `/trpg 档案` 查看可用序号。"
+                    )
+                removed_files = self._remove_character_media_files([removed_char])
+            file_tip = f"（同步回收 {removed_files} 个关联图片文件）" if removed_files > 0 else ""
+            return ReplyPayload(
+                text=f"🗑️ 已删除未参团历史归档卡「{removed_char.name}（{removed_char.occupation}）」{file_tip}。"
+            )
 
         archived = await self._storage.list_archived_characters(group_umo, limit=10)
         if not archived:
@@ -945,7 +1042,7 @@ class CampaignMixin:
                 text="ℹ️ 本群暂无已归档的历史角色卡（结团或重选模组时会自动封存历代角色卡留念）。"
             )
 
-        q = query.strip().lstrip("#")
+        q = raw_q.lstrip("#")
         if q.isdigit():
             idx = int(q)
             chosen: CharacterSheet | None = None
@@ -970,15 +1067,32 @@ class CampaignMixin:
             )
             return self._build_card_payload(header, chosen, img)
 
-        lines = ["🏛️ 【本群历史归档角色卡（最近 10 张）】"]
+        total_archived, cleanable_count = await self._storage.count_archived_characters(group_umo)
+        referenced_ids = await self._storage.list_referenced_character_ids(group_umo)
+        count_stat = (
+            f"最近 {len(archived)} / 共 {total_archived} 张"
+            if total_archived > len(archived)
+            else f"共 {total_archived} 张"
+        )
+        clean_stat = f"｜未参团废卡 {cleanable_count} 张" if cleanable_count > 0 else ""
+        lines = [f"🏛️ 【本群历史归档角色卡（{count_stat}{clean_stat}）】"]
         for i, ch in enumerate(archived, 1):
             role_icon = "🛡️" if ch.role_type == CharacterRole.COMPANION else "👑"
-            st_tag = "💀阵亡" if ch.status == CharacterStatus.DEAD else "📦归档"
+            if ch.status == CharacterStatus.DEAD:
+                st_tag = "💀阵亡"
+            elif ch.id is not None and int(ch.id) in referenced_ids:
+                st_tag = "📖参团归档"
+            else:
+                st_tag = "📝未参团"
             owner_tip = f"｜操控者:{ch.owner_name}" if ch.role_type == CharacterRole.COMPANION and ch.owner_name else ""
             lines.append(
                 f"{i}. {role_icon} {ch.name}（{ch.occupation}｜{rule_system_label(ch.rule_system)}｜{st_tag}{owner_tip}）"
             )
-        lines.append("\n💡 发送 `/trpg 档案 <序号>`（如 `/trpg 档案 1`）即可查看对应历史角色卡完整卡面！")
+        lines.append("\n💡 发送 `/trpg 档案 <序号>`（如 `/trpg 档案 1`）查看对应历史卡面。")
+        if cleanable_count > 0:
+            lines.append(
+                "🧹 清理废卡：`/trpg 档案 清理 [保留数]`（一键清理未参团废卡，自动保护战报关联卡）或 `/trpg 档案 删除 <序号>`。"
+            )
         return ReplyPayload(
             segments=[ForwardSegment(sender="🏛️ 历代角色档案馆", text="\n".join(lines))]
         )

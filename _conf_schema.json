@@ -243,11 +243,19 @@
     "maximum": 10,
     "hint": "防止无限刷满属性卡，保留跑团仪式感。"
   },
+  "max_archived_characters": {
+    "description": "每群归档角色卡自动保留上限",
+    "type": "int",
+    "default": 30,
+    "minimum": 0,
+    "maximum": 200,
+    "hint": "超过该数量时自动优先清理最早的未参团归档废卡（保留历史战报关联角色与阵亡留念卡，并同步回收废卡立绘文件）；设为 0 表示关闭自动清理。"
+  },
   "restrict_sensitive_commands": {
     "description": "高风险团控防误触权限保护",
     "type": "bool",
     "default": true,
-    "hint": "开启后，/trpg 回溯、/trpg 暂停、/trpg 选团 取消 仅允许管理员执行，/trpg 立即行动 仅允许管理员、在队队友或本回合已发言群友触发，防止大群路人误触打断跑团节奏。"
+    "hint": "开启后，/trpg 回溯、/trpg 暂停、/trpg 选团 取消、/trpg 档案 清理/删除 仅允许管理员执行，/trpg 立即行动 仅允许管理员、在队队友或本回合已发言群友触发，防止大群路人误触打断跑团节奏。"
   },
   "admin_users": {
     "description": "插件额外管理员用户 ID 列表",

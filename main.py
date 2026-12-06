@@ -41,7 +41,7 @@ from .render.image_gen import (
     "astrbot_plugin_whisper_trpg",
     "zym27187",
     "以 Bot 为第一视角主角、DM LLM 主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
-    "0.3.1",
+    "0.3.2",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
@@ -149,6 +149,14 @@ class WhisperTrpgPlugin(Star):
                 2, int(config.get("recent_turns_window", 6) or 6)
             ),
             max_reroll_count=max(0, int(config.get("max_reroll_count", 3) or 3)),
+            max_archived_characters=max(
+                0,
+                int(
+                    30
+                    if config.get("max_archived_characters") is None
+                    else config.get("max_archived_characters")
+                ),
+            ),
             restrict_sensitive_commands=bool(
                 config.get("restrict_sensitive_commands", True)
             ),
@@ -639,7 +647,11 @@ class WhisperTrpgPlugin(Star):
             return await self.orchestrator.force_end_combat(umo)
 
         if sub in ("档案", "归档", "历史卡", "档案馆", "archive"):
-            return await self.orchestrator.get_archive_payload(umo, query=rest)
+            return await self.orchestrator.get_archive_payload(
+                umo,
+                query=rest,
+                is_admin=self._is_manager(event),
+            )
 
         if sub in ("历届战报", "历史战报"):
             return await self.orchestrator.generate_report_payload(umo, query="列表")

@@ -549,6 +549,201 @@ class TrpgStorage:
             )
         await self.conn.commit()
 
+    async def _is_character_referenced(self, char_id: int) -> bool:
+        """判断指定角色卡是否被任何跑团会话或小队参战记录引用。"""
+        cursor = await self.conn.execute(
+            """
+            SELECT 1 FROM campaigns WHERE character_id = ?
+            UNION ALL
+            SELECT 1 FROM party_members WHERE character_id = ?
+            LIMIT 1
+            """,
+            (char_id, char_id),
+        )
+        return (await cursor.fetchone()) is not None
+
+    async def list_referenced_character_ids(self, group_umo: str) -> set[int]:
+        """返回本群所有已被跑团记录或参战队列引用的角色卡 ID 集合。"""
+        cursor = await self.conn.execute(
+            """
+            SELECT DISTINCT character_id FROM campaigns WHERE group_umo = ?
+            UNION
+            SELECT DISTINCT character_id FROM party_members WHERE group_umo = ?
+            """,
+            (group_umo, group_umo),
+        )
+        rows = await cursor.fetchall()
+        return {int(r["character_id"]) for r in rows if r["character_id"] is not None}
+
+    async def count_archived_characters(self, group_umo: str) -> tuple[int, int]:
+        """统计本群历史归档/阵亡角色总数，以及其中可安全清理的未参团归档废卡数。"""
+        cur_total = await self.conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM characters
+            WHERE group_umo = ? AND status IN (?, ?)
+            """,
+            (group_umo, CharacterStatus.ARCHIVED.value, CharacterStatus.DEAD.value),
+        )
+        row_total = await cur_total.fetchone()
+        total = int(row_total["cnt"]) if row_total is not None else 0
+
+        cur_clean = await self.conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM characters c
+            WHERE c.group_umo = ? AND c.status = ?
+              AND NOT EXISTS (SELECT 1 FROM campaigns camp WHERE camp.character_id = c.id)
+              AND NOT EXISTS (SELECT 1 FROM party_members pm WHERE pm.character_id = c.id)
+            """,
+            (group_umo, CharacterStatus.ARCHIVED.value),
+        )
+        row_clean = await cur_clean.fetchone()
+        cleanable = int(row_clean["cnt"]) if row_clean is not None else 0
+        return total, cleanable
+
+    async def delete_unreferenced_characters_by_status(
+        self,
+        group_umo: str,
+        status: CharacterStatus,
+        *,
+        role_type: CharacterRole | None = CharacterRole.PROTAGONIST,
+        owner_user_id: str | None = None,
+    ) -> list[CharacterSheet]:
+        """安全删除群聊下未被任何跑团/小队引用的指定状态角色卡（被引用者自动降级归档）。"""
+        clauses = ["group_umo = ?", "status = ?"]
+        params: list[Any] = [group_umo, status.value]
+        if role_type is not None:
+            clauses.append("role_type = ?")
+            params.append(role_type.value)
+        if owner_user_id is not None:
+            clauses.append("owner_user_id = ?")
+            params.append(owner_user_id)
+
+        cursor = await self.conn.execute(
+            f"SELECT id, sheet_json FROM characters WHERE {' AND '.join(clauses)}",
+            tuple(params),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return []
+
+        deleted: list[CharacterSheet] = []
+        now = utc_now_iso()
+        for row in rows:
+            cid = int(row["id"])
+            data = json.loads(row["sheet_json"])
+            data["id"] = cid
+            if await self._is_character_referenced(cid):
+                data["status"] = CharacterStatus.ARCHIVED.value
+                data["updated_at"] = now
+                await self.conn.execute(
+                    "UPDATE characters SET status = ?, sheet_json = ?, updated_at = ? WHERE id = ?",
+                    (
+                        CharacterStatus.ARCHIVED.value,
+                        json.dumps(data, ensure_ascii=False),
+                        now,
+                        cid,
+                    ),
+                )
+            else:
+                await self.conn.execute("DELETE FROM characters WHERE id = ?", (cid,))
+                deleted.append(CharacterSheet.from_dict(data))
+        await self.conn.commit()
+        return deleted
+
+    async def prune_archived_characters(
+        self,
+        group_umo: str | None = None,
+        *,
+        keep_recent: int = 0,
+        total_limit: int | None = None,
+    ) -> list[CharacterSheet]:
+        """安全清理未参团的历史归档废卡（保护已参团战报关联角色与阵亡留念卡）。
+
+        Args:
+            group_umo: 指定群聊；为 None 时扫描全库所有存在归档记录的群聊。
+            keep_recent: 手动清理模式（total_limit 为 None）下保留的最新未参团废卡张数。
+            total_limit: 自动上限修剪模式下每群允许保留的归档/阵亡角色上限；<=0 表示不修剪。
+
+        Returns:
+            已被物理删除的角色卡列表（供调用方同步回收立绘/参考图文件）。
+        """
+        if total_limit is not None and total_limit <= 0:
+            return []
+
+        if group_umo is None:
+            cur_groups = await self.conn.execute(
+                "SELECT DISTINCT group_umo FROM characters WHERE status = ?",
+                (CharacterStatus.ARCHIVED.value,),
+            )
+            groups = [str(r["group_umo"]) for r in await cur_groups.fetchall()]
+        else:
+            groups = [group_umo]
+
+        deleted: list[CharacterSheet] = []
+        for g_umo in groups:
+            cur_clean = await self.conn.execute(
+                """
+                SELECT c.id, c.sheet_json FROM characters c
+                WHERE c.group_umo = ? AND c.status = ?
+                  AND NOT EXISTS (SELECT 1 FROM campaigns camp WHERE camp.character_id = c.id)
+                  AND NOT EXISTS (SELECT 1 FROM party_members pm WHERE pm.character_id = c.id)
+                ORDER BY c.id DESC
+                """,
+                (g_umo, CharacterStatus.ARCHIVED.value),
+            )
+            cleanable_rows = list(await cur_clean.fetchall())
+            if not cleanable_rows:
+                continue
+
+            if total_limit is not None:
+                total_cnt, _ = await self.count_archived_characters(g_umo)
+                excess = total_cnt - total_limit
+                if excess <= 0:
+                    continue
+                # 从最早的未参团废卡开始清理，保留较新的记录
+                targets = cleanable_rows[-excess:]
+            else:
+                keep = max(0, keep_recent)
+                targets = cleanable_rows[keep:]
+
+            for row in targets:
+                cid = int(row["id"])
+                data = json.loads(row["sheet_json"])
+                data["id"] = cid
+                await self.conn.execute("DELETE FROM characters WHERE id = ?", (cid,))
+                deleted.append(CharacterSheet.from_dict(data))
+
+        if deleted:
+            await self.conn.commit()
+        return deleted
+
+    async def delete_archived_character_by_id(
+        self, group_umo: str, char_id: int
+    ) -> tuple[CharacterSheet | None, str]:
+        """按 ID 物理删除本群单张未参团的历史归档角色卡。
+
+        Returns:
+            (character, reason): reason 为 "deleted" / "referenced" / "not_found"。
+        """
+        cursor = await self.conn.execute(
+            """
+            SELECT id, sheet_json FROM characters
+            WHERE id = ? AND group_umo = ? AND status IN (?, ?)
+            """,
+            (char_id, group_umo, CharacterStatus.ARCHIVED.value, CharacterStatus.DEAD.value),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None, "not_found"
+        data = json.loads(row["sheet_json"])
+        data["id"] = int(row["id"])
+        char = CharacterSheet.from_dict(data)
+        if await self._is_character_referenced(char_id):
+            return char, "referenced"
+        await self.conn.execute("DELETE FROM characters WHERE id = ?", (char_id,))
+        await self.conn.commit()
+        return char, "deleted"
+
     # ------------------------------------------------------------------
     # 跑团会话管理
     # ------------------------------------------------------------------

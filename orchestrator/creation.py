@@ -246,12 +246,38 @@ class CreationMixin:
             explicit_rule = parse_rule_system(tokens.pop(0))
         return " ".join(tokens).strip(), explicit_rule, force_mutator
 
+    async def auto_prune_archived_characters(
+        self, group_umo: str | None = None
+    ) -> tuple[int, int]:
+        """按配置上限自动修剪超额的未参团归档废卡并同步回收关联图片文件。"""
+        limit = int(getattr(self._config, "max_archived_characters", 30) or 0)
+        if limit <= 0:
+            return 0, 0
+        pruned = await self._storage.prune_archived_characters(
+            group_umo,
+            total_limit=limit,
+        )
+        removed_files = self._remove_character_media_files(pruned)
+        return len(pruned), removed_files
+
+    async def _discard_unreferenced_drafts(self, group_umo: str) -> int:
+        """清理群内未确认的草稿角色卡及其关联图片，避免重投/换团草稿污染档案馆。"""
+        removed = await self._storage.delete_unreferenced_characters_by_status(
+            group_umo,
+            CharacterStatus.DRAFT,
+            role_type=None,
+        )
+        self._remove_character_media_files(removed)
+        return len(removed)
+
     async def _archive_session_characters(self, group_umo: str) -> int:
-        """按【一团一卡】归档当前群内全部活跃/草稿角色卡并清理待集结队列与筹备记录。"""
+        """按【一团一卡】归档当前群内全部已确认活跃角色卡、清理未确认草稿并清空待集结队列与筹备记录。"""
+        await self._discard_unreferenced_drafts(group_umo)
         archived_count = await self._storage.archive_all_active_characters(group_umo)
         await self._storage.clear_waiting_party(group_umo)
         await self._storage.delete_preparation(group_umo)
         self._wizards.pop(group_umo, None)
+        await self.auto_prune_archived_characters(group_umo)
         return archived_count
 
     async def select_scenario(self, group_umo: str, topic: str = "") -> ReplyPayload:
@@ -331,11 +357,20 @@ class CreationMixin:
             )
             reset_note = ""
             if switched or existing_prep is None:
+                discarded_drafts = await self._discard_unreferenced_drafts(group_umo)
                 archived = await self._storage.archive_all_active_characters(group_umo)
                 await self._storage.clear_waiting_party(group_umo)
                 self._wizards.pop(group_umo, None)
-                if archived > 0:
+                await self.auto_prune_archived_characters(group_umo)
+                if archived > 0 and discarded_drafts > 0:
+                    reset_note = (
+                        f"\n🧹 已按【一团一卡】自动归档先前的 {archived} 张筹备/旧角色卡、"
+                        f"清理 {discarded_drafts} 张未确认草稿并清空待集结队列，请为新模组重新车卡。"
+                    )
+                elif archived > 0:
                     reset_note = f"\n🧹 已按【一团一卡】自动归档先前的 {archived} 张筹备/旧角色卡并清空待集结队列，请为新模组重新车卡。"
+                elif discarded_drafts > 0:
+                    reset_note = f"\n🧹 已清理先前的 {discarded_drafts} 张未确认草稿卡并清空待集结队列，请为新模组重新车卡。"
 
             await self._storage.save_preparation(prep)
             past_runs = await self._storage.count_campaigns_by_title(group_umo, prep.title)
@@ -440,7 +475,7 @@ class CreationMixin:
                         "保留当前草稿卡！发送 `/trpg 车卡 确认` 锁定主角，或使用 `/trpg 车卡 定制 <描述>`。"
                     )
                     return self._build_card_payload(header, existing_draft, img)
-                await self._storage.archive_characters_by_status(group_umo, CharacterStatus.DRAFT)
+                await self._discard_unreferenced_drafts(group_umo)
 
             sheet = generate_random_character(
                 group_umo=group_umo,
@@ -529,7 +564,7 @@ class CreationMixin:
                 logger.warning("定制车卡 LLM 调用失败（%s），回退至随机规则底稿", llm_error)
                 raw_data = {}
 
-            await self._storage.archive_characters_by_status(group_umo, CharacterStatus.DRAFT)
+            await self._discard_unreferenced_drafts(group_umo)
             sheet = sanitize_custom_character(
                 group_umo=group_umo,
                 rule_system=rule_system,
@@ -677,7 +712,7 @@ class CreationMixin:
                 prep, err_payload = await self._require_preparation_for_protagonist(group_umo)
                 if err_payload is not None or prep is None:
                     return err_payload or ReplyPayload(text="⚠️ 请先 `/trpg 选团 <模组名或主题>`。")
-                await self._storage.archive_characters_by_status(group_umo, CharacterStatus.DRAFT)
+                await self._discard_unreferenced_drafts(group_umo)
                 sheet = generate_random_character(
                     group_umo=group_umo,
                     rule_system=prep.rule_system,
@@ -751,6 +786,7 @@ class CreationMixin:
             await self._storage.archive_characters_by_status(group_umo, CharacterStatus.ACTIVE)
             draft.status = CharacterStatus.ACTIVE
             await self._storage.save_character(draft)
+            await self.auto_prune_archived_characters(group_umo)
             img = self._render_card_if_enabled(draft)
             portrait_queued = False
             if not draft.portrait_path:

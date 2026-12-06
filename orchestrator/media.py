@@ -470,3 +470,44 @@ class MediaMixin:
             removed += _prune(render_dir, "card_*.png", max_cards)
         removed += _prune(self._media_dir / "cg", "cg_*.png", max_cgs)
         return removed
+
+    def _remove_character_media_files(self, characters: list[CharacterSheet]) -> int:
+        """同步清理已物理删除角色卡对应的立绘、参考图与渲染图文件（仅限插件媒体/渲染目录）。"""
+        if not characters:
+            return 0
+        removed = 0
+        media_root = self._media_dir.resolve()
+        render_dir = getattr(self._renderer, "_output_dir", None)
+        render_root = render_dir.resolve() if isinstance(render_dir, Path) else None
+
+        def _safe_unlink(path: Path, allowed_root: Path) -> bool:
+            try:
+                resolved = path.resolve()
+                resolved.relative_to(allowed_root)
+                if resolved.is_file():
+                    resolved.unlink()
+                    return True
+            except (OSError, ValueError):
+                return False
+            return False
+
+        for ch in characters:
+            candidates: list[tuple[Path, Path]] = []
+            if ch.portrait_path:
+                candidates.append((Path(ch.portrait_path), media_root))
+            if ch.id is not None:
+                cid = int(ch.id)
+                candidates.append((self._media_dir / "portraits" / f"portrait_{cid}.png", media_root))
+                candidates.append((self._media_dir / "refs" / f"ref_char_{cid}.png", media_root))
+                if render_root is not None and isinstance(render_dir, Path) and render_dir.is_dir():
+                    for card_file in render_dir.glob(f"card_{cid}_*.png"):
+                        candidates.append((card_file, render_root))
+            seen: set[str] = set()
+            for target_path, root in candidates:
+                key = str(target_path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if _safe_unlink(target_path, root):
+                    removed += 1
+        return removed

@@ -1151,3 +1151,126 @@ async def test_sensitive_command_permission_guards(tmp_path: Path) -> None:
         assert camp is not None and camp.turn_count == 1
     finally:
         await orchestrator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_archived_character_cleanup_and_auto_prune(tmp_path: Path) -> None:
+    """验证草稿不污染归档、自动上限修剪、手动清理/单张删除以及历史战报关联卡外键保护。"""
+    storage = TrpgStorage(tmp_path / "archive_cleanup.db")
+    media_dir = tmp_path / "media"
+    renders_dir = tmp_path / "renders"
+    backend = FakeLlmBackend(["结团精彩战报。", "重温测试团精彩战报。"])
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=renders_dir),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+            max_reroll_count=5,
+            max_archived_characters=3,
+            restrict_sensitive_commands=True,
+        ),
+        media_dir=media_dir,
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:88999"
+    try:
+        await orch.bind_group(umo, "admin")
+
+        # 1. 重投草稿与草稿期换模组均直接清理未确认草稿，不污染历代档案馆
+        await orch.select_scenario(umo, "星夜庭")
+        await orch.create_random_character(umo)
+        draft1 = await storage.get_latest_character(umo, CharacterStatus.DRAFT)
+        assert draft1 is not None and draft1.id is not None
+        p_draft1 = media_dir / "portraits" / f"portrait_{draft1.id}.png"
+        p_draft1.parent.mkdir(parents=True, exist_ok=True)
+        p_draft1.write_bytes(b"fake-png-draft1")
+        draft1.portrait_path = str(p_draft1)
+        await storage.save_character(draft1)
+
+        await orch.create_random_character(umo)
+        assert not p_draft1.exists()
+        assert await storage.get_character_by_id(int(draft1.id)) is None
+        assert await storage.count_archived_characters(umo) == (0, 0)
+
+        sw_draft = await orch.select_scenario(umo, "午夜钟楼")
+        assert "清理先前的 1 张未确认草稿卡" in sw_draft.text
+        assert await storage.count_archived_characters(umo) == (0, 0)
+
+        # 2. 跑完一局正式团：该主角卡被 campaigns 引用，属于受战报保护的参团归档卡
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        played_char = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+        assert played_char is not None and played_char.id is not None
+        await orch.start_campaign(umo)
+        await orch.end_campaign(umo)
+        assert await storage.count_archived_characters(umo) == (1, 0)
+
+        # 3. 连续 4 次「确认筹备卡 -> 换模组归档」制造未参团废卡，触发 max_archived_characters=3 自动修剪
+        unplayed_ids: list[int] = []
+        for idx, mod in enumerate(("星夜庭", "午夜钟楼", "沉没礼拜堂", "星夜庭")):
+            await orch.select_scenario(umo, mod)
+            await orch.create_random_character(umo)
+            await orch.confirm_character(umo)
+            cur = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+            assert cur is not None and cur.id is not None
+            p_cur = media_dir / "portraits" / f"portrait_{cur.id}.png"
+            p_cur.write_bytes(f"fake-png-{idx}".encode())
+            cur.portrait_path = str(p_cur)
+            await storage.save_character(cur)
+            unplayed_ids.append(int(cur.id))
+        # 最后再切一次模组将第 4 张筹备卡也归档
+        await orch.select_scenario(umo, "沉没礼拜堂")
+
+        # 总归档数应稳定在上限 3（1 张参团受保护卡 + 2 张最新未参团废卡），最早 2 张废卡及其立绘已自动清理
+        total_cnt, cleanable_cnt = await storage.count_archived_characters(umo)
+        assert (total_cnt, cleanable_cnt) == (3, 2)
+        assert await storage.get_character_by_id(int(played_char.id)) is not None
+        assert await storage.get_character_by_id(unplayed_ids[0]) is None
+        assert await storage.get_character_by_id(unplayed_ids[1]) is None
+        assert not (media_dir / "portraits" / f"portrait_{unplayed_ids[0]}.png").exists()
+        assert not (media_dir / "portraits" / f"portrait_{unplayed_ids[1]}.png").exists()
+        assert await storage.get_character_by_id(unplayed_ids[2]) is not None
+        assert await storage.get_character_by_id(unplayed_ids[3]) is not None
+
+        # 4. `/trpg 档案` 展示未参团废卡计数与来源标签
+        list_res = await orch.get_archive_payload(umo)
+        assert "共 3 张｜未参团废卡 2 张" in list_res.text
+        assert "📖参团归档" in list_res.text
+        assert "📝未参团" in list_res.text
+
+        # 5. 非管理员尝试清理/删除应被权限拦截
+        denied_clean = await orch.get_archive_payload(umo, "清理", is_admin=False)
+        assert "仅管理员可执行" in denied_clean.text
+        denied_del = await orch.get_archive_payload(umo, "删除 1", is_admin=False)
+        assert "仅管理员可执行" in denied_del.text
+
+        # 6. 管理员尝试删除关联历史战报的参团卡（列表中第 3 张）应被安全保护
+        prot_res = await orch.get_archive_payload(umo, "删除 3", is_admin=True)
+        assert "关联了本群的历史跑团/战报记录" in prot_res.text
+        assert await storage.get_character_by_id(int(played_char.id)) is not None
+
+        # 7. 管理员 `/trpg 档案 清理 1` 保留最近 1 张未参团废卡，删除更早的那张并回收立绘
+        keep1_res = await orch.get_archive_payload(umo, "清理 1", is_admin=True)
+        assert "已清理 1 张未参团的历史归档废卡" in keep1_res.text
+        assert not (media_dir / "portraits" / f"portrait_{unplayed_ids[2]}.png").exists()
+        assert await storage.count_archived_characters(umo) == (2, 1)
+
+        # 8. 管理员 `/trpg 档案 删除 1` 精准删除最后 1 张未参团废卡
+        del1_res = await orch.get_archive_payload(umo, "删除 1", is_admin=True)
+        assert "已删除未参团历史归档卡" in del1_res.text
+        assert not (media_dir / "portraits" / f"portrait_{unplayed_ids[3]}.png").exists()
+        assert await storage.count_archived_characters(umo) == (1, 0)
+
+        # 9. 无可清理废卡时再发 `/trpg 档案 清理` 给出清晰保护说明，且战报依然完好可用
+        empty_clean = await orch.get_archive_payload(umo, "清理", is_admin=True)
+        assert "没有可清理的未参团归档废卡" in empty_clean.text
+        rep_res = await orch.generate_report_payload(umo)
+        assert "测试团精彩战报" in rep_res.text
+    finally:
+        await orch.shutdown()

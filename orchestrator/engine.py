@@ -197,6 +197,13 @@ class TrpgOrchestrator(
         pruned = self.cleanup_stale_media()
         if pruned > 0:
             logger.info("启动清理：已回收 %d 张陈旧卡面/CG 缓存图片", pruned)
+        pruned_chars, pruned_files = await self.auto_prune_archived_characters()
+        if pruned_chars > 0:
+            logger.info(
+                "启动清理：已按上限自动清理 %d 张超额未参团归档角色卡（同步回收 %d 个关联图片文件）",
+                pruned_chars,
+                pruned_files,
+            )
 
     async def shutdown(self) -> None:
         """插件卸载时安全取消所有倒计时、在跑回合结算与后台生图任务，待退出后再关闭数据库。"""

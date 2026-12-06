@@ -64,6 +64,7 @@ class OrchestratorConfig:
     summary_interval_turns: int = 5
     recent_turns_window: int = 6
     max_reroll_count: int = 3
+    max_archived_characters: int = 30
     restrict_sensitive_commands: bool = True
 
 

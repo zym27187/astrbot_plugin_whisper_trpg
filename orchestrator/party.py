@@ -180,6 +180,7 @@ class PartyMixin:
                     member.character_id = int(sheet.id or 0)
                     member.owner_name = sheet.owner_name
                     await self._storage.save_party_member(member)
+            await self.auto_prune_archived_characters(group_umo)
 
             img = self._render_card_if_enabled(sheet)
             by_prefix = (
@@ -275,6 +276,7 @@ class PartyMixin:
                     member.character_id = int(sheet.id or 0)
                     member.owner_name = sheet.owner_name
                     await self._storage.save_party_member(member)
+            await self.auto_prune_archived_characters(group_umo)
 
             img = self._render_card_if_enabled(sheet)
             by_prefix = (
