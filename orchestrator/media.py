@@ -45,6 +45,9 @@ class MediaMixin:
         )
 
     def _spawn_bg_image_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        if self._closing:
+            coro.close()
+            return
         task: asyncio.Task[None] = asyncio.create_task(coro)
         self._bg_image_tasks.add(task)
         task.add_done_callback(self._bg_image_tasks.discard)
@@ -117,6 +120,8 @@ class MediaMixin:
                     prompt=prompt,
                     reference_paths=ref_list,
                 )
+                if self._closing or not self._storage.is_initialized:
+                    return
                 if not raw_bytes:
                     if notify_on_fail:
                         await self._messenger.send(
@@ -222,6 +227,8 @@ class MediaMixin:
                     prompt=prompt,
                     reference_paths=ref_paths or None,
                 )
+                if self._closing or not self._storage.is_initialized:
+                    return
                 if not raw_bytes:
                     if notify_on_fail:
                         await self._messenger.send(

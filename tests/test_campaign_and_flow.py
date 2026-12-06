@@ -1404,3 +1404,126 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
         await orch.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_shutdown_cancels_inflight_timer_resolve_without_storage_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """验证热重载/卸载打断正在等 LLM 的倒计时结算任务时，不出现 TrpgStorage 未初始化报错也不发群聊误报。"""
+    db_path = tmp_path / "shutdown_race.db"
+    storage = TrpgStorage(db_path)
+    entered_resolve_llm = asyncio.Event()
+    never_finish = asyncio.Event()
+
+    class BlockingTurnBackend(FakeLlmBackend):
+        def __init__(self, responses: list[str]) -> None:
+            super().__init__(responses)
+            self.block_next = False
+
+        async def complete(
+            self,
+            *,
+            role: str,
+            umo: str,
+            system_prompt: str,
+            user_prompt: str,
+        ) -> str:
+            if self.block_next:
+                entered_resolve_llm.set()
+                await never_finish.wait()
+            return await super().complete(
+                role=role,
+                umo=umo,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
+
+    backend = BlockingTurnBackend(
+        [
+            # 开场序幕
+            json.dumps(
+                {
+                    "narration": "暴雨倾盆，你立于钟楼石阶前。",
+                    "scene_title": "雨夜石阶",
+                    "scene_location": "钟楼正门",
+                    "state_patch": {},
+                },
+                ensure_ascii=False,
+            ),
+            # 序幕后 POV 预设
+            json.dumps(
+                {
+                    "reaction": "门缝里透出冷光。",
+                    "proposed_actions": ["推门进去", "敲门试探", "绕到后窗"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    messenger = FakeMessenger()
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
+            whisper_collect_seconds=1,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    orch._config.whisper_collect_seconds = 0  # type: ignore[assignment]
+    umo = "aiocqhttp:GroupMessage:99001"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.start_campaign(umo)
+        sent_before = len(messenger.sent)
+        backend.block_next = True
+
+        # 触发低语倒计时并在其进入 resolve_turn 等待 LLM 时执行热重载 shutdown
+        await orch.submit_whisper(umo, "u1", "张三", "推门进去")
+        await asyncio.wait_for(entered_resolve_llm.wait(), timeout=3.0)
+
+        # 复现事故现场：_timer_worker 已被 _cancel_all_timers 从 _collect_tasks pop，但受 _active_resolve_tasks 追踪
+        assert umo not in orch._collect_tasks
+        assert len(orch._active_resolve_tasks) == 1
+
+        with caplog.at_level("ERROR"):
+            await orch.shutdown()
+            await asyncio.sleep(0.05)
+
+        assert not storage.is_initialized
+        assert len(orch._active_resolve_tasks) == 0
+        assert len(messenger.sent) == sent_before
+        assert not any("TrpgStorage 尚未初始化" in rec.getMessage() for rec in caplog.records)
+        assert not any("低语倒计时结算任务异常" in rec.getMessage() for rec in caplog.records)
+    finally:
+        if storage.is_initialized:
+            await orch.shutdown()
+
+    # 模拟热重载后的新实例启动：能自动把中断在 resolving 的团自愈回 waiting_whispers
+    new_storage = TrpgStorage(db_path)
+    new_orch = TrpgOrchestrator(
+        storage=new_storage,
+        llm_service=TrpgLlmService(FakeLlmBackend([])),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(enable_card_image=False),
+    )
+    await new_orch.initialize()
+    try:
+        assert len(new_orch.recovered_campaigns) == 1
+        camp = await new_storage.get_active_campaign(umo)
+        assert camp is not None and camp.phase == CampaignPhase.WAITING_WHISPERS
+    finally:
+        await new_orch.shutdown()
+
+
+

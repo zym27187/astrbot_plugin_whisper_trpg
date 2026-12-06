@@ -193,6 +193,11 @@ class TrpgStorage:
             self._conn = None
 
     @property
+    def is_initialized(self) -> bool:
+        """返回当前数据库连接是否处于已初始化且未关闭状态。"""
+        return self._conn is not None
+
+    @property
     def conn(self) -> aiosqlite.Connection:
         """返回活跃数据库连接，未初始化时抛出 RuntimeError。"""
         if self._conn is None:

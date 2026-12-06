@@ -262,11 +262,15 @@ class TurnMixin:
 
     def _start_collect_timer(self, group_umo: str) -> None:
         self._cancel_collect_task(group_umo)
+        if self._closing:
+            return
 
         async def _timer_worker() -> None:
             try:
                 await asyncio.sleep(self._config.whisper_collect_seconds)
                 self._collect_deadlines.pop(group_umo, None)
+                if self._closing:
+                    return
                 await self.resolve_turn(group_umo)
             except asyncio.CancelledError:
                 return
@@ -328,7 +332,21 @@ class TurnMixin:
 
     async def resolve_turn(self, group_umo: str, *, autonomous: bool = False) -> None:
         """执行完整回合结算（POV 整合或自主抉择 -> DM 裁定 -> 真随机检定 -> DM 演绎 -> 生成下轮预设 -> 定时推进）。"""
+        if self._closing or not self._storage.is_initialized:
+            return
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_resolve_tasks.add(current_task)
+        try:
+            await self._resolve_turn_inner(group_umo, autonomous=autonomous)
+        finally:
+            if current_task is not None:
+                self._active_resolve_tasks.discard(current_task)
+
+    async def _resolve_turn_inner(self, group_umo: str, *, autonomous: bool = False) -> None:
         async with self._get_lock(group_umo):
+            if self._closing or not self._storage.is_initialized:
+                return
             campaign = await self._storage.get_active_campaign(group_umo)
             if campaign is None:
                 return
@@ -874,6 +892,10 @@ class TurnMixin:
                 if combat_ended_notice:
                     changes.append(combat_ended_notice)
 
+                # 若插件在 LLM 等待期间已触发卸载/热重载，直接静默中止，避免写入已关闭的数据库
+                if self._closing or not self._storage.is_initialized:
+                    return
+
                 # 落地本回合的剧情合流转正与体面离队
                 joined_names: list[str] = []
                 for m in pending_join_members:
@@ -1114,10 +1136,17 @@ class TurnMixin:
 
             except Exception as exc:
                 err_desc = format_llm_error(exc)
+                if self._closing or not self._storage.is_initialized:
+                    logger.info("插件正在关闭，已中止未完成的回合结算（%s）", err_desc)
+                    return
                 logger.exception("跑团回合结算发生异常，自动恢复等待态: %s", err_desc)
                 # 恢复等待低语状态；若非自动推进则保留未消费低语，避免状态机锁死
                 campaign.phase = CampaignPhase.WAITING_WHISPERS
-                await self._storage.save_campaign(campaign)
+                try:
+                    await self._storage.save_campaign(campaign)
+                except Exception as save_exc:
+                    logger.warning("回合异常回滚保存团状态失败: %s", save_exc)
+                    return
                 if not autonomous:
                     self._pending_whispers[group_umo] = {w.user_id: w for w in whispers}
                 hint = (

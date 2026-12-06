@@ -82,6 +82,8 @@ class TrpgOrchestrator(
         self._idle_tasks: dict[str, asyncio.Task[None]] = {}
         self._idle_deadlines: dict[str, float] = {}
         self._bg_image_tasks: set[asyncio.Task[None]] = set()
+        self._active_resolve_tasks: set[asyncio.Task[Any]] = set()
+        self._closing: bool = False
         self._consecutive_auto_turns: dict[str, int] = {}
         self._wizards: dict[str, CreationWizardState] = {}
         self._progress_brief_cache: dict[str, tuple[tuple[Any, ...], str]] = {}
@@ -132,6 +134,8 @@ class TrpgOrchestrator(
     def _maybe_schedule_idle_advance(self, group_umo: str) -> bool:
         """若启用了无人干预自动推进且未触达熔断上限，则启动超时自动决策计时器。"""
         self._cancel_idle_task(group_umo)
+        if self._closing:
+            return False
         if self._config.idle_auto_advance_seconds <= 0:
             return False
         if self._is_auto_advance_paused_by_limit(group_umo):
@@ -141,6 +145,8 @@ class TrpgOrchestrator(
             try:
                 await asyncio.sleep(self._config.idle_auto_advance_seconds)
                 self._idle_deadlines.pop(group_umo, None)
+                if self._closing:
+                    return
                 await self.resolve_turn(group_umo, autonomous=True)
             except asyncio.CancelledError:
                 return
@@ -153,6 +159,7 @@ class TrpgOrchestrator(
 
     async def initialize(self) -> None:
         """初始化存储、绑定配置默认群聊，并自动修复重启中断的活跃团状态。"""
+        self._closing = False
         await self._storage.initialize()
         if self._config.default_target_umo.strip():
             await self._storage.bind_group(
@@ -173,13 +180,44 @@ class TrpgOrchestrator(
             logger.info("启动清理：已回收 %d 张陈旧卡面/CG 缓存图片", pruned)
 
     async def shutdown(self) -> None:
-        """插件卸载时安全取消所有倒计时与后台生图任务并关闭数据库。"""
-        for umo in set(self._collect_tasks.keys()) | set(self._idle_tasks.keys()):
-            self._cancel_all_timers(umo)
+        """插件卸载时安全取消所有倒计时、在跑回合结算与后台生图任务，待退出后再关闭数据库。"""
+        self._closing = True
+        current = asyncio.current_task()
+        pending_tasks: set[asyncio.Task[Any]] = set()
+
+        for task in list(self._collect_tasks.values()):
+            if task is not current and not task.done():
+                pending_tasks.add(task)
+        for task in list(self._idle_tasks.values()):
+            if task is not current and not task.done():
+                pending_tasks.add(task)
         for task in list(self._bg_image_tasks):
-            if not task.done():
-                task.cancel()
+            if task is not current and not task.done():
+                pending_tasks.add(task)
+        for task in list(self._active_resolve_tasks):
+            if task is not current and not task.done():
+                pending_tasks.add(task)
+
+        self._collect_tasks.clear()
+        self._collect_deadlines.clear()
+        self._idle_tasks.clear()
+        self._idle_deadlines.clear()
         self._bg_image_tasks.clear()
+
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_tasks, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "插件关闭等待 %d 个后台任务退出超时，将继续关闭数据库连接",
+                    sum(1 for t in pending_tasks if not t.done()),
+                )
+
         await self._storage.close()
 
     async def bind_group(self, group_umo: str, user_id: str) -> ReplyPayload:
