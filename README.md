@@ -98,3 +98,17 @@
 - `max_consecutive_auto_turns`：连续无人干预自动推进熔断上限（默认 3 回合，设为 `0` 不限制）。
 - `whisper_capture_mode`：`strict_command`（默认仅 `/w`、`/低语`、`/行动`，不抢 `@Bot` 主聊天）、`prefix_enabled`（额外允许 `>`/`！` 前缀）或 `command_and_at`（额外允许 `@Bot`）。
 - `enable_card_image` / `card_font_path`：控制 Pillow 角色卡图片渲染与自定义中文字体路径。
+- `restrict_sensitive_commands`：高风险团控防误触保护（默认 `true`，将 `/trpg 回溯`、`/trpg 暂停`、`/trpg 选团 取消` 限制为管理员，`/trpg 立即行动` 限制为管理员/在队队友/本回合已发言群友）。
+
+## 目录架构
+
+```text
+astrbot_plugin_whisper_trpg/
+├── main.py                  # AstrBot 插件入口与指令路由
+├── core/                    # 领域模型、真随机骰子与战斗引擎、规则校验、SQLite 存储、模组仓库
+├── llm/                     # LLM 后端适配、JSON 容错提取与分领域 Prompt
+├── render/                  # Pillow 角色卡/指令速查图渲染与 GPT 异步生图
+├── orchestrator/            # 跑团编排状态机（按媒体/车卡/小队/团务/回合拆分子模块）
+├── scenarios/               # 内置 YAML 跑团模组
+└── tests/                   # 单元测试套件
+```

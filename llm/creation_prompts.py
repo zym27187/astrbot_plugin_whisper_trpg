@@ -6,13 +6,13 @@ import json
 import logging
 from typing import Any
 
-from .llm_backend import (
+from ..core.models import BotPersonaProfile, CharacterSheet, RuleSystem
+from ..core.rules import rule_system_label
+from .backend import (
     _build_rule_localization_guide,
     _format_character_snapshot,
     _format_companions_snapshot,
 )
-from .models import BotPersonaProfile, CharacterSheet, RuleSystem
-from .rules import rule_system_label
 
 try:
     from astrbot.api import logger

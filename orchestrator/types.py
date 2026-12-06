@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from .models import BotPersonaProfile, RuleSystem
+from ..core.models import BotPersonaProfile, RuleSystem
 
 
 @dataclass

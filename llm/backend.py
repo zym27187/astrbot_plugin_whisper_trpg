@@ -9,8 +9,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .dice import pick_random
-from .models import (
+from ..core.dice import pick_random
+from ..core.models import (
     CharacterSheet,
     CheckRequest,
     CombatActionSpec,

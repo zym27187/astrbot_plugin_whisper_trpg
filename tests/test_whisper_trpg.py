@@ -8,22 +8,14 @@ import json
 from pathlib import Path
 
 import pytest
-from astrbot_plugin_whisper_trpg.card_renderer import CharacterCardRenderer
-from astrbot_plugin_whisper_trpg.dice import (
+from astrbot_plugin_whisper_trpg.core.dice import (
     format_combat_panel,
     initialize_combat_state,
     perform_check,
     resolve_combat_round,
     roll_expression,
 )
-from astrbot_plugin_whisper_trpg.image_gen import evaluate_key_moment
-from astrbot_plugin_whisper_trpg.llm_client import (
-    AstrBotLlmBackend,
-    TrpgLlmService,
-    extract_json_object,
-    format_llm_error,
-)
-from astrbot_plugin_whisper_trpg.models import (
+from astrbot_plugin_whisper_trpg.core.models import (
     BotPersonaProfile,
     CampaignPhase,
     CampaignState,
@@ -36,12 +28,7 @@ from astrbot_plugin_whisper_trpg.models import (
     StatePatch,
     WorldState,
 )
-from astrbot_plugin_whisper_trpg.orchestrator import (
-    OrchestratorConfig,
-    ReplyPayload,
-    TrpgOrchestrator,
-)
-from astrbot_plugin_whisper_trpg.rules import (
+from astrbot_plugin_whisper_trpg.core.rules import (
     add_inventory_item,
     apply_state_patch,
     apply_turn_condition_effects,
@@ -50,8 +37,21 @@ from astrbot_plugin_whisper_trpg.rules import (
     parse_rule_system,
     sanitize_custom_character,
 )
-from astrbot_plugin_whisper_trpg.scenarios import ScenarioRepository
-from astrbot_plugin_whisper_trpg.storage import TrpgStorage
+from astrbot_plugin_whisper_trpg.core.scenarios import ScenarioRepository
+from astrbot_plugin_whisper_trpg.core.storage import TrpgStorage
+from astrbot_plugin_whisper_trpg.llm import (
+    AstrBotLlmBackend,
+    TrpgLlmService,
+    extract_json_object,
+    format_llm_error,
+)
+from astrbot_plugin_whisper_trpg.orchestrator import (
+    OrchestratorConfig,
+    ReplyPayload,
+    TrpgOrchestrator,
+)
+from astrbot_plugin_whisper_trpg.render.card_renderer import CharacterCardRenderer
+from astrbot_plugin_whisper_trpg.render.image_gen import evaluate_key_moment
 from PIL import Image as PilImage
 
 _PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -1568,7 +1568,7 @@ async def test_persona_localization_prompt_and_chassis_alignment(tmp_path: Path)
 
 def test_expanded_occupation_pools_and_aliases() -> None:
     """验证扩充后的三套规则职业池（D&D 13 职业 / COC 12 职业 / Freeform 8 模板）及别名均可正常建卡。"""
-    from astrbot_plugin_whisper_trpg.rules import (
+    from astrbot_plugin_whisper_trpg.core.rules import (
         _COC_OCCUPATIONS,
         _DND_CLASSES,
         _DND_RACES,
@@ -2120,7 +2120,7 @@ def test_combat_initiative_engine_kills_skip_counterattack_and_heals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证先攻顺位击杀跳过反击、濒死抢救解除状态、防御姿态及敌人血条面板。"""
-    monkeypatch.setattr("astrbot_plugin_whisper_trpg.dice.roll_die", lambda sides: min(sides, 15))
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: min(sides, 15))
     protag = generate_random_character("g_combat", RuleSystem.DND5E_LITE, name_hint="沈知遥")
     protag.hp = 0
     protag.conditions = ["濒死"]
@@ -2212,7 +2212,7 @@ async def test_orchestrator_semi_tactical_combat_flow_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """端到端测试：遇敌展开先攻血条面板 -> 多角色先攻结算清场退出战斗 -> 回溯恢复战斗快照。"""
-    monkeypatch.setattr("astrbot_plugin_whisper_trpg.dice.roll_die", lambda sides: min(sides, 15))
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: min(sides, 15))
     storage = TrpgStorage(tmp_path / "combat_flow.db")
     backend = FakeLlmBackend(
         [
@@ -2669,7 +2669,7 @@ def test_condition_mechanics_dot_hot_and_coc_madness(monkeypatch: pytest.MonkeyP
     coc_char.attributes["INT"] = 80
     coc_char.san = 60
     coc_char.san_max = 80
-    monkeypatch.setattr("astrbot_plugin_whisper_trpg.rules.roll_die", lambda _s: 20)
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.rules.roll_die", lambda _s: 20)
     changes = apply_state_patch(coc_char, WorldState(), StatePatch(san_delta=-6))
     assert coc_char.san == 54
     assert any("临时疯狂·" in c for c in coc_char.conditions)
@@ -2685,7 +2685,7 @@ async def test_inventory_stacking_mp_cost_aoe_and_rest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """验证背包计数合并/消耗、战斗 MP 与道具扣减、敌方 AOE 群攻与短休/长休防连刷。"""
-    monkeypatch.setattr("astrbot_plugin_whisper_trpg.dice.roll_die", lambda sides: min(sides, 15))
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: min(sides, 15))
 
     # 1. 背包同类自动合并与消耗
     inv = ["短剑", "治疗药水"]
@@ -2813,7 +2813,7 @@ async def test_multi_check_exploration_combat_cg_and_force_end_combat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """验证非战斗多角色并发检定、遇敌自动触发高优先级 CG 与管理员强制退战纠偏。"""
-    monkeypatch.setattr("astrbot_plugin_whisper_trpg.dice.roll_die", lambda sides: min(sides, 14))
+    monkeypatch.setattr("astrbot_plugin_whisper_trpg.core.dice.roll_die", lambda sides: min(sides, 14))
     storage = TrpgStorage(tmp_path / "multi_check.db")
     backend = FakeLlmBackend(
         [

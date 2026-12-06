@@ -15,7 +15,7 @@ from typing import Any, Protocol
 import aiohttp
 from PIL import Image as PilImage
 
-from .models import (
+from ..core.models import (
     CampaignState,
     CharacterSheet,
     CheckOutcome,

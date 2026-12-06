@@ -8,16 +8,16 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
-from .image_gen import build_portrait_prompt, build_scene_cg_prompt, save_validated_png
-from .models import (
+from ..core.models import (
     CampaignState,
     CharacterRole,
     CharacterSheet,
     CharacterStatus,
     PartyMemberStatus,
 )
-from .orchestrator_types import ForwardSegment, ReplyPayload
-from .rules import format_character_text
+from ..core.rules import format_character_text
+from ..render.image_gen import build_portrait_prompt, build_scene_cg_prompt, save_validated_png
+from .types import ForwardSegment, ReplyPayload
 
 try:
     from astrbot.api import logger

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from .llm_client import format_llm_error
-from .models import (
+from ..core.models import (
     CampaignPhase,
     CharacterRole,
     CharacterSheet,
@@ -14,8 +13,9 @@ from .models import (
     PartyMemberStatus,
     RuleSystem,
 )
-from .orchestrator_types import ReplyPayload
-from .rules import generate_random_character, rule_system_label, sanitize_custom_character
+from ..core.rules import generate_random_character, rule_system_label, sanitize_custom_character
+from ..llm import format_llm_error
+from .types import ReplyPayload
 
 try:
     from astrbot.api import logger

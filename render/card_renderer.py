@@ -8,10 +8,10 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from .dice import dnd_ability_modifier
+from ..core.dice import dnd_ability_modifier
+from ..core.models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
+from ..core.rules import rule_system_label
 from .manual_renderer import ManualRendererMixin
-from .models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
-from .rules import rule_system_label
 
 try:
     from astrbot.api import logger
@@ -156,7 +156,7 @@ class CharacterCardRenderer(ManualRendererMixin):
             candidates.append(self._custom_font_path)
 
         # 插件自带 fonts/ 目录
-        plugin_fonts = Path(__file__).resolve().parent / "fonts"
+        plugin_fonts = Path(__file__).resolve().parent.parent / "fonts"
         if plugin_fonts.is_dir():
             for ext in ("*.ttf", "*.otf", "*.ttc"):
                 candidates.extend(str(p) for p in sorted(plugin_fonts.glob(ext)))

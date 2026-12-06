@@ -11,19 +11,19 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import At, Image, Node, Nodes, Plain, Reply
 from astrbot.api.star import Context, Star, StarTools, register
 
-from .card_renderer import CharacterCardRenderer
-from .image_gen import AstrBotGptImageBackend, _download_bytes, _safe_b64decode
-from .llm_client import AstrBotLlmBackend, TrpgLlmService, format_llm_error
-from .models import BotPersonaProfile, RuleSystem
+from .core.models import BotPersonaProfile, RuleSystem
+from .core.rules import parse_rule_system
+from .core.scenarios import ScenarioRepository
+from .core.storage import TrpgStorage
+from .llm import AstrBotLlmBackend, TrpgLlmService, format_llm_error
 from .orchestrator import (
     ForwardSegment,
     OrchestratorConfig,
     ReplyPayload,
     TrpgOrchestrator,
 )
-from .rules import parse_rule_system
-from .scenarios import ScenarioRepository
-from .storage import TrpgStorage
+from .render.card_renderer import CharacterCardRenderer
+from .render.image_gen import AstrBotGptImageBackend, _download_bytes, _safe_b64decode
 
 
 def _build_forward_nodes(payload: ReplyPayload, bot_self_id: str = "") -> list[Node]:

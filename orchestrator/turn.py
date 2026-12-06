@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 
-from .dice import (
+from ..core.dice import (
     format_combat_panel,
     format_dice_broadcast,
     initialize_combat_state,
@@ -14,9 +14,7 @@ from .dice import (
     resolve_combat_round,
     sync_combat_initiative,
 )
-from .image_gen import evaluate_key_moment
-from .llm_client import format_llm_error
-from .models import (
+from ..core.models import (
     CampaignPhase,
     CampaignState,
     CharacterSheet,
@@ -29,9 +27,11 @@ from .models import (
     TurnRecord,
     WhisperMessage,
 )
-from .orchestrator_types import ForwardSegment, ReplyPayload
-from .rules import apply_state_patch, apply_turn_condition_effects
-from .storage import build_snapshot
+from ..core.rules import apply_state_patch, apply_turn_condition_effects
+from ..core.storage import build_snapshot
+from ..llm import format_llm_error
+from ..render.image_gen import evaluate_key_moment
+from .types import ForwardSegment, ReplyPayload
 
 try:
     from astrbot.api import logger

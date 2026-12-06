@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from .llm_backend import (
+from ..core.models import CharacterSheet
+from .backend import (
     SCENARIO_MUTATOR_POOL,
     AstrBotLlmBackend,
     DmAdjudicationResult,
@@ -17,9 +18,8 @@ from .llm_backend import (
     format_llm_error,
     pick_random_mutator,
 )
-from .llm_prompts_creation import CreationLlmMixin
-from .llm_prompts_play import PlayLlmMixin
-from .models import CharacterSheet
+from .creation_prompts import CreationLlmMixin
+from .play_prompts import PlayLlmMixin
 
 try:
     from astrbot.api import logger

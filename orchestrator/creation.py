@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from .llm_client import format_llm_error
-from .models import (
+from ..core.models import (
     BotPersonaProfile,
     CampaignPreparation,
     CharacterSheet,
@@ -13,13 +12,14 @@ from .models import (
     CreationWizardState,
     RuleSystem,
 )
-from .orchestrator_types import ForwardSegment, ReplyPayload
-from .rules import (
+from ..core.rules import (
     generate_random_character,
     parse_rule_system,
     rule_system_label,
     sanitize_custom_character,
 )
+from ..llm import format_llm_error
+from .types import ForwardSegment, ReplyPayload
 
 try:
     from astrbot.api import logger

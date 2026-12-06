@@ -5,8 +5,18 @@ from __future__ import annotations
 import json
 import logging
 
-from .dice import format_combat_panel, pick_random
-from .llm_backend import (
+from ..core.dice import format_combat_panel, pick_random
+from ..core.models import (
+    CampaignState,
+    CharacterSheet,
+    CheckRequest,
+    CombatActionSpec,
+    DiceResult,
+    StatePatch,
+    TurnRecord,
+    WhisperMessage,
+)
+from .backend import (
     _POV_MOOD_SEEDS,
     DmAdjudicationResult,
     DmResolutionResult,
@@ -16,16 +26,6 @@ from .llm_backend import (
     _format_companions_snapshot,
     _format_recent_turns_for_prompt,
     format_llm_error,
-)
-from .models import (
-    CampaignState,
-    CharacterSheet,
-    CheckRequest,
-    CombatActionSpec,
-    DiceResult,
-    StatePatch,
-    TurnRecord,
-    WhisperMessage,
 )
 
 try:

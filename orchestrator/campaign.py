@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import logging
 
-from .dice import format_combat_panel
-from .image_gen import evaluate_key_moment
-from .llm_client import format_llm_error, pick_random_mutator
-from .models import (
+from ..core.dice import format_combat_panel
+from ..core.models import (
     CampaignPhase,
     CampaignState,
     CharacterRole,
@@ -17,8 +15,10 @@ from .models import (
     PartyMemberStatus,
     WorldState,
 )
-from .orchestrator_types import ForwardSegment, ReplyPayload
-from .rules import apply_party_rest, rule_system_label
+from ..core.rules import apply_party_rest, rule_system_label
+from ..llm import format_llm_error, pick_random_mutator
+from ..render.image_gen import evaluate_key_moment
+from .types import ForwardSegment, ReplyPayload
 
 try:
     from astrbot.api import logger
