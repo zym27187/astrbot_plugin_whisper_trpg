@@ -194,10 +194,10 @@
     "_special": "select_persona"
   },
   "adapt_persona_to_scenario": {
-    "description": "开团时按模组世界观微调主角设定",
+    "description": "开团时按职业与模组世界观重设主角装扮与身份",
     "type": "bool",
     "default": true,
-    "hint": "开启后，开团时会保留人格核心与关键外貌特征，同时根据模组时代/题材温和微调服饰、身份切入点与背景缘由。"
+    "hint": "开启后，开团时会保留人格核心与天生体貌（发色/瞳色/气质），并按本局职业特征与模组时代气候为主角重新设计一整套专属职业服饰、配色与入场背景（避免千篇一律的原人格穿搭）。"
   },
   "enable_replay_mutator": {
     "description": "多周目启用逻辑自洽扭曲词缀（反背板）",

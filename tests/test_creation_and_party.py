@@ -154,6 +154,15 @@ async def test_astrbot_persona_binding_and_scenario_adaptation(tmp_path: Path) -
         assert "防雨风衣" in active_char.appearance
         assert "防风火柴盒" in active_char.inventory
 
+        # 校验人格提取与开团适配均要求按本局职业特征重设整套服饰，告别千篇一律黑金长袍
+        extract_prompt = backend.calls[0]["system_prompt"]
+        adapt_prompt = backend.calls[2]["system_prompt"]
+        assert "按职业特征重设整套服饰" in extract_prompt
+        assert "拒绝千篇一律黑金长袍" in extract_prompt
+        assert "代表配色" not in extract_prompt
+        assert "重新设计一整套贴合职业定位的专属服饰" in adapt_prompt
+        assert "避免千篇一律黑金长袍" in adapt_prompt
+
         # 校验 POV LLM 收到的 system_prompt 中注入了原人格提示词与微调后外貌
         pov_call = backend.calls[-1]
         assert pov_call["role"] == "pov"
