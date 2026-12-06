@@ -198,6 +198,7 @@ class CreationMixin:
                 ForwardSegment(
                     sender=f"📖 模组 {idx} · 《{sc.title}》",
                     text=(
+                        f"名称：《{sc.title}》\n"
                         f"标识：`{sc.slug}`\n"
                         f"规则：{rule_system_label(sc.rule_system)}｜推荐 {sc.min_players}~{cap} 人{tags}\n"
                         f"简介：{sc.summary}"

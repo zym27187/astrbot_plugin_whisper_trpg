@@ -1274,3 +1274,37 @@ async def test_archived_character_cleanup_and_auto_prune(tmp_path: Path) -> None
         assert "测试团精彩战报" in rep_res.text
     finally:
         await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_select_scenario_without_topic_includes_scenario_titles(
+    tmp_path: Path,
+) -> None:
+    """验证无参 `/trpg 选团` 与 `/trpg 模组` 返回的每条模组正文中均显式包含模组名称字段。"""
+    storage = TrpgStorage(tmp_path / "scenario_list.db")
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(FakeLlmBackend([])),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:88201"
+    try:
+        await orch.bind_group(umo, "admin")
+        payload = await orch.select_scenario(umo, "")
+        assert len(payload.segments) >= 2
+        for seg in payload.segments[1:]:
+            assert "名称：《" in seg.text
+            assert "标识：`" in seg.text
+        assert "名称：《直达天际》" in payload.text
+        assert "名称：《狂野逐羊》" in payload.text
+    finally:
+        await orch.shutdown()
