@@ -1,6 +1,6 @@
 name: astrbot_plugin_whisper_trpg
 display_name: Whisper 实况跑团
 desc: 以 Bot 为第一视角主角、独立 DM LLM 主持世界、指定群聊群友既可「脑内低语」指挥又可车卡入队充当随行队友 NPC 的沉浸式 TRPG 跑团插件。支持多规则车卡、人格外貌联动、Pillow 角色卡图片渲染、真随机检定与三层记忆压缩。
-version: v0.3.9
+version: v0.3.10
 author: zym27187
 repo: https://github.com/zym27187/astrbot_plugin_whisper_trpg

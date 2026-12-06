@@ -274,7 +274,7 @@ def test_builtin_scenarios_load() -> None:
     """验证内置 YAML 模组可正确加载与检索。"""
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
     items = repo.list_scenarios()
-    assert len(items) == 6
+    assert len(items) == 7
     for removed in ("midnight_belltower", "sunken_chapel", "night_train_404"):
         assert repo.find_scenario(removed) is None
 
@@ -353,6 +353,20 @@ def test_builtin_scenarios_load() -> None:
     assert "chapters_and_locations" in zombie.secret_outline
     assert len(zombie.secret_outline.get("preset_enemies", [])) >= 4
     assert repo.find_scenario("zombie_trpg_apocalypse") is not None
+
+    astra = repo.find_scenario("直达天际")
+    assert astra is not None
+    assert astra.slug == "per_aspera_ad_astra"
+    assert astra.title == "直达天际"
+    assert astra.rule_system == RuleSystem.FREEFORM
+    assert astra.min_players == 1
+    assert astra.max_players == 5
+    assert len(astra.suggested_actions) == 3
+    assert "core_truth" in astra.secret_outline
+    assert "chapters_and_locations" in astra.secret_outline
+    assert len(astra.secret_outline.get("preset_enemies", [])) >= 3
+    assert len(astra.secret_outline.get("threat_clock", [])) == 4
+    assert repo.find_scenario("per_aspera_ad_astra") is not None
 
 
 @pytest.mark.asyncio
@@ -857,6 +871,7 @@ def test_expanded_scenarios_and_character_growth(monkeypatch: pytest.MonkeyPatch
         "silent_elegy",
         "reign_of_long_night",
         "zombie_trpg_apocalypse",
+        "per_aspera_ad_astra",
     } <= set(
         scenarios.keys()
     )
