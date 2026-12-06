@@ -82,7 +82,12 @@ class TrpgLlmService(CreationLlmMixin, PlayLlmMixin):
         )
         return extract_json_object(raw_retry), raw_retry
 
-    def _build_pov_persona_prefix(self, character: CharacterSheet) -> str:
+    def _build_pov_persona_prefix(
+        self,
+        character: CharacterSheet,
+        *,
+        include_whisper_hint: bool = True,
+    ) -> str:
         """构建注入给 Bot 第一视角 LLM 的人格与本地化外貌基座提示词。"""
         parts: list[str] = []
         if character.persona_prompt.strip():
@@ -94,8 +99,16 @@ class TrpgLlmService(CreationLlmMixin, PlayLlmMixin):
                 "严禁在跑团入戏时照搬与当前世界观冲突的现代穿搭、聊天群元设定或 AI 助手指令。\n"
                 f"{character.persona_prompt.strip()[:2000]}"
             )
-        if self._bot_persona_hint:
+        if include_whisper_hint and self._bot_persona_hint:
             parts.append(f"【跑团第一视角补充基调】\n{self._bot_persona_hint}")
+        elif not include_whisper_hint:
+            if self._bot_persona_hint and "低语" not in self._bot_persona_hint:
+                parts.append(f"【跑团第一视角补充基调】\n{self._bot_persona_hint}")
+            elif not character.persona_prompt.strip():
+                parts.append(
+                    "【跑团第一视角补充基调】\n"
+                    "你是一名身处未知冒险现场的第一视角主角，性格鲜明、反应敏锐，始终立足当下局势做出判断。"
+                )
         if character.appearance.strip():
             parts.append(f"【你当前世界观本地化后的外貌与着装】{character.appearance.strip()}")
         if character.scenario_adaptation.strip():

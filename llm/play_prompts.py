@@ -54,10 +54,10 @@ class PlayLlmMixin:
             else ""
         )
         system_prompt = (
-            f"{self._build_pov_persona_prefix(character)}\n\n"
+            f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
             "DM 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
-            "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】供脑海里的群友挑选（群友也可以无视这些预设自行下令）。\n"
+            "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】作为下一步备选。\n"
             f"{party_note}"
             "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 主动释放自己或队友的职业招牌主动技[含伤害与辅助/治疗/增益/控场]）。\n"
             "严格只输出一个 JSON 对象：\n"
@@ -109,7 +109,7 @@ class PlayLlmMixin:
             "先寻找掩体聆听四周动静",
         ]
         return PovSceneProposal(
-            reaction="脑子里的声音还没动静，我先自己盘算了几个备选办法……",
+            reaction="眼前局势瞬息万变，我先迅速盘算了几个备选办法……",
             proposed_actions=fallback_actions,
         )
 
@@ -129,12 +129,13 @@ class PlayLlmMixin:
             or "（暂无预设选项，请自行决定一个合理行动）"
         )
         system_prompt = (
-            f"{self._build_pov_persona_prefix(character)}\n\n"
+            f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
-            "等待了一段时间后，你脑海里的群友低语难得一片寂静，没有人给你出主意或干预。\n"
-            "请结合你的角色卡性格、身旁随行队友的能力、当前理智/体力状态和眼前危局，**自主从你刚才列出的预设行动中选择最符合你当下心境的一项**（也可以顺手招呼身旁队友配合），果断行动推进剧情！\n"
+            "请结合你的角色卡性格、身旁随行队友的能力、当前理智/体力状态和眼前危局，"
+            "**自主从你刚才列出的预设行动中选择最符合你当下判断的一项**（也可以顺手招呼身旁队友配合），果断行动推进剧情！\n"
+            "注意：内心独白请完全聚焦眼前的场景细节、危机判断与角色自身想法，保持沉浸入戏。\n"
             "严格只输出一个 JSON 对象：\n"
-            "- monologue: 50~120字的第一人称“我”内心独白（自然吐槽脑内安静没人理你，说明为什么自己选了这个方案）\n"
+            "- monologue: 50~120字的第一人称“我”内心独白（贴合角色性格，围绕眼前局势说明为什么做出这个决定）\n"
             "- action: 1~2句清晰、可执行的具体行动宣言（可含与随行队友的协同分工，将交给 DM 进行规则裁决与检定）"
         )
         mood_seed = pick_random(_POV_MOOD_SEEDS)
@@ -161,7 +162,7 @@ class PlayLlmMixin:
 
         picked = options[0] if options else "深吸一口气，顺着眼前的线索谨慎向前探索"
         return PovDecisionResult(
-            monologue=raw[:140] if raw else "脑海里居然一点声音都没有……算了，靠人不如靠己，我先按第一个想法动手！",
+            monologue=raw[:140] if raw else "眼下容不得多想，我决定先按最稳妥的念头动手！",
             action=picked,
         )
 
@@ -178,6 +179,7 @@ class PlayLlmMixin:
         """Bot 第一视角整合脑内低语与在队群友队友的亲自行动，产出内心独白与小队最终行动宣言。"""
         companion_inputs = [w for w in whispers if w.is_companion]
         whisper_inputs = [w for w in whispers if not w.is_companion]
+        has_whispers = bool(whisper_inputs)
         comp_lines = (
             "\n".join(
                 f"- [随行队友·{w.character_name or w.user_name} ({w.user_name})]: {w.content}"
@@ -185,22 +187,34 @@ class PlayLlmMixin:
             )
             or "（本回合随行队友未亲自发声，你可以按他们的性格特长自然带动配合）"
         )
-        whisper_lines = (
-            "\n".join(f"- [{w.user_name}]: {w.content}" for w in whisper_inputs)
-            or "（本回合无额外脑内低语）"
-        )
-        system_prompt = (
-            f"{self._build_pov_persona_prefix(character)}\n\n"
-            "你现在是一场跑团里的【第一视角主角本人】。你身边可能有随行群友队友，同时脑海里还回响着未入队群友的“脑内低语”。\n"
-            "请结合你的角色卡性格、身旁队友的亲自行动/台词、当前理智/体力状态、所处危局，整合出本回合的明确行动：\n"
-            "1. 【队友本人意志不可覆盖】对【本回合在队队友的亲自行动/发言】，必须严格尊重并保留其本人声明的动作与态度，绝不可被其他群友的脑内低语篡改或覆盖；\n"
-            "2. 【托管队友自主防迫害】对本回合未亲自发声的随行队友（AI 托管），你可以基于团队配合提出合理分工请求，但严禁强行指派他们去明显送死、无意义趟雷或违背其性格的行为；若脑内低语起哄迫害挂机队友，请吐槽否决或改为稳妥配合；\n"
-            "3. 对【脑内低语】，按多数倾向、可行性与你当前精神状态综合拍板；\n"
-            "4. 如果群友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
-            "严格只输出一个 JSON 对象：\n"
-            "- monologue: 60~140字的第一人称“我”内心独白与对队友/脑内低语的互动吐槽\n"
-            "- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 DM 进行规则裁决与检定）"
-        )
+        if has_whispers:
+            whisper_lines = "\n".join(f"- [{w.user_name}]: {w.content}" for w in whisper_inputs)
+            system_prompt = (
+                f"{self._build_pov_persona_prefix(character, include_whisper_hint=True)}\n\n"
+                "你现在是一场跑团里的【第一视角主角本人】。你身边可能有随行群友队友，同时脑海里还回响着未入队群友的“脑内低语”。\n"
+                "请结合你的角色卡性格、身旁队友的亲自行动/台词、当前理智/体力状态、所处危局，整合出本回合的明确行动：\n"
+                "1. 【队友本人意志不可覆盖】对【本回合在队队友的亲自行动/发言】，必须严格尊重并保留其本人声明的动作与态度，绝不可被其他群友的脑内低语篡改或覆盖；\n"
+                "2. 【托管队友自主防迫害】对本回合未亲自发声的随行队友（AI 托管），你可以基于团队配合提出合理分工请求，但严禁强行指派他们去明显送死、无意义趟雷或违背其性格的行为；若脑内低语起哄迫害挂机队友，请吐槽否决或改为稳妥配合；\n"
+                "3. 对【脑内低语】，按多数倾向、可行性与你当前精神状态综合拍板；\n"
+                "4. 如果群友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
+                "严格只输出一个 JSON 对象：\n"
+                "- monologue: 60~140字的第一人称“我”内心独白与对队友/脑内低语的互动吐槽\n"
+                "- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 DM 进行规则裁决与检定）"
+            )
+            whisper_section = f"\n\n【本回合脑内响起的群友低语】\n{whisper_lines}"
+        else:
+            system_prompt = (
+                f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
+                "你现在是一场跑团里的【第一视角主角本人】，正与身旁的随行队友并肩行动。\n"
+                "请结合你的角色卡性格、身旁队友的亲自行动/台词、当前理智/体力状态与所处危局，整合出本回合的明确行动：\n"
+                "1. 【队友本人意志不可覆盖】对【本回合在队队友的亲自行动/发言】，必须严格尊重并保留其本人声明的动作与态度，并自然做出呼应与协同配合；\n"
+                "2. 【托管队友自主防迫害】对本回合未亲自发声的其他随行队友（AI 托管），你可以基于团队配合提出合理分工请求，但严禁强行指派他们去明显送死、无意义趟雷或违背其性格的行为；\n"
+                "3. 如果队友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
+                "严格只输出一个 JSON 对象：\n"
+                "- monologue: 60~140字的第一人称“我”内心独白与对队友行动的临场回应\n"
+                "- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 DM 进行规则裁决与检定）"
+            )
+            whisper_section = ""
         options_text = (
             "\n".join(
                 f"{idx + 1}. {opt}" for idx, opt in enumerate(campaign.world_state.suggested_actions)
@@ -215,8 +229,8 @@ class PlayLlmMixin:
             f"{campaign.world_state.current_narration}\n\n"
             f"【参考预设行动】\n{options_text}\n\n"
             f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}\n\n"
-            f"【本回合在队队友的亲自行动/发言】\n{comp_lines}\n\n"
-            f"【本回合脑内响起的群友低语】\n{whisper_lines}"
+            f"【本回合在队队友的亲自行动/发言】\n{comp_lines}"
+            f"{whisper_section}"
         )
         parsed, raw = await self._complete_json(
             role="pov",
@@ -230,8 +244,13 @@ class PlayLlmMixin:
             return PovDecisionResult(monologue=monologue, action=action)
 
         fallback_action = "；".join(f"{w.user_name}建议：{w.content}" for w in whispers[:3])
+        fallback_monologue = (
+            "脑子里的声音七嘴八舌的，我深吸一口气决定先动手试试。"
+            if has_whispers
+            else "队友已经拿定主意，我深吸一口气顺势配合推进。"
+        )
         return PovDecisionResult(
-            monologue=raw[:160] if raw else "脑子里的声音七嘴八舌的，我深吸一口气决定先动手试试。",
+            monologue=raw[:160] if raw else fallback_monologue,
             action=fallback_action[:200],
         )
 

@@ -1526,4 +1526,152 @@ async def test_shutdown_cancels_inflight_timer_resolve_without_storage_error(
         await new_orch.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_autonomous_and_companion_only_prompts_omit_no_whisper_context() -> None:
+    """验证自主抉择、场景预设及纯队友发言回合均不把“无低语/脑内寂静”带入提示词，避免 AI 反复强调。"""
+    from astrbot_plugin_whisper_trpg.core.models import (
+        CampaignState,
+        CharacterSheet,
+        WhisperMessage,
+        WorldState,
+    )
+
+    backend = FakeLlmBackend(
+        responses=[
+            # 1. 自主抉择正常响应
+            json.dumps(
+                {
+                    "monologue": "门外雪雾里的黑影明显不怀好意，我得先绕过去断他后路。",
+                    "action": "贴墙根绕到黑影侧后方横棍拦住退路并喝问来历",
+                },
+                ensure_ascii=False,
+            ),
+            # 2. 自主抉择解析失败触发兜底（含 1 次重试）
+            "",
+            "",
+            # 3. 场景预设正常响应
+            json.dumps(
+                {
+                    "reaction": "门外雪雾里那道影子靠得太近了。",
+                    "proposed_actions": ["绕后拦路喝问", "原地持棍戒备", "示意队友压阵"],
+                },
+                ensure_ascii=False,
+            ),
+            # 4. 仅随行队友亲自发言（无脑内低语）
+            json.dumps(
+                {
+                    "monologue": "伊尔薇已经架好弓了，我正好贴边包抄过去。",
+                    "action": "配合伊尔薇箭口压制，侧翼贴近拦住门外黑影",
+                },
+                ensure_ascii=False,
+            ),
+            # 5. 收到真实群友脑内低语时仍应正常带入低语上下文
+            json.dumps(
+                {
+                    "monologue": "脑子里催着先问话别急着动手，行，先稳住局面。",
+                    "action": "持棍警戒并先喝问门外黑影身份",
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    service = TrpgLlmService(backend)
+    character = CharacterSheet(
+        group_umo="g1",
+        name="小炖",
+        occupation="巡林武僧",
+        rule_system=RuleSystem.DND5E_LITE,
+        persona_name="小炖",
+        persona_prompt="直爽干练，说话利落。",
+    )
+    campaign = CampaignState(
+        group_umo="g1",
+        title="风雪驿站",
+        rule_system=RuleSystem.DND5E_LITE,
+        world_state=WorldState(
+            scene_title="驿站门厅",
+            scene_location="北境雪原",
+            time_label="深夜",
+            current_narration="门外雪雾里有一道黑影正贴着门缝窥探。",
+            suggested_actions=["贴墙绕到侧后方拦路", "敲门大声喝问", "退回屋内布防"],
+        ),
+    )
+
+    # 1. 自主抉择提示词不应包含“低语/寂静/无人干预/没人”等无低语元信息
+    await service.choose_autonomous_pov_action(
+        umo="g1",
+        character=character,
+        campaign=campaign,
+        recent_turns=[],
+    )
+    auto_call = backend.calls[0]
+    auto_combined = auto_call["system_prompt"] + "\n" + auto_call["user_prompt"]
+    for forbidden in ("低语", "寂静", "没人", "无人干预"):
+        assert forbidden not in auto_combined
+
+    # 2. 自主抉择兜底独白同样不应提及脑内无声或低语
+    fallback_res = await service.choose_autonomous_pov_action(
+        umo="g1",
+        character=character,
+        campaign=campaign,
+        recent_turns=[],
+    )
+    assert "脑海" not in fallback_res.monologue
+    assert "低语" not in fallback_res.monologue
+    assert "声音" not in fallback_res.monologue
+
+    # 3. 场景预设提示词不带入脑内低语/群友提示
+    await service.propose_pov_actions(
+        umo="g1",
+        character=character,
+        campaign=campaign,
+        scene_narration=campaign.world_state.current_narration,
+        recent_turns=[],
+    )
+    propose_call = backend.calls[3]
+    assert "低语" not in propose_call["system_prompt"]
+    assert "群友" not in propose_call["system_prompt"]
+
+    # 4. 仅随行队友发言、无脑内低语时，不带入“无额外脑内低语”占位或低语说明
+    await service.synthesize_bot_pov_action(
+        umo="g1",
+        character=character,
+        campaign=campaign,
+        whispers=[
+            WhisperMessage(
+                user_id="u2",
+                user_name="玩家A",
+                content="我搭箭瞄准门外黑影掩护你",
+                is_companion=True,
+                character_name="伊尔薇",
+            )
+        ],
+        recent_turns=[],
+    )
+    comp_only_call = backend.calls[4]
+    comp_only_combined = comp_only_call["system_prompt"] + "\n" + comp_only_call["user_prompt"]
+    assert "低语" not in comp_only_combined
+    assert "伊尔薇" in comp_only_call["user_prompt"]
+
+    # 5. 有真实群友低语时，正常附带群友低语区块与整合规范
+    await service.synthesize_bot_pov_action(
+        umo="g1",
+        character=character,
+        campaign=campaign,
+        whispers=[
+            WhisperMessage(
+                user_id="u3",
+                user_name="路人甲",
+                content="先问清楚来路，别急着动手",
+                is_companion=False,
+            )
+        ],
+        recent_turns=[],
+    )
+    with_whisper_call = backend.calls[5]
+    assert "【本回合脑内响起的群友低语】" in with_whisper_call["user_prompt"]
+    assert "先问清楚来路" in with_whisper_call["user_prompt"]
+
+
+
 
