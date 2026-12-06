@@ -874,8 +874,11 @@ class CampaignMixin:
                 changes.append(f"💚 {protag.name} 在休整中脱离濒死状态！")
 
             campaign.world_state.last_rest_turn = campaign.turn_count
-            if is_long and "休整后" not in campaign.world_state.time_label:
-                campaign.world_state.time_label = f"{campaign.world_state.time_label[:24]} · 休整后"
+            if is_long:
+                if "休整后" not in campaign.world_state.time_label:
+                    campaign.world_state.time_label = f"{campaign.world_state.time_label[:24]} · 休整后"
+                campaign.world_state.turns_since_time_change = 0
+                campaign.world_state.turns_since_threat_advance += 1
 
             await self._storage.save_character(protag)
             for comp in companions:

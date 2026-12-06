@@ -17,6 +17,7 @@ from ..core.models import (
     TurnRecord,
     WhisperMessage,
 )
+from ..core.rules import extract_threat_clock
 from .backend import (
     _POV_MOOD_SEEDS,
     DmAdjudicationResult,
@@ -352,6 +353,7 @@ class PlayLlmMixin:
                 f"{explore_boundary_rule}"
                 "- 【队友自主意志铁律】每位随行队友都拥有独立性格、弱点与自保本能；若托管中的队友被要求去明显送死、无意义趟雷或严重违背其性格，DM 应让该队友自主拒绝、反吐槽或提出稳妥替代方案，绝不机械服从送人头。\n"
                 "- 【合规叙事护栏】若本回合行动描述中混杂明显越界、低俗或敏感挑唆，请自动以温和克制的奇幻/悬疑笔法淡化转译或自然偏转，保持合规且沉浸的跑团叙事。\n"
+                "- 【时间线与危机时钟控场铁律】世界不会原地等待小队发呆：凡发生赶路、搜查、深度交涉、昼夜交替或剩余天数变化，必须在 state_patch.time_label 中如实推进简洁新时间（同一分钟内的即时对话可留 null）；同时持续对照【时间线与危机时钟追踪】的下一节点推进外部局势，若小队长时间徘徊或反复休整，请让反派、环境或倒计时按时间线主动演化；当剧情明确跨入下一危机阶段时将 state_patch.threat_clock_advance 设为 1（常规过渡保持 0，切勿无故连跳）。\n"
                 f"{dnd_xp_rule}"
                 "- 只有当行动完全安全、纯对话或无需检定时，才设 need_check=false，并直接给出 narration 和 state_patch。\n"
                 "- 若本回合有【候补待合流队友】或【申请离队队友】，请在最终 narration 中为他们安排自然合理的剧情登场或体面退场！\n"
@@ -379,6 +381,7 @@ class PlayLlmMixin:
                 '    "add_clues": [],\n'
                 '    "grant_abilities": [],\n'
                 '    "scene_title": null, "scene_location": null, "time_label": null,\n'
+                '    "threat_clock_advance": 0,\n'
                 '    "npc_updates": {},\n'
                 '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
                 '    "start_combat": null,\n'
@@ -560,6 +563,7 @@ class PlayLlmMixin:
             "- 若本回合有随行队友参与行动、受伤、获得物品或有【候补待合流/申请离队队友】，请在 narration 中生动演绎并在 companion_patches 中同步更新对应队友状态！\n"
             f"{learn_ability_rule}"
             "- 尊重每位随行队友的独立性格与自保本能，不要让未发言的托管队友无脑送死或违背自身人设。\n"
+            "- 【时间线与危机时钟推进】非战斗轮中，若本回合行动消耗了可观时间、触发昼夜/天气变化或跨入新日程，务必在 state_patch.time_label 填简洁新时间；请持续参照【时间线与危机时钟追踪】，当剧情真正触发下一阶段危机升级、倒计时节点或幕次转折时将 state_patch.threat_clock_advance 设为 1（常规过渡保持 0）。\n"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
             '  "narration": "160~340字第二人称沉浸式场景演绎，自然刻画主角与随行队友的互动，结尾留出抉择张力",\n'
@@ -570,6 +574,7 @@ class PlayLlmMixin:
             '    "add_clues": [],\n'
             f"{grant_ability_field}"
             '    "scene_title": null, "scene_location": null, "time_label": null,\n'
+            '    "threat_clock_advance": 0,\n'
             '    "npc_updates": {},\n'
             f"{comp_patch_schema}"
             '    "start_combat": null, "end_combat": false, "enemy_hp_deltas": {},\n'
@@ -800,6 +805,37 @@ class PlayLlmMixin:
 
         # 精简公开世界快照：去掉已在下方/上方重复出现的 current_narration、combat 与冗余统计字段
         ws = campaign.world_state
+        in_combat = bool(ws.combat and ws.combat.active)
+        threat_clock = extract_threat_clock(campaign.scenario_secret)
+        timeline_lines = [
+            f"当前时间标签：{ws.time_label}（已连续 {ws.turns_since_time_change} 个非战斗回合未变化）",
+        ]
+        if not in_combat and ws.turns_since_time_change >= 2:
+            timeline_lines.append(
+                "⚠️ 时间推进提醒：时间标签已连续多回合未变化，若本回合存在搜查、赶路、交涉或休整耗时，请在 state_patch.time_label 更新为推进后的新时间（含昼夜或倒计时变化）。"
+            )
+        if threat_clock:
+            stage = max(0, min(ws.threat_stage, len(threat_clock)))
+            timeline_lines.append(f"危机时钟进度：第 {stage}/{len(threat_clock)} 阶段")
+            if stage > 0:
+                timeline_lines.append(f"最近已触发节点：{threat_clock[stage - 1]}")
+            if stage < len(threat_clock):
+                timeline_lines.append(
+                    f"下一待触发节点（阶段 {stage + 1}/{len(threat_clock)}）：{threat_clock[stage]}"
+                )
+                if not in_combat and ws.turns_since_threat_advance >= 4:
+                    timeline_lines.append(
+                        f"⚠️ 节奏控场提醒：危机时钟已连续 {ws.turns_since_threat_advance} 个非战斗回合未推进。"
+                        "若小队仍在原地徘徊、拖延或反复休整，请让反派、环境或外部时间线主动演化并制造紧迫感；当剧情跨入上述下一节点时设 state_patch.threat_clock_advance=1。"
+                    )
+            else:
+                timeline_lines.append(
+                    "危机时钟已全部触发：当前已步入终局高潮阶段，请聚焦核心冲突与结局收束。"
+                )
+        timeline_block = "\n【时间线与危机时钟追踪（仅 DM 可见，严禁直接照搬剧透文本）】\n" + "\n".join(
+            timeline_lines
+        ) + "\n"
+
         compact_world: dict[str, object] = {
             "scene": ws.scene_title,
             "loc": ws.scene_location,
@@ -817,6 +853,7 @@ class PlayLlmMixin:
             f"当前队伍 {total_party}/{campaign.max_players} 人）\n"
             f"【守秘人隐藏大纲（严禁直接向玩家剧透，仅用于保持主线连贯）】\n"
             f"{json.dumps(campaign.scenario_secret, ensure_ascii=False, separators=(',', ':'))}\n"
+            f"{timeline_block}"
             f"{difficulty_note}"
             f"{combat_block}"
             f"{dying_block}"

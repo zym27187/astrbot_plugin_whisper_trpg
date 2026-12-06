@@ -1127,6 +1127,7 @@ class TurnMixin:
                     campaign.world_state,
                     state_patch,
                     companions=companions_for_patch,
+                    scenario_secret=campaign.scenario_secret,
                 )
                 dot_hot_changes = apply_turn_condition_effects(
                     character,

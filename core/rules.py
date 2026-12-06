@@ -1778,11 +1778,22 @@ def apply_turn_condition_effects(
     return changes
 
 
+def extract_threat_clock(scenario_secret: dict[str, Any] | None) -> list[str]:
+    """从模组或自创剧本的隐藏大纲中提取有序的危机时钟（threat_clock）节点列表。"""
+    if not isinstance(scenario_secret, dict):
+        return []
+    raw_clock = scenario_secret.get("threat_clock")
+    if isinstance(raw_clock, list):
+        return [str(item).strip() for item in raw_clock if str(item).strip()]
+    return []
+
+
 def apply_state_patch(
     character: CharacterSheet,
     world: WorldState,
     patch: StatePatch,
     companions: list[CharacterSheet] | None = None,
+    scenario_secret: dict[str, Any] | None = None,
 ) -> list[str]:
     """安全校验并应用 DM 返回的状态变更补丁（含主角、世界快照与随行群友队友）。
 
@@ -1791,10 +1802,12 @@ def apply_state_patch(
         world: 当前世界快照（原地更新）。
         patch: DM 输出的状态变更补丁。
         companions: 当前在队的群友队友角色卡列表（原地更新）。
+        scenario_secret: 可选的隐藏剧本大纲，用于约束并追踪危机时钟阶段上限。
 
     Returns:
         面向群聊展示的简明变更摘要列表。
     """
+    in_combat = bool(world.combat and world.combat.active)
     changes = _apply_character_deltas(character, patch)
 
     # 随行队友独立状态变更
@@ -1864,8 +1877,38 @@ def apply_state_patch(
         world.scene_title = patch.scene_title[:40]
     if patch.scene_location:
         world.scene_location = patch.scene_location[:40]
+
+    # 时间线标签变更追踪：实质变化时清零停滞计数，战斗轮内不计入时间停滞
+    old_time = world.time_label.strip()
     if patch.time_label:
-        world.time_label = patch.time_label[:30]
+        new_time = patch.time_label.strip()[:30]
+        if new_time and new_time != old_time:
+            world.time_label = new_time
+            world.turns_since_time_change = 0
+        elif not in_combat:
+            world.turns_since_time_change += 1
+    elif not in_combat:
+        world.turns_since_time_change += 1
+
+    # 危机时钟（threat_clock）通用安全推进：单回合最多推进 1 格，绝不剧透隐藏大纲全文
+    threat_clock = extract_threat_clock(scenario_secret)
+    max_threat_stage = len(threat_clock)
+    advance_step = 1 if patch.threat_clock_advance > 0 else 0
+    if advance_step > 0:
+        if max_threat_stage > 0:
+            if world.threat_stage < max_threat_stage:
+                world.threat_stage += 1
+                world.turns_since_threat_advance = 0
+                changes.append(
+                    f"⏳ 外界局势悄然推进（危机时钟 {world.threat_stage}/{max_threat_stage}）"
+                )
+        else:
+            world.threat_stage += 1
+            world.turns_since_threat_advance = 0
+            changes.append("⏳ 外界局势悄然推进")
+    elif not in_combat and (max_threat_stage == 0 or world.threat_stage < max_threat_stage):
+        world.turns_since_threat_advance += 1
+
     if patch.npc_updates:
         for npc_name, desc in patch.npc_updates.items():
             world.npcs[npc_name[:20]] = desc[:80]

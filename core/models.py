@@ -740,6 +740,7 @@ class StatePatch:
     scene_title: str | None = None
     scene_location: str | None = None
     time_label: str | None = None
+    threat_clock_advance: int = 0
     npc_updates: dict[str, str] = field(default_factory=dict)
     companion_patches: dict[str, dict[str, Any]] = field(default_factory=dict)
     suggested_actions: list[str] = field(default_factory=list)
@@ -767,6 +768,7 @@ class StatePatch:
             "scene_title": self.scene_title,
             "scene_location": self.scene_location,
             "time_label": self.time_label,
+            "threat_clock_advance": self.threat_clock_advance,
             "npc_updates": dict(self.npc_updates),
             "companion_patches": dict(self.companion_patches),
             "suggested_actions": list(self.suggested_actions),
@@ -852,6 +854,7 @@ class StatePatch:
             time_label=(
                 str(data["time_label"]).strip() if data.get("time_label") else None
             ),
+            threat_clock_advance=1 if _safe_int(data.get("threat_clock_advance", 0)) > 0 else 0,
             npc_updates=npc_updates,
             companion_patches=companion_patches,
             suggested_actions=_safe_str_list(data.get("suggested_actions"))[:3],
@@ -883,6 +886,9 @@ class WorldState:
     combat: CombatState | None = None
     protag_dying_turns: int = 0
     last_rest_turn: int = -99
+    threat_stage: int = 0
+    turns_since_time_change: int = 0
+    turns_since_threat_advance: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为字典。"""
@@ -901,6 +907,9 @@ class WorldState:
             "combat": self.combat.to_dict() if self.combat is not None else None,
             "protag_dying_turns": self.protag_dying_turns,
             "last_rest_turn": self.last_rest_turn,
+            "threat_stage": self.threat_stage,
+            "turns_since_time_change": self.turns_since_time_change,
+            "turns_since_threat_advance": self.turns_since_threat_advance,
         }
 
     @classmethod
@@ -923,6 +932,9 @@ class WorldState:
             combat=CombatState.from_dict(data.get("combat")),
             protag_dying_turns=max(0, int(data.get("protag_dying_turns", 0))),
             last_rest_turn=int(data.get("last_rest_turn", -99)),
+            threat_stage=max(0, int(data.get("threat_stage", 0))),
+            turns_since_time_change=max(0, int(data.get("turns_since_time_change", 0))),
+            turns_since_threat_advance=max(0, int(data.get("turns_since_threat_advance", 0))),
         )
 
 

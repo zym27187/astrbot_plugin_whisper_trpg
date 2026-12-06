@@ -938,3 +938,107 @@ def test_plugin_version_consistency() -> None:
     assert m_readme.group(1) == meta_ver, f"README.md({m_readme.group(1)}) 与 metadata.yaml({meta_ver}) 版本不一致"
 
 
+def test_timeline_and_threat_clock_tracking_and_dm_context() -> None:
+    """验证通用时间线标签停滞统计、危机时钟安全推进以及 DM 上下文动态节奏提醒。"""
+    from astrbot_plugin_whisper_trpg.core.models import (
+        CampaignState,
+        CombatEnemy,
+        CombatState,
+        StatePatch,
+        WorldState,
+    )
+    from astrbot_plugin_whisper_trpg.core.rules import apply_state_patch, extract_threat_clock
+    from astrbot_plugin_whisper_trpg.llm.play_prompts import PlayLlmMixin
+
+    # 1. 旧存档反序列化兼容（缺省新字段应自动补 0）
+    legacy_world = WorldState.from_dict({"scene_title": "序幕", "time_label": "第 1 天 · 黄昏"})
+    assert legacy_world.threat_stage == 0
+    assert legacy_world.turns_since_time_change == 0
+    assert legacy_world.turns_since_threat_advance == 0
+
+    # 2. StatePatch.from_dict 对 threat_clock_advance 的类型容错与夹逼
+    assert StatePatch.from_dict({"threat_clock_advance": True}).threat_clock_advance == 1
+    assert StatePatch.from_dict({"threat_clock_advance": 5}).threat_clock_advance == 1
+    assert StatePatch.from_dict({"threat_clock_advance": -2}).threat_clock_advance == 0
+    assert StatePatch.from_dict({"threat_clock_advance": "invalid"}).threat_clock_advance == 0
+
+    # 3. 非战斗回合追踪时间停滞与危机推进，且绝不泄露剧透原文
+    char = generate_random_character("g_clock", RuleSystem.DND5E_LITE, name_hint="索林")
+    secret = {
+        "threat_clock": [
+            "阶段一：黑雾笼罩村口，暗影猎手开始巡逻",
+            "阶段二：钟楼鸣响，处决仪式正式启动",
+        ]
+    }
+    assert len(extract_threat_clock(secret)) == 2
+
+    # 连续两回合未更新时间与危机 -> 停滞计数递增
+    apply_state_patch(char, legacy_world, StatePatch(), scenario_secret=secret)
+    apply_state_patch(char, legacy_world, StatePatch(time_label="第 1 天 · 黄昏"), scenario_secret=secret)
+    assert legacy_world.turns_since_time_change == 2
+    assert legacy_world.turns_since_threat_advance == 2
+
+    # 战斗轮内不累加时间停滞与危机停滞计数，且上下文不弹出拖延催促提醒
+    legacy_world.combat = CombatState(
+        active=True,
+        round_no=1,
+        enemies=[CombatEnemy(name="骷髅兵", hp=8, hp_max=8, ac=12)],
+    )
+    apply_state_patch(char, legacy_world, StatePatch(), scenario_secret=secret)
+    assert legacy_world.turns_since_time_change == 2
+    assert legacy_world.turns_since_threat_advance == 2
+    camp = CampaignState(
+        group_umo="g_clock",
+        title="测试模组",
+        rule_system=RuleSystem.DND5E_LITE,
+        scenario_secret=secret,
+        world_state=legacy_world,
+        turn_count=3,
+    )
+    prompt_helper = PlayLlmMixin()
+    ctx_combat = prompt_helper._build_dm_context(char, camp, recent_turns=[])
+    assert "时间推进提醒" not in ctx_combat
+    assert "节奏控场提醒" not in ctx_combat
+    legacy_world.combat = None
+
+    # 验证非战斗 DM 上下文注入时间线与危机时钟区块（含时间推进提醒）
+    ctx_stale_time = prompt_helper._build_dm_context(char, camp, recent_turns=[])
+    assert "【时间线与危机时钟追踪" in ctx_stale_time
+    assert "时间推进提醒" in ctx_stale_time
+    assert "危机时钟进度：第 0/2 阶段" in ctx_stale_time
+    assert "下一待触发节点（阶段 1/2）：阶段一：黑雾笼罩村口" in ctx_stale_time
+    assert "节奏控场提醒" not in ctx_stale_time
+
+    # 连续 4 回合未推进危机 -> 触发节奏控场提醒
+    legacy_world.turns_since_threat_advance = 4
+    ctx_stale_threat = prompt_helper._build_dm_context(char, camp, recent_turns=[])
+    assert "节奏控场提醒" in ctx_stale_threat
+
+    # 推进时间标签 + 推进危机时钟 1 格 -> 计数归零，且变更摘要不剧透具体节点文案
+    changes = apply_state_patch(
+        char,
+        legacy_world,
+        StatePatch(time_label="第 1 天 · 深夜", threat_clock_advance=1),
+        scenario_secret=secret,
+    )
+    assert legacy_world.time_label == "第 1 天 · 深夜"
+    assert legacy_world.turns_since_time_change == 0
+    assert legacy_world.threat_stage == 1
+    assert legacy_world.turns_since_threat_advance == 0
+    assert any("危机时钟 1/2" in c for c in changes)
+    assert not any("黑雾笼罩村口" in c for c in changes)
+
+    # 再推进到终局阶段（2/2）后，继续提交推进不会溢出
+    apply_state_patch(char, legacy_world, StatePatch(threat_clock_advance=1), scenario_secret=secret)
+    assert legacy_world.threat_stage == 2
+    overflow_changes = apply_state_patch(
+        char, legacy_world, StatePatch(threat_clock_advance=1), scenario_secret=secret
+    )
+    assert legacy_world.threat_stage == 2
+    assert not any("危机时钟" in c for c in overflow_changes)
+
+    ctx_final = prompt_helper._build_dm_context(char, camp, recent_turns=[])
+    assert "危机时钟已全部触发" in ctx_final
+
+
+
