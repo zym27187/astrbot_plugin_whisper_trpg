@@ -1,4 +1,4 @@
-# astrbot_plugin_whisper_trpg（脑内低语 · 第一视角跑团）
+# astrbot_plugin_whisper_trpg（Whisper 实况跑团）
 
 一款以 **Bot 为第一视角主角（POV）**、**独立 DM LLM 主持世界**、**指定群聊群友作为「脑内低语」集体指挥冒险** 的 AstrBot 跑团插件。
 

@@ -1,4 +1,4 @@
-"""《脑内低语 · 高清指令速查图》固定缓存渲染 Mixin。"""
+"""《Whisper 实况跑团 · 高清指令速查图》固定缓存渲染 Mixin。"""
 
 from __future__ import annotations
 
@@ -16,10 +16,10 @@ except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时�
 
 
 class ManualRendererMixin:
-    """负责绘制带高频高亮与哈希缓存的《脑内低语 · 指令速查图》。"""
+    """负责绘制带高频高亮与哈希缓存的《Whisper 实况跑团 · 指令速查图》。"""
 
     def render_command_manual(self, *, force: bool = False) -> Path | None:
-        """渲染固定缓存的《脑内低语 · 指令速查图》（常用命令高亮，内容不变直接复用缓存）。
+        """渲染固定缓存的《Whisper 实况跑团 · 指令速查图》（常用命令高亮，内容不变直接复用缓存）。
 
         Args:
             force: 是否忽略已有缓存强制重新渲染。
@@ -145,7 +145,7 @@ class ManualRendererMixin:
 
         # 基于内容与布局版本生成稳定哈希，内容不变时直接复用固定渲染图
         spec_payload = {
-            "v": 2,
+            "v": 3,
             "overview": overview_cards,
             "hot": hot_commands,
             "steps": quick_steps,
@@ -311,7 +311,7 @@ class ManualRendererMixin:
             radius=4,
             fill=accent,
         )
-        badge_txt = "WHISPER TRPG · 脑内低语指令速查"
+        badge_txt = "WHISPER TRPG · 实况跑团指令速查"
         bb = draw.textbbox((0, 0), badge_txt, font=f_badge)
         bw = (bb[2] - bb[0]) + 24
         draw.rounded_rectangle(
@@ -337,7 +337,7 @@ class ManualRendererMixin:
             font=f_badge,
         )
 
-        draw.text((pad + 42, y + 52), "脑内低语 · 跑团命令一览", fill=text_primary, font=f_title)
+        draw.text((pad + 42, y + 52), "Whisper 实况跑团 · 命令一览", fill=text_primary, font=f_title)
         draw.text(
             (pad + 42, y + 102),
             "Bot 第一视角主角  ·  群友脑内低语参谋  ·  随行队友并肩作战  ·  先选团再车卡（一团一卡）",

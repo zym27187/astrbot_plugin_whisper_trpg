@@ -1,4 +1,4 @@
-"""astrbot_plugin_whisper_trpg（脑内低语）AstrBot 插件入口。"""
+"""astrbot_plugin_whisper_trpg（Whisper 实况跑团）AstrBot 插件入口。"""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ from .render.image_gen import (
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
-    """脑内低语（Whisper TRPG）主插件类。"""
+    """Whisper 实况跑团（Whisper TRPG）主插件类。"""
 
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -226,7 +226,7 @@ class WhisperTrpgPlugin(Star):
             return event.plain_result("（无内容）")
         return event.chain_result(components).use_t2i(False)
 
-    def _plain_forward_result(self, event: AstrMessageEvent, text: str, sender: str = "🎭 脑内低语") -> Any:
+    def _plain_forward_result(self, event: AstrMessageEvent, text: str, sender: str = "🎭 Whisper 实况跑团") -> Any:
         """将简短提示或拦截消息也包装为合并转发卡片，统一防止刷屏。"""
         return self._build_event_result(
             event,
@@ -366,12 +366,12 @@ class WhisperTrpgPlugin(Star):
         return None
 
     def _build_manual_payload(self) -> ReplyPayload:
-        """构建《脑内低语 · 指令速查》载荷：优先返回固定渲染的高清指令图，无字体时优雅降级为分段文字。"""
+        """构建《Whisper 实况跑团 · 指令速查》载荷：优先返回固定渲染的高清指令图，无字体时优雅降级为分段文字。"""
         return build_manual_payload(self.orchestrator.render_manual_image())
 
     @filter.command("跑团说明", alias={"跑团帮助", "跑团指南", "trpg说明", "脑内低语说明"})
     async def cmd_trpg_manual(self, event: AstrMessageEvent) -> Any:
-        """快捷呼出《脑内低语》多分段使用说明。"""
+        """快捷呼出《Whisper 实况跑团》多分段使用说明。"""
         await self._ensure_initialized()
         yield self._build_event_result(event, self._build_manual_payload())
 
@@ -420,7 +420,7 @@ class WhisperTrpgPlugin(Star):
             yield self._plain_forward_result(
                 event,
                 f"⚠️ 执行 `/trpg {sub}` 时发生异常：{err_desc}\n请稍后重试或检查模型配置与后台日志。",
-                sender="⚠️ 脑内低语 · 异常提示",
+                sender="⚠️ Whisper 实况跑团 · 异常提示",
             )
             return
 
@@ -858,7 +858,7 @@ class WhisperTrpgPlugin(Star):
             yield self._plain_forward_result(
                 event,
                 f"⚠️ 处理脑内低语时发生异常：{err_desc}\n请稍后重试。",
-                sender="⚠️ 脑内低语 · 异常提示",
+                sender="⚠️ Whisper 实况跑团 · 异常提示",
             )
             return
         if self._orch_cfg.suppress_default_chat:

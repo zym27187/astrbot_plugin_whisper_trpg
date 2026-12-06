@@ -398,7 +398,7 @@ class MediaMixin:
 
 
     def render_manual_image(self) -> Path | None:
-        """渲染并缓存固定版本的《脑内低语 · 指令速查图》（不可用时返回 None 降级为文本）。"""
+        """渲染并缓存固定版本的《Whisper 实况跑团 · 指令速查图》（不可用时返回 None 降级为文本）。"""
         if not self._config.enable_card_image:
             return None
         try:

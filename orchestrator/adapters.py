@@ -19,7 +19,7 @@ def build_forward_nodes(payload: ReplyPayload, bot_self_id: str = "") -> list[No
     segments = list(payload.segments)
     if not segments:
         if payload.text:
-            segments.append(ForwardSegment(sender="🎭 脑内低语 · 跑团实况", text=payload.text))
+            segments.append(ForwardSegment(sender="🎭 Whisper 实况跑团", text=payload.text))
         if payload.image_path is not None and payload.image_path.is_file():
             segments.append(
                 ForwardSegment(sender="🖼️ 角色卡面", image_path=payload.image_path)
@@ -34,14 +34,14 @@ def build_forward_nodes(payload: ReplyPayload, bot_self_id: str = "") -> list[No
         return Node(content=content, name=sender_name)
 
     for seg in segments:
-        name = seg.sender.strip() or "🎭 脑内低语"
+        name = seg.sender.strip() or "🎭 Whisper 实况跑团"
         if seg.text.strip():
             nodes.append(_make_node([Plain(seg.text.strip())], name))
         if seg.image_path is not None and seg.image_path.is_file():
             nodes.append(_make_node([Image.fromFileSystem(str(seg.image_path))], name))
 
     if not nodes:
-        nodes.append(_make_node([Plain("（无内容）")], "🎭 脑内低语"))
+        nodes.append(_make_node([Plain("（无内容）")], "🎭 Whisper 实况跑团"))
     return nodes
 
 
@@ -167,14 +167,14 @@ class AstrBotPersonaProvider:
 
 
 def build_manual_payload(manual_img: Path | None) -> ReplyPayload:
-    """构建《脑内低语 · 指令速查》载荷：优先返回高清指令图，无字体时优雅降级为分段文字。"""
+    """构建《Whisper 实况跑团 · 指令速查》载荷：优先返回高清指令图，无字体时优雅降级为分段文字。"""
     if manual_img is not None and manual_img.is_file():
         return ReplyPayload(
             segments=[
                 ForwardSegment(
-                    sender="📖 脑内低语 · 指令速查图",
+                    sender="📖 Whisper 实况跑团 · 指令速查图",
                     text=(
-                        "🎭 【脑内低语 · 跑团指令速查】\n"
+                        "🎭 【Whisper 实况跑团 · 指令速查】\n"
                         "★ 高频常用：`/w 1~3` 或 `/w 用 <技能名>`｜`/trpg 技能`｜`/trpg 立即行动`｜`/trpg 梗概`｜`/trpg 状态`｜`/trpg 角色卡`｜`/trpg 队伍`\n"
                         "🚀 开团 4 步：`/trpg 选团 <模组>` → `/trpg 车卡 随机` → `/trpg 车卡 确认` → `/trpg 开团`"
                     ),
@@ -188,9 +188,9 @@ def build_manual_payload(manual_img: Path | None) -> ReplyPayload:
     return ReplyPayload(
         segments=[
             ForwardSegment(
-                sender="📖 1/5 · 玩法简介（脑内低语）",
+                sender="📖 1/5 · 玩法简介（Whisper 实况跑团）",
                 text=(
-                    "🎭 【脑内低语 · 第一视角实况跑团】\n"
+                    "🎭 【Whisper 实况跑团 · 第一视角冒险】\n"
                     "• Bot 本体作为【第一视角主角】深入冒险（自动继承当前群聊生效的 AstrBot 人格与外貌设定）。\n"
                     "• 独立 DM LLM 负责世界推演与隐藏剧情，所有检定与遇敌半战术先攻战斗均由 Python 真随机骰子引擎权威结算。\n"
                     "• 主角 HP 归零后保留 2 回合濒死抢救窗口，队友可急救/治疗拉起，避免突发秒杀结团。\n"

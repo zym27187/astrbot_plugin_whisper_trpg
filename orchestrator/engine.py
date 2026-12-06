@@ -187,7 +187,7 @@ class TrpgOrchestrator(
         await self._storage.bind_group(group_umo, bound_by=user_id)
         return ReplyPayload(
             text=(
-                "✅ 本群已绑定为【脑内低语 · 第一视角跑团】实况群！\n"
+                "✅ 本群已绑定【Whisper 实况跑团】！\n"
                 "下一步（先选团、再车卡，严格一团一卡）：\n"
                 "1. 选团：发 `/trpg 模组` 查看内置剧本，再发 `/trpg 选团 <模组名或自定义主题>`\n"
                 "2. 车卡：`/trpg 车卡 随机`、`/trpg 车卡 定制 <描述>` 或 `/trpg 车卡 向导`\n"

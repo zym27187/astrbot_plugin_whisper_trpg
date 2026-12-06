@@ -1,1 +1,1 @@
-"""astrbot_plugin_whisper_trpg（脑内低语）插件包。"""
+"""astrbot_plugin_whisper_trpg（Whisper 实况跑团）插件包。"""

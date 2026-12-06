@@ -1,4 +1,4 @@
-"""脑内低语（Whisper TRPG）核心领域数据模型。"""
+"""Whisper 实况跑团（Whisper TRPG）核心领域数据模型。"""
 
 from __future__ import annotations
 

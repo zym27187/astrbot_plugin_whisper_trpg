@@ -737,7 +737,7 @@ class CharacterCardRenderer(ManualRendererMixin):
         y += bio_h
 
         # ---------------- 7. 底部水印 ----------------
-        footer_text = "WHISPER TRPG · 脑内低语第一视角跑团系统"
+        footer_text = "WHISPER TRPG · Whisper 实况跑团"
         fb = draw.textbbox((0, 0), footer_text, font=f_small)
         draw.text(
             ((width - (fb[2] - fb[0])) // 2, y + 16),
