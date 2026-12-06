@@ -17,7 +17,11 @@ from ..core.models import (
     TurnRecord,
     WhisperMessage,
 )
-from ..core.rules import extract_threat_clock
+from ..core.rules import (
+    THREAT_CLOCK_AUTO_ADVANCE_THRESHOLD,
+    THREAT_CLOCK_MIN_INTERVAL_TURNS,
+    extract_threat_clock,
+)
 from .backend import (
     _POV_MOOD_SEEDS,
     DmAdjudicationResult,
@@ -903,16 +907,24 @@ class PlayLlmMixin:
             )
         if threat_clock:
             stage = max(0, min(ws.threat_stage, len(threat_clock)))
-            timeline_lines.append(f"危机时钟进度：第 {stage}/{len(threat_clock)} 阶段")
+            timeline_lines.append(
+                f"危机时钟进度：第 {stage}/{len(threat_clock)} 阶段"
+                f"（当前压力：{ws.turns_since_threat_advance}/{THREAT_CLOCK_AUTO_ADVANCE_THRESHOLD}，满额将自动推进）"
+            )
             if stage > 0:
                 timeline_lines.append(f"最近已触发节点：{threat_clock[stage - 1]}")
             if stage < len(threat_clock):
                 timeline_lines.append(
                     f"下一待触发节点（阶段 {stage + 1}/{len(threat_clock)}）：{threat_clock[stage]}"
                 )
-                if not in_combat and ws.turns_since_threat_advance >= 4:
+                if stage > 0 and ws.turns_since_threat_advance < THREAT_CLOCK_MIN_INTERVAL_TURNS:
                     timeline_lines.append(
-                        f"⚠️ 节奏控场提醒：危机时钟已连续 {ws.turns_since_threat_advance} 个非战斗回合未推进。"
+                        "ℹ️ 推进防连跳提示：危机时钟刚刚推进过，请先给小队至少 1 个非战斗缓冲回合应对当前局势，本回合保持 threat_clock_advance=0。"
+                    )
+                elif not in_combat and ws.turns_since_threat_advance >= 4:
+                    timeline_lines.append(
+                        f"⚠️ 节奏控场提醒：危机时钟已连续 {ws.turns_since_threat_advance} 个非战斗回合（含休整压力）未推进，"
+                        f"达到 {THREAT_CLOCK_AUTO_ADVANCE_THRESHOLD} 将由系统自动强制推进下一节点。"
                         "若小队仍在原地徘徊、拖延或反复休整，请让反派、环境或外部时间线主动演化并制造紧迫感；当剧情跨入上述下一节点时设 state_patch.threat_clock_advance=1。"
                     )
             else:

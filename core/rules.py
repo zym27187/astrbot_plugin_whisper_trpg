@@ -2011,6 +2011,16 @@ def apply_turn_condition_effects(
     return changes
 
 
+# 休整与危机时钟数值限制常量
+SHORT_REST_MAX_BETWEEN_LONG = 2
+LONG_REST_COOLDOWN_TURNS = 4
+DEFAULT_MAX_LONG_RESTS = 4
+SHORT_REST_THREAT_PRESSURE = 1
+LONG_REST_THREAT_PRESSURE = 2
+THREAT_CLOCK_MIN_INTERVAL_TURNS = 1
+THREAT_CLOCK_AUTO_ADVANCE_THRESHOLD = 6
+
+
 def extract_threat_clock(scenario_secret: dict[str, Any] | None) -> list[str]:
     """从模组或自创剧本的隐藏大纲中提取有序的危机时钟（threat_clock）节点列表。"""
     if not isinstance(scenario_secret, dict):
@@ -2019,6 +2029,72 @@ def extract_threat_clock(scenario_secret: dict[str, Any] | None) -> list[str]:
     if isinstance(raw_clock, list):
         return [str(item).strip() for item in raw_clock if str(item).strip()]
     return []
+
+
+def max_long_rests_for_scenario(scenario_secret: dict[str, Any] | None) -> int:
+    """根据剧本危机时钟阶段数计算本局允许的长休总次数上限。"""
+    clock_len = len(extract_threat_clock(scenario_secret))
+    if clock_len > 0:
+        return max(3, clock_len + 1)
+    return DEFAULT_MAX_LONG_RESTS
+
+
+def advance_threat_clock_if_needed(
+    world: WorldState,
+    scenario_secret: dict[str, Any] | None,
+    *,
+    requested_advance: int = 0,
+    in_combat: bool = False,
+    source: str = "turn",
+) -> list[str]:
+    """统一执行危机时钟推进校验（含单回合步长、防连跳冷却与停滞/休整保底自动推进）。"""
+    threat_clock = extract_threat_clock(scenario_secret)
+    max_threat_stage = len(threat_clock)
+    changes: list[str] = []
+
+    if source == "rest":
+        if (
+            max_threat_stage > 0
+            and world.threat_stage < max_threat_stage
+            and world.turns_since_threat_advance >= THREAT_CLOCK_AUTO_ADVANCE_THRESHOLD
+        ):
+            world.threat_stage += 1
+            world.turns_since_threat_advance = 0
+            changes.append(
+                f"⏳ 持续休整耗费了宝贵时间，外界局势悄然推进（危机时钟 {world.threat_stage}/{max_threat_stage}）"
+            )
+        return changes
+
+    advance_step = 1 if requested_advance > 0 else 0
+    can_advance_now = (
+        world.threat_stage == 0
+        or world.turns_since_threat_advance >= THREAT_CLOCK_MIN_INTERVAL_TURNS
+    )
+    if advance_step > 0 and can_advance_now:
+        if max_threat_stage > 0:
+            if world.threat_stage < max_threat_stage:
+                world.threat_stage += 1
+                world.turns_since_threat_advance = 0
+                changes.append(
+                    f"⏳ 外界局势悄然推进（危机时钟 {world.threat_stage}/{max_threat_stage}）"
+                )
+        else:
+            world.threat_stage += 1
+            world.turns_since_threat_advance = 0
+            changes.append("⏳ 外界局势悄然推进")
+    elif not in_combat and (max_threat_stage == 0 or world.threat_stage < max_threat_stage):
+        world.turns_since_threat_advance += 1
+        if (
+            max_threat_stage > 0
+            and world.threat_stage < max_threat_stage
+            and world.turns_since_threat_advance >= THREAT_CLOCK_AUTO_ADVANCE_THRESHOLD
+        ):
+            world.threat_stage += 1
+            world.turns_since_threat_advance = 0
+            changes.append(
+                f"⏳ 时不我待，外界局势自动推进（危机时钟 {world.threat_stage}/{max_threat_stage}）"
+            )
+    return changes
 
 
 def apply_state_patch(
@@ -2123,24 +2199,16 @@ def apply_state_patch(
     elif not in_combat:
         world.turns_since_time_change += 1
 
-    # 危机时钟（threat_clock）通用安全推进：单回合最多推进 1 格，绝不剧透隐藏大纲全文
-    threat_clock = extract_threat_clock(scenario_secret)
-    max_threat_stage = len(threat_clock)
-    advance_step = 1 if patch.threat_clock_advance > 0 else 0
-    if advance_step > 0:
-        if max_threat_stage > 0:
-            if world.threat_stage < max_threat_stage:
-                world.threat_stage += 1
-                world.turns_since_threat_advance = 0
-                changes.append(
-                    f"⏳ 外界局势悄然推进（危机时钟 {world.threat_stage}/{max_threat_stage}）"
-                )
-        else:
-            world.threat_stage += 1
-            world.turns_since_threat_advance = 0
-            changes.append("⏳ 外界局势悄然推进")
-    elif not in_combat and (max_threat_stage == 0 or world.threat_stage < max_threat_stage):
-        world.turns_since_threat_advance += 1
+    # 危机时钟（threat_clock）通用安全推进：单回合最多 +1、防连跳冷却、停滞达阈值保底推进，且绝不剧透
+    changes.extend(
+        advance_threat_clock_if_needed(
+            world,
+            scenario_secret,
+            requested_advance=patch.threat_clock_advance,
+            in_combat=in_combat,
+            source="turn",
+        )
+    )
 
     if patch.npc_updates:
         for npc_name, desc in patch.npc_updates.items():

@@ -965,11 +965,14 @@ def test_timeline_and_threat_clock_tracking_and_dm_context() -> None:
     from astrbot_plugin_whisper_trpg.core.rules import apply_state_patch, extract_threat_clock
     from astrbot_plugin_whisper_trpg.llm.play_prompts import PlayLlmMixin
 
-    # 1. 旧存档反序列化兼容（缺省新字段应自动补 0）
+    # 1. 旧存档反序列化兼容（缺省新字段应自动补默认值）
     legacy_world = WorldState.from_dict({"scene_title": "序幕", "time_label": "第 1 天 · 黄昏"})
     assert legacy_world.threat_stage == 0
     assert legacy_world.turns_since_time_change == 0
     assert legacy_world.turns_since_threat_advance == 0
+    assert legacy_world.last_long_rest_turn == -99
+    assert legacy_world.short_rests_since_long == 0
+    assert legacy_world.long_rest_count == 0
 
     # 2. StatePatch.from_dict 对 threat_clock_advance 的类型容错与夹逼
     assert StatePatch.from_dict({"threat_clock_advance": True}).threat_clock_advance == 1
@@ -1043,9 +1046,22 @@ def test_timeline_and_threat_clock_tracking_and_dm_context() -> None:
     assert any("危机时钟 1/2" in c for c in changes)
     assert not any("黑雾笼罩村口" in c for c in changes)
 
-    # 再推进到终局阶段（2/2）后，继续提交推进不会溢出
-    apply_state_patch(char, legacy_world, StatePatch(threat_clock_advance=1), scenario_secret=secret)
+    # 刚推进后 DM 上下文提示防连跳，且立即连续推进会被冷却拦截（转为 1 回合缓冲）
+    ctx_cooldown = prompt_helper._build_dm_context(char, camp, recent_turns=[])
+    assert "推进防连跳提示" in ctx_cooldown
+    blocked_changes = apply_state_patch(
+        char, legacy_world, StatePatch(threat_clock_advance=1), scenario_secret=secret
+    )
+    assert legacy_world.threat_stage == 1
+    assert legacy_world.turns_since_threat_advance == 1
+    assert not any("危机时钟" in c for c in blocked_changes)
+
+    # 经过 1 回合缓冲后，再次提交推进顺利进入终局阶段（2/2），满格后不溢出
+    stage2_changes = apply_state_patch(
+        char, legacy_world, StatePatch(threat_clock_advance=1), scenario_secret=secret
+    )
     assert legacy_world.threat_stage == 2
+    assert any("危机时钟 2/2" in c for c in stage2_changes)
     overflow_changes = apply_state_patch(
         char, legacy_world, StatePatch(threat_clock_advance=1), scenario_secret=secret
     )
@@ -1054,6 +1070,124 @@ def test_timeline_and_threat_clock_tracking_and_dm_context() -> None:
 
     ctx_final = prompt_helper._build_dm_context(char, camp, recent_turns=[])
     assert "危机时钟已全部触发" in ctx_final
+
+    # 4. 非战斗停滞保底自动推进（压力累计满 6 自动推进 1 格）
+    stalled_world = WorldState(time_label="第 1 天 · 傍晚", turns_since_threat_advance=5)
+    auto_changes = apply_state_patch(char, stalled_world, StatePatch(), scenario_secret=secret)
+    assert stalled_world.threat_stage == 1
+    assert stalled_world.turns_since_threat_advance == 0
+    assert any("自动推进（危机时钟 1/2）" in c for c in auto_changes)
+
+
+@pytest.mark.asyncio
+async def test_rest_limits_cooldown_and_threat_clock_pressure(tmp_path: Path) -> None:
+    """验证短休配额上限、长休冷却与单局上限，以及休整累计压力自动推进危机时钟。"""
+    from astrbot_plugin_whisper_trpg.core.rules import (
+        LONG_REST_COOLDOWN_TURNS,
+        SHORT_REST_MAX_BETWEEN_LONG,
+        extract_threat_clock,
+        max_long_rests_for_scenario,
+    )
+
+    storage = TrpgStorage(tmp_path / "rest_limits.db")
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(FakeLlmBackend([])),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:89002"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "星夜庭")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.start_campaign(umo)
+
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        max_long = max_long_rests_for_scenario(camp.scenario_secret)
+        clock_total = len(extract_threat_clock(camp.scenario_secret))
+        assert max_long >= 3 and clock_total > 0
+
+        # 1. 连续 2 次短休（间隔 1 回合）成功，第 3 次短休应被两长休间配额上限拦截
+        for turn_no in range(1, SHORT_REST_MAX_BETWEEN_LONG + 1):
+            camp = await storage.get_active_campaign(umo)
+            assert camp is not None
+            camp.turn_count = turn_no
+            await storage.save_campaign(camp)
+            res = await orch.rest_party(umo, "short", operator_id="admin", is_admin=True)
+            assert "短休喘息完成" in res.text
+
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        camp.turn_count = SHORT_REST_MAX_BETWEEN_LONG + 1
+        await storage.save_campaign(camp)
+        blocked_short = await orch.rest_party(umo, "short", operator_id="admin", is_admin=True)
+        assert "已连续短休" in blocked_short.text
+
+        # 2. 执行第 1 次长休 -> 重置短休额度、记录长休冷却、压力累计 +2（此时共 1+1+2=4）
+        long_1 = await orch.rest_party(umo, "long", operator_id="admin", is_admin=True)
+        assert "长休扎营完成" in long_1.text
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        assert camp.world_state.short_rests_since_long == 0
+        assert camp.world_state.long_rest_count == 1
+        assert camp.world_state.turns_since_threat_advance == 4
+
+        # 长休后冷却未满（仅推进 1 回合）-> 再次长休被冷却拦截，但短休已恢复可用
+        camp.turn_count += 1
+        await storage.save_campaign(camp)
+        cd_blocked = await orch.rest_party(umo, "long", operator_id="admin", is_admin=True)
+        assert "距离上次长休扎营间隔不足" in cd_blocked.text
+
+        # 查看状态面板应显示休整余量与冷却提示
+        status_payload = await orch.get_status_payload(umo)
+        assert "休整余量" in status_payload.text
+        assert "冷却中" in status_payload.text
+        assert f"危机时钟第 0/{clock_total} 阶段" in status_payload.text
+
+        # 短休 +1（压力 4->5），再推进 1 回合短休 +1（压力 5->6）-> 触发休整自动推进危机时钟 0->1
+        short_after_long = await orch.rest_party(umo, "short", operator_id="admin", is_admin=True)
+        assert "短休喘息完成" in short_after_long.text
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        assert camp.world_state.turns_since_threat_advance == 5
+
+        camp.turn_count += 1
+        await storage.save_campaign(camp)
+        short_trigger = await orch.rest_party(umo, "short", operator_id="admin", is_admin=True)
+        assert "外界局势悄然推进（危机时钟 1/" in short_trigger.text
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        assert camp.world_state.threat_stage == 1
+        assert camp.world_state.turns_since_threat_advance == 0
+
+        # 3. 推进到冷却期后刷完剩余长休上限，超限时被拦截
+        for _ in range(max_long - 1):
+            camp = await storage.get_active_campaign(umo)
+            assert camp is not None
+            camp.turn_count = camp.world_state.last_long_rest_turn + LONG_REST_COOLDOWN_TURNS
+            await storage.save_campaign(camp)
+            ok_long = await orch.rest_party(umo, "long", operator_id="admin", is_admin=True)
+            assert "长休扎营完成" in ok_long.text
+
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None
+        camp.turn_count = camp.world_state.last_long_rest_turn + LONG_REST_COOLDOWN_TURNS
+        await storage.save_campaign(camp)
+        cap_blocked = await orch.rest_party(umo, "long", operator_id="admin", is_admin=True)
+        assert "本局【长休扎营】次数已用尽" in cap_blocked.text
+    finally:
+        await orch.shutdown()
 
 
 

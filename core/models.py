@@ -886,6 +886,9 @@ class WorldState:
     combat: CombatState | None = None
     protag_dying_turns: int = 0
     last_rest_turn: int = -99
+    last_long_rest_turn: int = -99
+    short_rests_since_long: int = 0
+    long_rest_count: int = 0
     threat_stage: int = 0
     turns_since_time_change: int = 0
     turns_since_threat_advance: int = 0
@@ -907,6 +910,9 @@ class WorldState:
             "combat": self.combat.to_dict() if self.combat is not None else None,
             "protag_dying_turns": self.protag_dying_turns,
             "last_rest_turn": self.last_rest_turn,
+            "last_long_rest_turn": self.last_long_rest_turn,
+            "short_rests_since_long": self.short_rests_since_long,
+            "long_rest_count": self.long_rest_count,
             "threat_stage": self.threat_stage,
             "turns_since_time_change": self.turns_since_time_change,
             "turns_since_threat_advance": self.turns_since_threat_advance,
@@ -932,6 +938,9 @@ class WorldState:
             combat=CombatState.from_dict(data.get("combat")),
             protag_dying_turns=max(0, int(data.get("protag_dying_turns", 0))),
             last_rest_turn=int(data.get("last_rest_turn", -99)),
+            last_long_rest_turn=int(data.get("last_long_rest_turn", -99)),
+            short_rests_since_long=max(0, int(data.get("short_rests_since_long", 0))),
+            long_rest_count=max(0, int(data.get("long_rest_count", 0))),
             threat_stage=max(0, int(data.get("threat_stage", 0))),
             turns_since_time_change=max(0, int(data.get("turns_since_time_change", 0))),
             turns_since_threat_advance=max(0, int(data.get("turns_since_threat_advance", 0))),
