@@ -1363,14 +1363,20 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
             assert "强化复古鎏金边饰" in prompt_text
             assert "清冷月色" in prompt_text
             assert str(style_ref_file) in (call["reference_paths"] or [])
-        assert "仅作画风锚点" in str(img_backend.calls[0]["prompt"])
+        assert "画风与比例锚点" in str(img_backend.calls[0]["prompt"])
         assert "画风锚点" in str(img_backend.calls[1]["prompt"])
 
-        # 4. 直接构造接口验证立绘与 CG 同步参数兼容性
+        # 4. 直接构造接口验证立绘与 CG 同步参数兼容性及常规随机年龄不硬塞显老
         protag = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
         camp = await storage.get_active_campaign(umo)
         assert protag is not None and camp is not None
+        protag.age = 29
         p_prompt = build_portrait_prompt(protag, style_preset="granblue_painterly")
+        assert "约 29 岁" not in p_prompt
+        assert "6~6.5 头身" in p_prompt
+        protag.age = 55
+        p_elder_prompt = build_portrait_prompt(protag, style_preset="granblue_painterly")
+        assert "约 55 岁" in p_elder_prompt
         c_prompt = build_scene_cg_prompt(
             campaign=camp,
             character=protag,

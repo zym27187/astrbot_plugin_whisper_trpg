@@ -234,7 +234,8 @@ IMAGE_STYLE_PRESETS: dict[str, str] = {
     "granblue_painterly": (
         "日系古典幻想 RPG 手游高清数字立绘风格（Japanese high-fantasy RPG digital illustration），"
         "精致细腻的深棕色细线稿搭配柔和数字厚涂上色，色彩典雅柔和、过渡顺滑通透，"
-        "暗部带有轻柔细腻的笔触与微弱排线质感，人物五官柔美精致、服饰层次华丽清晰"
+        "暗部带有轻柔细腻的笔触与微弱排线质感；青春轻快的经典日系动漫头身比（约 6~6.5 头身）、"
+        "柔和圆润灵动的大眼与精致柔和脸型（除非外貌明确写明成熟或年长，否则避免画得过于成熟或御姐化），服饰层次华丽清晰"
     ),
     "classic_ln": (
         "日系高质感二次元轻小说厚涂插画风格，精致细腻的五官刻画与服装材质层次，柔和电影级光影"
@@ -288,12 +289,12 @@ def build_portrait_prompt(
     ref_rule = ""
     if has_style_reference and has_reference:
         ref_rule = (
-            "参考图 1 仅作画风锚点（只学习其线稿、笔触、上色与色调，不要复制图 1 的人物长相、发型、服装、武器或姿势）；"
+            "参考图 1 仅作画风与比例锚点（学习其线稿、笔触、色调与青春日系头身比例，不要复制图 1 的人物长相、发型、服装、武器或姿势）；"
             "参考图 2 为目标角色，请保持参考图 2 的长相与发色并按参考图 1 的画风重绘。\n"
         )
     elif has_style_reference:
         ref_rule = (
-            "参考图 1 仅作画风锚点（严格学习其线稿质感、笔触、上色与色彩氛围，不要复制图 1 的人物长相、发型、服装、武器或姿势），"
+            "参考图 1 仅作画风与比例锚点（严格学习其线稿质感、笔触、上色、色彩氛围与青春日系头身比例，不要复制图 1 的人物长相、发型、服装、武器或姿势），"
             "请完全按下方角色设定绘制全新角色。\n"
         )
     elif has_reference:
@@ -301,12 +302,17 @@ def build_portrait_prompt(
 
     items_text = "、".join(character.inventory[:3]) if character.inventory else "贴合身份的随身道具"
     appearance = character.appearance or f"{character.race}{character.occupation}，神态生动有辨识度"
+    age_part = (
+        f"，约 {character.age} 岁"
+        if character.age and (character.age < 15 or character.age >= 45)
+        else ""
+    )
     extra_line = f"\n额外造型要求：{extra_hint.strip()}" if extra_hint.strip() else ""
     return (
         f"{ref_rule}"
         f"画风：{style_desc}。\n"
         "构图：日系角色立绘（半身至大半身舒展动态姿态，人物清晰突出），服装道具契合当前世界观，简洁柔和的氛围背景，画面无文字无水印。\n"
-        f"角色：{character.name}（{character.race} · {character.occupation}，约 {character.age} 岁）\n"
+        f"角色：{character.name}（{character.race} · {character.occupation}{age_part}）\n"
         f"外貌与着装：{appearance}\n"
         f"神态与性格：{character.personality}\n"
         f"随身元素：{items_text}"
