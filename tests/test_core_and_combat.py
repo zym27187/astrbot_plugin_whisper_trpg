@@ -187,6 +187,18 @@ def test_builtin_scenarios_load() -> None:
     assert "chapters_and_locations" in court.secret_outline
     assert repo.find_scenario("theran_starlight_court") is not None
 
+    sheep = repo.find_scenario("狂野逐羊")
+    assert sheep is not None
+    assert sheep.slug == "wild_sheep_chase"
+    assert sheep.title == "狂野逐羊"
+    assert sheep.rule_system == RuleSystem.DND5E_LITE
+    assert sheep.min_players == 2
+    assert sheep.max_players == 4
+    assert len(sheep.suggested_actions) == 3
+    assert "core_truth" in sheep.secret_outline
+    assert len(sheep.secret_outline.get("preset_enemies", [])) >= 4
+    assert repo.find_scenario("wild_sheep_chase") is not None
+
 
 @pytest.mark.asyncio
 async def test_storage_migrates_legacy_v01_schema_safely(tmp_path: Path) -> None:
