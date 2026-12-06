@@ -274,7 +274,7 @@ def test_builtin_scenarios_load() -> None:
     """验证内置 YAML 模组可正确加载与检索。"""
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
     items = repo.list_scenarios()
-    assert len(items) == 5
+    assert len(items) == 6
     for removed in ("midnight_belltower", "sunken_chapel", "night_train_404"):
         assert repo.find_scenario(removed) is None
 
@@ -340,6 +340,19 @@ def test_builtin_scenarios_load() -> None:
     assert "chapters_and_locations" in long_night.secret_outline
     assert len(long_night.secret_outline.get("preset_enemies", [])) >= 6
     assert repo.find_scenario("reign_of_long_night") is not None
+
+    zombie = repo.find_scenario("丧尸末日")
+    assert zombie is not None
+    assert zombie.slug == "zombie_trpg_apocalypse"
+    assert zombie.title == "哪怕是丧尸末日也要和大家一起跑团！"
+    assert zombie.rule_system == RuleSystem.COC7_LITE
+    assert zombie.min_players == 2
+    assert zombie.max_players == 5
+    assert len(zombie.suggested_actions) == 3
+    assert "core_truth" in zombie.secret_outline
+    assert "chapters_and_locations" in zombie.secret_outline
+    assert len(zombie.secret_outline.get("preset_enemies", [])) >= 4
+    assert repo.find_scenario("zombie_trpg_apocalypse") is not None
 
 
 @pytest.mark.asyncio
@@ -843,6 +856,7 @@ def test_expanded_scenarios_and_character_growth(monkeypatch: pytest.MonkeyPatch
         "isle_of_eternal_winter",
         "silent_elegy",
         "reign_of_long_night",
+        "zombie_trpg_apocalypse",
     } <= set(
         scenarios.keys()
     )
