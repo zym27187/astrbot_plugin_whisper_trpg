@@ -26,6 +26,200 @@ except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时�
     logger = logging.getLogger(__name__)
 
 
+class LlmSafetyBlockedError(RuntimeError):
+    """模型因内容安全策略或风控拒绝输入/输出时抛出的专用异常。"""
+
+    def __init__(
+        self,
+        message: str = "模型内容安全策略拦截",
+        *,
+        role: str = "",
+        provider_id: str = "",
+        reason: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.role = role
+        self.provider_id = provider_id
+        self.reason = reason
+
+
+_SAFETY_ERROR_KEYWORDS: tuple[str, ...] = (
+    "content_filter",
+    "content_policy_violation",
+    "content management policy",
+    "responsibleaipolicyviolation",
+    "moderation_blocked",
+    "prohibited_content",
+    "block_reason",
+    "blocked due to safety",
+    "blocked by safety",
+    "finish_reason.safety",
+    "finishreason.safety",
+    "safety_ratings",
+    "harm_category",
+    "safety settings",
+    "content filtering",
+    "data_inspection_failed",
+    "input_data_inspection_failed",
+    "output_data_inspection_failed",
+    "inappropriate content",
+    "sensitive content",
+    "content_risk",
+    "安全策略",
+    "内容安全",
+    "内容审核",
+    "违规内容",
+    "敏感内容",
+    "敏感词",
+    "风控拦截",
+    "审核未通过",
+)
+
+_SAFETY_FINISH_REASONS: tuple[str, ...] = (
+    "content_filter",
+    "safety",
+    "prohibited_content",
+    "blocklist",
+    "spii",
+    "sensitive",
+)
+
+_SAFETY_REFUSAL_PHRASES: tuple[str, ...] = (
+    "as an ai",
+    "as a language model",
+    "i cannot fulfill",
+    "i can't fulfill",
+    "i cannot assist with",
+    "i can't assist with",
+    "i cannot comply",
+    "i can't comply",
+    "i cannot generate",
+    "i can't generate",
+    "i must decline",
+    "unable to fulfill this request",
+    "unable to assist with this request",
+    "cannot process this request",
+    "against my safety",
+    "safety guidelines",
+    "safety policy",
+    "content policy",
+    "content moderation",
+    "prohibited content",
+    "violates my",
+    "i'm sorry, but i cannot",
+    "i apologize, but i cannot",
+    "作为人工智能",
+    "作为一名ai",
+    "作为一个ai",
+    "作为ai",
+    "作为语言模型",
+    "作为大型语言模型",
+    "安全策略",
+    "安全准则",
+    "安全规范",
+    "内容安全",
+    "内容审核",
+    "使用政策",
+    "社区规范",
+    "相关法律法规",
+    "不适合生成",
+    "不能生成此类",
+    "无法生成此类",
+    "无法满足该请求",
+    "无法满足这个请求",
+    "无法满足您的请求",
+    "无法协助完成",
+    "无法提供此类",
+    "违反安全",
+    "涉及敏感",
+    "涉及违规",
+    "涉及色情",
+    "涉及低俗",
+    "请更换话题",
+    "换个话题",
+)
+
+_ZH_APOLOGY_REFUSAL_RE = re.compile(
+    r"^(?:很?抱歉|非常抱歉|对不起)[，,。！!\s]*"
+    r"(?:我无法|我不能|暂无法|无法为您|不能为您).{0,24}"
+    r"(?:请求|要求|生成|提供|协助|处理|回答|回应|创作|配合)"
+)
+
+
+def is_safety_error(exc: BaseException) -> bool:
+    """判断异常是否属于大模型内容安全策略/风控拦截。"""
+    if isinstance(exc, LlmSafetyBlockedError):
+        return True
+    candidates = [exc]
+    if exc.__cause__ is not None:
+        candidates.append(exc.__cause__)
+    for item in candidates:
+        if isinstance(item, LlmSafetyBlockedError):
+            return True
+        haystack = f"{type(item).__name__} {item}".lower()
+        if any(kw in haystack for kw in _SAFETY_ERROR_KEYWORDS):
+            return True
+    return False
+
+
+def is_safety_refusal_text(raw_text: str) -> bool:
+    """判断未返回合法 JSON 的模型纯文本输出是否属于内容安全拒答（避免将拒答正文落库）。"""
+    text = (raw_text or "").strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    if any(phrase in lowered for phrase in _SAFETY_REFUSAL_PHRASES):
+        return True
+    return bool(_ZH_APOLOGY_REFUSAL_RE.search(text))
+
+
+def _get_field(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _detect_response_safety_block(resp: Any) -> str:
+    """从 AstrBot LLMResponse 及其 raw_completion 中检查是否存在安全策略拦截标记。"""
+    if resp is None:
+        return ""
+    raw_completion = _get_field(resp, "raw_completion")
+    for obj in (resp, raw_completion):
+        if obj is None:
+            continue
+        finish_reason = _get_field(obj, "finish_reason")
+        if finish_reason:
+            fr_str = str(finish_reason).strip().lower()
+            if any(tok in fr_str for tok in _SAFETY_FINISH_REASONS):
+                return f"finish_reason={finish_reason}"
+
+        choices = _get_field(obj, "choices")
+        if isinstance(choices, (list, tuple)) and choices:
+            c0_fr = _get_field(choices[0], "finish_reason")
+            if c0_fr:
+                fr_str = str(c0_fr).strip().lower()
+                if any(tok in fr_str for tok in _SAFETY_FINISH_REASONS):
+                    return f"finish_reason={c0_fr}"
+
+        candidates = _get_field(obj, "candidates")
+        if isinstance(candidates, (list, tuple)) and candidates:
+            cand_fr = _get_field(candidates[0], "finish_reason")
+            if cand_fr:
+                fr_str = str(cand_fr).strip().lower()
+                if any(tok in fr_str for tok in _SAFETY_FINISH_REASONS):
+                    return f"finish_reason={cand_fr}"
+
+        prompt_feedback = _get_field(obj, "prompt_feedback")
+        block_reason = _get_field(prompt_feedback, "block_reason")
+        if block_reason:
+            br_str = str(block_reason).strip().upper()
+            if br_str and br_str not in ("0", "NONE", "BLOCK_REASON_UNSPECIFIED"):
+                return f"block_reason={block_reason}"
+    return ""
+
+
 def format_llm_error(exc: BaseException) -> str:
     """将 LLM 调用异常格式化为人类可读的简明原因（避免裸 TimeoutError 为空串）。
 
@@ -35,6 +229,10 @@ def format_llm_error(exc: BaseException) -> str:
     Returns:
         适合日志与群聊提示展示的简短错误说明。
     """
+    if is_safety_error(exc):
+        if isinstance(exc, LlmSafetyBlockedError) and exc.role:
+            return f"模型内容安全策略拦截（role={exc.role}）"
+        return "模型内容安全策略拦截"
     err_type = type(exc).__name__
     detail = str(exc).strip()
     is_timeout = isinstance(exc, TimeoutError) or "timeout" in err_type.lower()
@@ -128,6 +326,29 @@ class AstrBotLlmBackend:
             )
             logger.warning(msg)
             raise TimeoutError(msg) from exc
+        except Exception as exc:
+            if is_safety_error(exc):
+                msg = f"模型内容安全策略拦截（role={role}，provider={provider_id}）"
+                logger.warning("%s: %s", msg, str(exc)[:200])
+                raise LlmSafetyBlockedError(
+                    msg,
+                    role=role,
+                    provider_id=provider_id,
+                    reason=str(exc)[:160],
+                ) from exc
+            raise
+        block_reason = _detect_response_safety_block(resp)
+        if block_reason:
+            msg = (
+                f"模型内容安全策略拦截（role={role}，provider={provider_id}，{block_reason}）"
+            )
+            logger.warning(msg)
+            raise LlmSafetyBlockedError(
+                msg,
+                role=role,
+                provider_id=provider_id,
+                reason=block_reason,
+            )
         text = getattr(resp, "completion_text", None)
         if text is None:
             return str(resp)

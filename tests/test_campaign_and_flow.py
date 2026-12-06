@@ -16,7 +16,12 @@ from astrbot_plugin_whisper_trpg.core.models import (
 from astrbot_plugin_whisper_trpg.core.scenarios import ScenarioRepository
 from astrbot_plugin_whisper_trpg.core.storage import TrpgStorage
 from astrbot_plugin_whisper_trpg.llm import (
+    AstrBotLlmBackend,
+    LlmSafetyBlockedError,
     TrpgLlmService,
+    format_llm_error,
+    is_safety_error,
+    is_safety_refusal_text,
 )
 from astrbot_plugin_whisper_trpg.orchestrator import (
     OrchestratorConfig,
@@ -1885,6 +1890,258 @@ async def test_turn_cancelled_during_pov_proposals_leaves_no_orphan_turn_and_rec
         assert await storage2.get_all_turns(int(camp.id)) == []
     finally:
         await storage2.close()
+
+
+@pytest.mark.asyncio
+async def test_safety_policy_hard_block_and_soft_refusal_clear_whisper_queue(
+    tmp_path: Path,
+) -> None:
+    """验证硬性风控异常、finish_reason 安全拦截与软拒绝纯文本均会被识别拦截并清空低语队列防卡死。"""
+
+    # 1. AstrBotLlmBackend 识别服务商风控异常与 finish_reason / block_reason 安全拦截
+    class FakeSafetyContext:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def get_current_chat_provider_id(self, umo: str) -> str:
+            return "demo/provider"
+
+        def get_all_providers(self) -> list[object]:
+            return []
+
+        async def llm_generate(self, **kwargs: object) -> object:
+            if self.mode == "api_error":
+                raise RuntimeError("Error code: 400 - content_filter triggered")
+            if self.mode == "openai_finish_reason":
+                return type(
+                    "Resp",
+                    (),
+                    {
+                        "completion_text": "",
+                        "raw_completion": {
+                            "choices": [{"finish_reason": "content_filter"}]
+                        },
+                    },
+                )()
+            if self.mode == "gemini_block_reason":
+                return type(
+                    "Resp",
+                    (),
+                    {
+                        "completion_text": "",
+                        "raw_completion": {
+                            "prompt_feedback": {"block_reason": "PROHIBITED_CONTENT"}
+                        },
+                    },
+                )()
+            return type("Resp", (), {"completion_text": "ok", "raw_completion": None})()
+
+    for mode in ("api_error", "openai_finish_reason", "gemini_block_reason"):
+        real_backend = AstrBotLlmBackend(
+            FakeSafetyContext(mode), dm_provider_id="demo/provider"
+        )
+        with pytest.raises(LlmSafetyBlockedError) as exc_info:
+            await real_backend.complete(
+                role="pov", umo="g:1", system_prompt="sys", user_prompt="usr"
+            )
+        assert is_safety_error(exc_info.value)
+        assert "内容安全策略拦截" in format_llm_error(exc_info.value)
+
+    # 2. 软拒绝识别精准且不误伤正常跑团叙事
+    assert is_safety_refusal_text("抱歉，我无法满足该请求，这违反了安全策略。")
+    assert is_safety_refusal_text("I'm sorry, but I cannot fulfill this request.")
+    assert not is_safety_refusal_text("抱歉，酒馆老板摇头说他并不知道密室暗门的位置。")
+    assert not is_safety_refusal_text("")
+
+    # 3. 端到端回合：硬风控异常 + POV 软拒绝 + DM 软拒绝均不落库、不中毒队列，随后正常 /w 可直接推进
+    class SafetyScriptedBackend(FakeLlmBackend):
+        def __init__(self, steps: list[object]) -> None:
+            super().__init__([])
+            self._steps = list(steps)
+            self.call_count = 0
+
+        async def complete(
+            self, *, role: str, umo: str, system_prompt: str, user_prompt: str
+        ) -> str:
+            self.call_count += 1
+            step = self._steps.pop(0)
+            if isinstance(step, BaseException):
+                raise step
+            return str(step)
+
+    backend = SafetyScriptedBackend(
+        steps=[
+            # 场景 A：单条低语触发硬风控异常（POV 抛 content_filter）
+            RuntimeError("BadRequestError: data_inspection_failed - inappropriate content"),
+            # 场景 B：多人低语中某条触发 POV 软拒绝（应立即拦截，不发起第 2 次 JSON 纠错重试）
+            "抱歉，我无法满足这个请求，因为这涉及违规内容。",
+            # 场景 C：DM 阶段软拒绝（应拦截不落库）
+            json.dumps(
+                {"monologue": "我先试着探查一下门口。", "action": "走向门口仔细检查"},
+                ensure_ascii=False,
+            ),
+            "As an AI language model, I cannot generate this content due to safety policy.",
+            # 场景 D：随后正常低语完整结算通过（POV -> DM -> 下轮 POV 预设）
+            json.dumps(
+                {"monologue": "总算清静了，按正常路线查案吧。", "action": "检查大厅桌面上的旧账本"},
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "你翻开沾满灰尘的旧账本，里面夹着一张标注着钟楼暗格的纸条。",
+                    "state_patch": {"add_clues": ["钟楼暗格纸条"]},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "reaction": "果然有线索！",
+                    "proposed_actions": ["前往钟楼暗格", "继续翻查柜台", "询问守夜人"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+
+    storage = TrpgStorage(tmp_path / "safety.db")
+    messenger = FakeMessenger()
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
+            whisper_collect_seconds=30,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:88001"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        orch._config.pov_mode = "dm_only"
+        await orch.start_campaign(umo)
+        orch._config.pov_mode = "dual_llm"
+
+        # 场景 A：单条低语硬拦截 -> 清空队列，恢复 WAITING_WHISPERS，turn_count 仍为 0
+        await orch.submit_whisper(umo, "u1", "玩家甲", "一些触发硬风控的内容")
+        await orch.trigger_resolve_now(umo)
+        camp_a = await storage.get_active_campaign(umo)
+        assert camp_a is not None
+        assert camp_a.phase == CampaignPhase.WAITING_WHISPERS
+        assert camp_a.turn_count == 0
+        assert orch._pending_whispers.get(umo) == {}
+        assert "内容安全策略" in messenger.sent[-1][1].text
+        assert "已自动清除该条异常低语" in messenger.sent[-1][1].text
+
+        # 场景 B：多人低语触发 POV 软拒绝 -> 仅调用 1 次 LLM（无浪费纠错重试），清空全部待结算低语
+        calls_before_b = backend.call_count
+        await orch.submit_whisper(umo, "u1", "玩家甲", "正常观察窗外")
+        await orch.submit_whisper(umo, "u2", "玩家乙", "触发软拒绝的内容")
+        await orch.trigger_resolve_now(umo)
+        assert backend.call_count == calls_before_b + 1
+        camp_b = await storage.get_active_campaign(umo)
+        assert camp_b is not None and camp_b.turn_count == 0
+        assert camp_b.phase == CampaignPhase.WAITING_WHISPERS
+        assert orch._pending_whispers.get(umo) == {}
+        assert "汇总的 2 条低语" in messenger.sent[-1][1].text
+        assert "已清空本轮待结算低语队列" in messenger.sent[-1][1].text
+
+        # 场景 C：DM 阶段软拒绝 -> 绝不把拒答文本作为剧情落库，队列已清空
+        await orch.submit_whisper(umo, "u1", "玩家甲", "走到门口看看")
+        await orch.trigger_resolve_now(umo)
+        camp_c = await storage.get_active_campaign(umo)
+        assert camp_c is not None and camp_c.turn_count == 0
+        assert await storage.get_all_turns(int(camp_c.id or 0)) == []
+        assert orch._pending_whispers.get(umo) == {}
+        assert "内容安全策略" in messenger.sent[-1][1].text
+
+        # 场景 D：随后正常低语可直接顺利结算推进到第 1 回合
+        await orch.submit_whisper(umo, "u1", "玩家甲", "翻看大厅桌面上的旧账本")
+        await orch.trigger_resolve_now(umo)
+        camp_d = await storage.get_active_campaign(umo)
+        assert camp_d is not None and camp_d.turn_count == 1
+        assert "钟楼暗格纸条" in camp_d.world_state.clues
+        assert "旧账本" in camp_d.world_state.current_narration
+    finally:
+        await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_whisper_retract_and_admin_clear_pending_whispers(tmp_path: Path) -> None:
+    """验证 `/w 撤回` 撤回本人待结算低语、不误伤含撤回字样的正常行动，以及管理员清空队列。"""
+    storage = TrpgStorage(tmp_path / "retract.db")
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(FakeLlmBackend([])),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            adapt_persona_to_scenario=False,
+            whisper_collect_seconds=30,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:88002"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.start_campaign(umo)
+
+        # 两人提交低语
+        await orch.submit_whisper(umo, "u1", "玩家甲", "点燃火把照亮走廊")
+        await orch.submit_whisper(umo, "u2", "玩家乙", "侧耳倾听门后动静")
+        camp = await storage.get_active_campaign(umo)
+        assert camp is not None and camp.phase == CampaignPhase.COLLECTING
+        assert set(orch._pending_whispers[umo].keys()) == {"u1", "u2"}
+
+        # 玩家甲撤回本人低语，玩家乙保留
+        r1 = await orch.submit_whisper(umo, "u1", "玩家甲", "撤回")
+        assert r1 is not None and "已撤回" in r1.text and "还剩 1 条" in r1.text
+        assert set(orch._pending_whispers[umo].keys()) == {"u2"}
+
+        # 玩家甲再次撤回应提示无待结算低语
+        r1_again = await orch.submit_whisper(umo, "u1", "玩家甲", "撤回")
+        assert r1_again is not None and "尚未发送待结算" in r1_again.text
+
+        # 玩家乙也撤回 -> 队列为空并恢复 WAITING_WHISPERS
+        r2 = await orch.submit_whisper(umo, "u2", "玩家乙", "取消")
+        assert r2 is not None and "队列已空" in r2.text
+        camp_after = await storage.get_active_campaign(umo)
+        assert camp_after is not None and camp_after.phase == CampaignPhase.WAITING_WHISPERS
+
+        # 正常包含“撤回”字样的动作不应被误判为撤回命令
+        r_normal = await orch.submit_whisper(umo, "u1", "玩家甲", "撤回掩体后方拉弓警戒")
+        assert r_normal is not None and "低语" in r_normal.text
+        assert "u1" in orch._pending_whispers[umo]
+
+        # 再加一条后由管理员一键清空低语队列
+        await orch.submit_whisper(umo, "u2", "玩家乙", "举盾挡在前面")
+        r_clear = await orch.clear_pending_whispers(umo)
+        assert "已清空当前待结算的 2 条低语" in r_clear.text
+        assert orch._pending_whispers[umo] == {}
+        camp_cleared = await storage.get_active_campaign(umo)
+        assert camp_cleared is not None and camp_cleared.phase == CampaignPhase.WAITING_WHISPERS
+
+        r_clear_empty = await orch.clear_pending_whispers(umo)
+        assert "本来就是空的" in r_clear_empty.text
+    finally:
+        await orch.shutdown()
+
 
 
 

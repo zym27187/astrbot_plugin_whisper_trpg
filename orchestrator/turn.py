@@ -51,7 +51,7 @@ from ..core.rules import (
     record_check_growth,
 )
 from ..core.storage import build_snapshot
-from ..llm import format_llm_error
+from ..llm import format_llm_error, is_safety_error
 from ..render.image_gen import evaluate_key_moment
 from .types import ForwardSegment, ReplyPayload
 
@@ -62,6 +62,9 @@ except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时�
 
 
 _CAST_MARKER_RE = re.compile(r"【主动释放技能：([^｜】]+)")
+_WHISPER_RETRACT_KEYWORDS: frozenset[str] = frozenset(
+    {"撤回", "取消", "撤销", "cancel", "undo"}
+)
 
 
 class TurnMixin:
@@ -109,6 +112,9 @@ class TurnMixin:
         cleaned = content.strip()
         if not cleaned:
             return ReplyPayload(text="💬 请在低语后附上你的指挥建议，例如：`/w 先躲在柱子后观察门缝`")
+
+        if cleaned.lower() in _WHISPER_RETRACT_KEYWORDS:
+            return await self.retract_whisper(group_umo, user_id=user_id)
 
         trigger_now = False
         reply: ReplyPayload | None = None
@@ -310,6 +316,63 @@ class TurnMixin:
         if trigger_now:
             await self.resolve_turn(group_umo)
         return reply
+
+    async def retract_whisper(self, group_umo: str, *, user_id: str) -> ReplyPayload:
+        """撤回发言者本人当前尚未结算的待提交低语。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前群聊没有进行中的跑团。")
+            if campaign.phase == CampaignPhase.RESOLVING:
+                return ReplyPayload(text="⏳ 当前回合已在结算中，无法撤回本轮低语。")
+
+            bucket = self._pending_whispers.get(group_umo)
+            if not bucket or user_id not in bucket:
+                return ReplyPayload(text="ℹ️ 你本回合尚未发送待结算的低语，无需撤回。")
+
+            bucket.pop(user_id, None)
+            remaining = len(bucket)
+            if remaining == 0:
+                self._cancel_collect_task(group_umo)
+                if campaign.phase == CampaignPhase.COLLECTING:
+                    campaign.phase = CampaignPhase.WAITING_WHISPERS
+                    await self._storage.save_campaign(campaign)
+                if campaign.phase == CampaignPhase.WAITING_WHISPERS:
+                    self._maybe_schedule_idle_advance(group_umo)
+                return ReplyPayload(
+                    text="↩️ 已撤回你本回合的待结算低语（待结算队列已空，已恢复等待低语状态）。"
+                )
+            return ReplyPayload(
+                text=f"↩️ 已撤回你本回合的待结算低语（当前还剩 {remaining} 条声音待结算）。"
+            )
+
+    async def clear_pending_whispers(self, group_umo: str) -> ReplyPayload:
+        """清空当前群聊所有待结算低语并恢复等待态（常用于清理异常低语防卡死）。"""
+        async with self._get_lock(group_umo):
+            campaign = await self._storage.get_active_campaign(group_umo)
+            if campaign is None:
+                return ReplyPayload(text="ℹ️ 当前群聊没有进行中的跑团。")
+            if campaign.phase == CampaignPhase.RESOLVING:
+                return ReplyPayload(text="⏳ 当前回合正在结算中，请稍候再试。")
+
+            bucket = self._pending_whispers.get(group_umo) or {}
+            cleared_count = len(bucket)
+            self._pending_whispers[group_umo] = {}
+            self._cancel_collect_task(group_umo)
+            if campaign.phase == CampaignPhase.COLLECTING:
+                campaign.phase = CampaignPhase.WAITING_WHISPERS
+                await self._storage.save_campaign(campaign)
+            if campaign.phase == CampaignPhase.WAITING_WHISPERS:
+                self._maybe_schedule_idle_advance(group_umo)
+
+            if cleared_count == 0:
+                return ReplyPayload(text="ℹ️ 当前没有待结算的低语，队列本来就是空的。")
+            return ReplyPayload(
+                text=(
+                    f"🧹 已清空当前待结算的 {cleared_count} 条低语，"
+                    "团状态已恢复等待低语，大家可重新发送 `/w`。"
+                )
+            )
 
     def _start_collect_timer(self, group_umo: str) -> None:
         self._cancel_collect_task(group_umo)
@@ -1362,20 +1425,54 @@ class TurnMixin:
                 if self._closing or not self._storage.is_initialized:
                     logger.info("插件正在关闭，已中止未完成的回合结算（%s）", err_desc)
                     return
-                logger.exception("跑团回合结算发生异常，自动恢复等待态: %s", err_desc)
-                # 恢复等待低语状态；若非自动推进则保留未消费低语，避免状态机锁死
-                campaign.phase = CampaignPhase.WAITING_WHISPERS
+
+                # 从数据库重读结算前的干净团状态并恢复为 WAITING_WHISPERS，避免阶段 2 失败时落盘半残战斗数据
                 try:
-                    await self._storage.save_campaign(campaign)
+                    fresh_campaign = await self._storage.get_active_campaign(group_umo)
+                    target_campaign = fresh_campaign if fresh_campaign is not None else campaign
+                    target_campaign.phase = CampaignPhase.WAITING_WHISPERS
+                    await self._storage.save_campaign(target_campaign)
                 except Exception as save_exc:
                     logger.warning("回合异常回滚保存团状态失败: %s", save_exc)
                     return
+
+                if is_safety_error(exc):
+                    logger.warning(
+                        "跑团回合结算触发模型安全策略拦截，已清空本轮待结算低语防卡死: %s",
+                        err_desc,
+                    )
+                    # 绝不将触发风控的低语塞回队列，避免后续回合持续中毒卡死
+                    self._pending_whispers[group_umo] = {}
+                    self._maybe_schedule_idle_advance(group_umo)
+                    if autonomous:
+                        safety_text = (
+                            f"🛡️ 本轮自主推演触发了模型内容安全策略被拦截（{err_desc}），本回合尚未生效。\n"
+                            "请发送 `/w <更温和的行动建议>` 调整剧情方向后继续。"
+                        )
+                    elif len(whispers) <= 1:
+                        safety_text = (
+                            f"🛡️ 本回合的低语触发了模型内容安全策略被拦截（{err_desc}），本回合尚未生效。\n"
+                            "🧹 为避免卡死回合，已自动清除该条异常低语，请换一种更温和的表达重新发送 `/w`。"
+                        )
+                    else:
+                        safety_text = (
+                            f"🛡️ 本回合汇总的 {len(whispers)} 条低语中存在触发模型内容安全策略的内容（{err_desc}），本回合尚未生效。\n"
+                            "🧹 为避免异常内容反复卡住回合，已清空本轮待结算低语队列，请大家换用更温和的表达重新发送 `/w`。"
+                        )
+                    await self._messenger.send(
+                        group_umo,
+                        ReplyPayload(text=safety_text),
+                    )
+                    return
+
+                logger.exception("跑团回合结算发生异常，自动恢复等待态: %s", err_desc)
+                # 常规临时故障（如超时/网络抖动）：保留未消费低语便于直接重试
                 if not autonomous:
                     self._pending_whispers[group_umo] = {w.user_id: w for w in whispers}
                 hint = (
                     "可发送 `/w <建议>` 指挥或 `/trpg 立即行动` 重试。"
                     if autonomous
-                    else "已保留大家的脑内低语，可稍后发送 `/trpg 立即行动` 重试，或补充新低语。"
+                    else "已保留大家的脑内低语，可稍后发送 `/trpg 立即行动` 重试，或发送 `/w 撤回` / 补充新低语。"
                 )
                 await self._messenger.send(
                     group_umo,

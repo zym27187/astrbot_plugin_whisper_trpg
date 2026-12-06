@@ -41,7 +41,7 @@ from .render.image_gen import (
     "astrbot_plugin_whisper_trpg",
     "zym27187",
     "以 Bot 为第一视角主角、DM LLM 主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
-    "0.3.3",
+    "0.3.4",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
@@ -671,6 +671,11 @@ class WhisperTrpgPlugin(Star):
             if not self._is_manager(event):
                 return ReplyPayload(text="⚠️ 仅管理员可执行强制 `/trpg 结束`。")
             return await self.orchestrator.end_campaign(umo)
+
+        if sub in ("清空低语", "清理低语", "清空队列", "clear_whispers"):
+            if self._restrict_sensitive_commands and not self._is_manager(event):
+                return ReplyPayload(text="⚠️ 为防大群误触，仅管理员可执行 `/trpg 清空低语`。")
+            return await self.orchestrator.clear_pending_whispers(umo)
 
         if sub in ("立即行动", "行动", "结算", "go", "resolve"):
             return await self.orchestrator.trigger_resolve_now(

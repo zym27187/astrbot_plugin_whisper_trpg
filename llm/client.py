@@ -12,10 +12,13 @@ from .backend import (
     DmAdjudicationResult,
     DmResolutionResult,
     LlmBackend,
+    LlmSafetyBlockedError,
     PovDecisionResult,
     PovSceneProposal,
     extract_json_object,
     format_llm_error,
+    is_safety_error,
+    is_safety_refusal_text,
     pick_random_mutator,
 )
 from .creation_prompts import CreationLlmMixin
@@ -31,12 +34,15 @@ __all__ = [
     "DmAdjudicationResult",
     "DmResolutionResult",
     "LlmBackend",
+    "LlmSafetyBlockedError",
     "PovDecisionResult",
     "PovSceneProposal",
     "SCENARIO_MUTATOR_POOL",
     "TrpgLlmService",
     "extract_json_object",
     "format_llm_error",
+    "is_safety_error",
+    "is_safety_refusal_text",
     "pick_random_mutator",
 ]
 
@@ -69,6 +75,13 @@ class TrpgLlmService(CreationLlmMixin, PlayLlmMixin):
         parsed = extract_json_object(raw)
         if parsed is not None:
             return parsed, raw
+        if is_safety_refusal_text(raw):
+            logger.warning("LLM 返回内容安全软拒绝文本（role=%s），已拦截避免落库", role)
+            raise LlmSafetyBlockedError(
+                f"模型安全策略拒绝响应（role={role}）",
+                role=role,
+                reason=raw[:160],
+            )
 
         retry_prompt = (
             "你上一次的输出不是合法 JSON。请严格只输出一个合法 JSON 对象，不要包含多余解释。\n"
@@ -80,7 +93,15 @@ class TrpgLlmService(CreationLlmMixin, PlayLlmMixin):
             system_prompt=system_prompt,
             user_prompt=retry_prompt,
         )
-        return extract_json_object(raw_retry), raw_retry
+        parsed_retry = extract_json_object(raw_retry)
+        if parsed_retry is None and is_safety_refusal_text(raw_retry):
+            logger.warning("LLM 重试后仍返回内容安全软拒绝文本（role=%s），已拦截避免落库", role)
+            raise LlmSafetyBlockedError(
+                f"模型安全策略拒绝响应（role={role}）",
+                role=role,
+                reason=raw_retry[:160],
+            )
+        return parsed_retry, raw_retry
 
     def _build_pov_persona_prefix(
         self,
