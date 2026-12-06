@@ -536,7 +536,12 @@ async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
         assert "深棕色细线稿" in str(portrait_call["prompt"])
         assert "深棕色细线稿" in str(cg_call["prompt"])
         assert "柔和数字厚涂上色" in str(portrait_call["prompt"])
-        assert len(cg_call["reference_paths"]) == 2
+        assert portrait_call["reference_paths"] and portrait_call["reference_paths"][0].endswith(
+            "style_anchor_granblue.png"
+        )
+        # 默认内置碧蓝幻想画风锚点 + 主角立绘 + 队友张三立绘 = 3 张参考图
+        assert len(cg_call["reference_paths"]) == 3
+        assert cg_call["reference_paths"][0].endswith("style_anchor_granblue.png")
         assert "偏日系" in str(cg_call["prompt"]) or "日系" in str(cg_call["prompt"])
         assert any("实况关键 CG" in m[1].segments[0].sender for m in messenger.sent if m[1].segments)
 
@@ -1382,6 +1387,13 @@ async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: 
         assert "严禁画成大头特写" in c_prompt
         # 验证场景剧情在提示词中的权重排在附带角色参考图之前
         assert c_prompt.index("【场景与剧情画面】") < c_prompt.index("【附带参考图说明】")
+
+        # 5. 验证 image_style_reference_path="off" 可显式关闭默认内置锚点图
+        orch._config.image_style_preset = DEFAULT_IMAGE_STYLE_PRESET
+        orch._config.image_style_reference_path = ""
+        assert orch._resolve_style_reference_path().endswith("style_anchor_granblue.png")
+        orch._config.image_style_reference_path = "off"
+        assert orch._resolve_style_reference_path() == ""
     finally:
         await orch.shutdown()
 

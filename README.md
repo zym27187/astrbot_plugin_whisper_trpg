@@ -90,7 +90,7 @@
 - `pov_mode`：`dual_llm`（默认双引擎沉浸）或 `dm_only`（单 DM 省 Token）。
 - `enable_replay_mutator`：多周目自动启用逻辑自洽扭曲词缀（默认 `true`，仅在当前周目持久化生效）。
 - `enable_gpt_image` / `image_provider_ids`：启用 GPT 异步生图并下拉选择 AstrBot 生图 Provider（支持顺序回退）。
-- `image_style_preset` / `image_style_custom_prompt`：立绘与场景 CG 统一画风预设（默认 `granblue_painterly` 碧蓝幻想系正统日系奇幻手游立绘风，可选 `classic_ln` / `cel_anime` / `dark_gothic` / `custom`）及自定义画风补充词。
+- `image_style_preset` / `image_style_custom_prompt` / `image_style_reference_path`：立绘与场景 CG 统一画风预设（默认 `granblue_painterly` 并自动启用内置碧蓝幻想画风锚点图，可选 `classic_ln` / `cel_anime` / `dark_gothic` / `custom`，填 `off` 可关闭内置锚点图或指定自定义锚点图路径）。
 - `cg_cooldown_turns` / `max_auto_cg_per_campaign`：常规关键节点 CG 最小冷却回合（默认 `2`）与单局自动 CG 硬上限（默认 `8` 张）。
 - `use_forward_message`：是否将所有跑团消息打包为需点开的多分段合并转发聊天记录（默认 `true`，防刷屏）。
 - `default_rule_system`：`dnd5e_lite`（默认）/ `coc7_lite` / `freeform`。

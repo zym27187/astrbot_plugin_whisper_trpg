@@ -16,8 +16,17 @@ from ..core.models import (
     PartyMemberStatus,
 )
 from ..core.rules import format_character_text
-from ..render.image_gen import build_portrait_prompt, build_scene_cg_prompt, save_validated_png
+from ..render.image_gen import (
+    DEFAULT_IMAGE_STYLE_PRESET,
+    build_portrait_prompt,
+    build_scene_cg_prompt,
+    save_validated_png,
+)
 from .types import ForwardSegment, ReplyPayload
+
+_BUILTIN_GRANBLUE_STYLE_ANCHOR = (
+    Path(__file__).resolve().parent.parent / "assets" / "style_anchor_granblue.png"
+)
 
 try:
     from astrbot.api import logger
@@ -58,10 +67,18 @@ class MediaMixin:
 
     def _resolve_style_reference_path(self) -> str:
         raw = str(getattr(self._config, "image_style_reference_path", "") or "").strip()
-        if not raw:
+        if raw.lower() in ("off", "none", "false", "0", "disable"):
             return ""
-        p = Path(raw)
-        return str(p) if p.is_file() else ""
+        if raw:
+            p = Path(raw)
+            return str(p) if p.is_file() else ""
+        preset = str(
+            getattr(self._config, "image_style_preset", DEFAULT_IMAGE_STYLE_PRESET)
+            or DEFAULT_IMAGE_STYLE_PRESET
+        ).strip().lower()
+        if preset == DEFAULT_IMAGE_STYLE_PRESET and _BUILTIN_GRANBLUE_STYLE_ANCHOR.is_file():
+            return str(_BUILTIN_GRANBLUE_STYLE_ANCHOR)
+        return ""
 
     def _schedule_portrait_generation(
         self,

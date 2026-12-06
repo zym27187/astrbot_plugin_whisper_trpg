@@ -288,12 +288,13 @@ def build_portrait_prompt(
     ref_rule = ""
     if has_style_reference and has_reference:
         ref_rule = (
-            "参考图 1 仅作画风锚点（只学习笔触与色调，不复制其人物与服饰）；"
-            "参考图 2 为目标角色，请保持其长相与发色并按参考图 1 的画风重绘。\n"
+            "参考图 1 仅作画风锚点（只学习其线稿、笔触、上色与色调，不要复制图 1 的人物长相、发型、服装、武器或姿势）；"
+            "参考图 2 为目标角色，请保持参考图 2 的长相与发色并按参考图 1 的画风重绘。\n"
         )
     elif has_style_reference:
         ref_rule = (
-            "参考图 1 仅作画风锚点（只学习线稿、上色与色调，不要复制其中的人物、服饰或姿势），请按下方设定绘制新角色。\n"
+            "参考图 1 仅作画风锚点（严格学习其线稿质感、笔触、上色与色彩氛围，不要复制图 1 的人物长相、发型、服装、武器或姿势），"
+            "请完全按下方角色设定绘制全新角色。\n"
         )
     elif has_reference:
         ref_rule = "请保持参考图人物的脸型、发色、瞳色与气质，按下方画风重绘。\n"
@@ -349,7 +350,9 @@ def build_scene_cg_prompt(
     ref_blocks: list[str] = []
     start_idx = 1
     if has_style_reference:
-        ref_blocks.append("- 参考图 1（画风锚点）：仅学习画风与色调，不要把图 1 角色画入场景。")
+        ref_blocks.append(
+            "- 参考图 1（画风锚点）：仅学习其线稿、笔触与上色画风，不要把图 1 中的人物或服饰画入场景。"
+        )
         start_idx = 2
     if ref_labels:
         for idx, label in enumerate(ref_labels, start=start_idx):
