@@ -29,7 +29,12 @@ from .orchestrator.adapters import (
     build_manual_payload,
 )
 from .render.card_renderer import CharacterCardRenderer
-from .render.image_gen import AstrBotGptImageBackend, _download_bytes, _safe_b64decode
+from .render.image_gen import (
+    DEFAULT_IMAGE_STYLE_PRESET,
+    AstrBotGptImageBackend,
+    _download_bytes,
+    _safe_b64decode,
+)
 
 
 @register(
@@ -111,6 +116,13 @@ class WhisperTrpgPlugin(Star):
             suppress_default_chat=bool(config.get("suppress_default_chat", True)),
             enable_card_image=bool(config.get("enable_card_image", True)),
             enable_gpt_image=bool(config.get("enable_gpt_image", False)),
+            image_style_preset=str(
+                config.get("image_style_preset", DEFAULT_IMAGE_STYLE_PRESET)
+                or DEFAULT_IMAGE_STYLE_PRESET
+            ),
+            image_style_custom_prompt=str(
+                config.get("image_style_custom_prompt", "") or ""
+            ),
             cg_cooldown_turns=max(
                 0,
                 int(

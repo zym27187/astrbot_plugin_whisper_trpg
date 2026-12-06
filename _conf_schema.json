@@ -131,6 +131,25 @@
     "hint": "直接复用 AstrBot 中已配置的支持图片输出 LLM Provider（无需重复填 Key），留空则不自动生图。",
     "_special": "select_providers"
   },
+  "image_style_preset": {
+    "description": "立绘与场景 CG 统一画风预设",
+    "type": "string",
+    "default": "granblue_painterly",
+    "options": [
+      "granblue_painterly",
+      "classic_ln",
+      "cel_anime",
+      "dark_gothic",
+      "custom"
+    ],
+    "hint": "全规则（COC/DND/自由叙事）统一画风，仅按规则微调冷暖光影氛围。granblue_painterly=碧蓝幻想系古典手绘厚涂水彩立绘风（默认）；classic_ln=经典轻小说厚涂风；cel_anime=清透剧场版赛璐璐动画风；dark_gothic=暗黑哥特油画风；custom=完全使用下方自定义画风。"
+  },
+  "image_style_custom_prompt": {
+    "description": "自定义画风描述（或预设补充词）",
+    "type": "string",
+    "default": "",
+    "hint": "当上方预设选为 custom 时作为完整主画风生效；选择内置预设时若填写本项，则会作为额外画风强调附加在预设后（留空则纯用预设）。"
+  },
   "image_request_timeout_seconds": {
     "description": "单次 GPT 生图超时时间（秒）",
     "type": "int",

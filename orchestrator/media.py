@@ -74,6 +74,8 @@ class MediaMixin:
             char_snapshot,
             extra_hint=extra_hint,
             has_reference=bool(reference_path),
+            style_preset=self._config.image_style_preset,
+            custom_style_prompt=self._config.image_style_custom_prompt,
         )
         ref_list = [reference_path] if reference_path else None
 
@@ -168,6 +170,8 @@ class MediaMixin:
             cg_hint=cg_hint,
             ref_labels=ref_labels,
             extra_hint=extra_hint,
+            style_preset=self._config.image_style_preset,
+            custom_style_prompt=self._config.image_style_custom_prompt,
         )
         camp_id = int(campaign.id or 0)
         turn_no = campaign.turn_count

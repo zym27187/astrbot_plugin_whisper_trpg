@@ -91,7 +91,8 @@ class AstrBotGptImageBackend:
         valid_refs = [p for p in (reference_paths or []) if p and Path(p).is_file()]
         if valid_refs:
             request_prompt = (
-                "请结合输入的角色参考图（严格保持各参考图角色的面部、发色、瞳色与关键外观特征），"
+                "请结合输入的角色参考图（严格保持各参考图角色的面部、发色、瞳色与关键外观特征，"
+                "同时将整幅画面的线稿、笔触与上色质感完全统一为下方指定的画风），"
                 "按以下要求绘制并返回一张高清图片。不要只返回文字说明。\n\n"
                 f"{prompt}"
             )
@@ -219,14 +220,59 @@ def save_validated_png(raw_bytes: bytes, dest_path: Path) -> Path | None:
 
 
 # ------------------------------------------------------------------
-# 偏日系提示词构造器
+# 统一画风预设与提示词构造器（默认碧蓝幻想系古典手绘厚涂水彩立绘风）
 # ------------------------------------------------------------------
 
-_RULE_VISUAL_MOOD: dict[RuleSystem, str] = {
-    RuleSystem.DND5E_LITE: "日系西幻轻小说厚涂插画风格，精致奇幻服饰与魔法光影，史诗冒险氛围",
-    RuleSystem.COC7_LITE: "日系暗黑悬疑轻小说插画风格，柔和油灯与冷色调雨夜光影，神秘克苏鲁古典氛围",
-    RuleSystem.FREEFORM: "日系高质感二次元轻小说厚涂插画风格，电影级光影与细腻人物神态",
+DEFAULT_IMAGE_STYLE_PRESET = "granblue_painterly"
+
+_RULE_LIGHTING_MOOD: dict[RuleSystem, str] = {
+    RuleSystem.DND5E_LITE: "暖金日光与柔和天青交织的史诗空岛奇幻光影，微尘与柔和魔法浮光氛围",
+    RuleSystem.COC7_LITE: "冷青灰雾雨与柔和煤油灯微光交织的维多利亚古典悬疑光影，典雅克制的低饱和暗调氛围",
+    RuleSystem.FREEFORM: "柔和通透的日系幻想剧场级自然光影，温润细腻的空气感与轻柔景深氛围",
 }
+
+IMAGE_STYLE_PRESETS: dict[str, str] = {
+    "granblue_painterly": (
+        "日系古典幻想手绘厚涂与水彩融合插画风格，纤细灵动的深暖灰与棕色手绘素描线稿"
+        "（禁止生硬纯黑赛璐璐粗描边），细腻柔和的水彩半透明叠加与轻微纸纹笔触肌理，"
+        "典雅克制的中低饱和度高级配色，柔和通透的空气感体积光与边缘逆光，"
+        "华丽且富有层次的织物衣褶、金属饰件与飘逸发丝细节，阴影呈温润暖棕或灰紫过渡而非死黑"
+    ),
+    "classic_ln": (
+        "日系高质感二次元轻小说厚涂插画风格，精致细腻的五官刻画与服装材质层次，"
+        "柔和电影级光影与通透色彩表现"
+    ),
+    "cel_anime": (
+        "日系剧场版动画清透赛璐璐插画风格，干净利落的纤细二次元线稿，明快通透的平涂与柔和渐变光影，"
+        "层次清晰的空气透视与精致人物神态"
+    ),
+    "dark_gothic": (
+        "日系暗黑哥特厚涂油画插画风格，极具戏剧性的明暗对照与古典华丽雕花质感，"
+        "细腻丝绒、旧金属与神秘微光细节，沉静深邃的油画笔触肌理"
+    ),
+}
+
+
+def resolve_image_style_prompt(
+    rule_system: RuleSystem,
+    *,
+    style_preset: str = DEFAULT_IMAGE_STYLE_PRESET,
+    custom_style_prompt: str = "",
+) -> str:
+    """根据画风预设、规则冷暖氛围与自定义补充词拼装统一画风描述。"""
+    preset_key = (style_preset or DEFAULT_IMAGE_STYLE_PRESET).strip().lower()
+    custom_clean = (custom_style_prompt or "").strip()
+    lighting = _RULE_LIGHTING_MOOD[rule_system]
+
+    if preset_key == "custom" and custom_clean:
+        return f"{custom_clean}；氛围光影：{lighting}"
+
+    base_style = IMAGE_STYLE_PRESETS.get(
+        preset_key, IMAGE_STYLE_PRESETS[DEFAULT_IMAGE_STYLE_PRESET]
+    )
+    if custom_clean:
+        return f"{base_style}；额外画风强调：{custom_clean}；氛围光影：{lighting}"
+    return f"{base_style}；氛围光影：{lighting}"
 
 
 def build_portrait_prompt(
@@ -234,11 +280,17 @@ def build_portrait_prompt(
     *,
     extra_hint: str = "",
     has_reference: bool = False,
+    style_preset: str = DEFAULT_IMAGE_STYLE_PRESET,
+    custom_style_prompt: str = "",
 ) -> str:
-    """构造偏日系角色半身立绘生图提示词。"""
-    mood = _RULE_VISUAL_MOOD[character.rule_system]
+    """构造统一画风的角色半身立绘生图提示词。"""
+    style_desc = resolve_image_style_prompt(
+        character.rule_system,
+        style_preset=style_preset,
+        custom_style_prompt=custom_style_prompt,
+    )
     ref_rule = (
-        "请严格保持参考图人物的脸型、发色、瞳色与核心气质，按下方设定重绘为精致日系半身立绘。\n"
+        "请严格保持参考图人物的脸型、发色、瞳色与核心气质，并完全统一转化为下方指定画风重绘为精致半身立绘。\n"
         if has_reference
         else ""
     )
@@ -247,7 +299,9 @@ def build_portrait_prompt(
     extra_line = f"\n额外造型要求：{extra_hint.strip()}" if extra_hint.strip() else ""
     return (
         f"{ref_rule}"
-        f"画风要求：{mood}，偏日系二次元角色立绘，半身像构图（胸像至腰部），眼神灵动有神，五官精致，服装材质、配饰与道具须严格契合当前规则世界观风格（避免混入违和的现代服饰），柔和简洁的氛围背景，画面中绝对不要出现任何文字、水印或边框。\n"
+        f"画风要求：{style_desc}。角色半身立绘构图（胸像至腰部，姿态舒展自然），眼神清澈灵动、五官精致，"
+        "服装材质、配饰与道具须严格契合当前规则世界观风格（避免混入违和的现代服饰），"
+        "柔和简洁的水彩晕染与微光氛围背景以突出人物主体，画面中绝对不要出现任何文字、水印或边框。\n"
         f"角色姓名：{character.name}\n"
         f"种族与职业：{character.race} · {character.occupation}（约 {character.age} 岁）\n"
         f"外貌与着装：{appearance}\n"
@@ -267,9 +321,15 @@ def build_scene_cg_prompt(
     cg_hint: str = "",
     ref_labels: list[str] | None = None,
     extra_hint: str = "",
+    style_preset: str = DEFAULT_IMAGE_STYLE_PRESET,
+    custom_style_prompt: str = "",
 ) -> str:
-    """构造偏日系实况场景 CG 提示词（自动映射立绘参考图防换脸）。"""
-    mood = _RULE_VISUAL_MOOD[campaign.rule_system]
+    """构造与立绘同源统一画风的实况场景 CG 提示词（自动映射立绘参考图防换脸）。"""
+    style_desc = resolve_image_style_prompt(
+        campaign.rule_system,
+        style_preset=style_preset,
+        custom_style_prompt=custom_style_prompt,
+    )
     ws = campaign.world_state
 
     ref_section = ""
@@ -278,7 +338,7 @@ def build_scene_cg_prompt(
             f"- 参考图 {idx}: {label}" for idx, label in enumerate(ref_labels, start=1)
         )
         ref_section = (
-            "【角色锁脸参考图对照（请严格保持对应角色的发色、瞳色、脸型与装扮一致）】\n"
+            "【角色锁脸参考图对照（请严格保持对应角色的发色、瞳色、脸型与装扮一致，并整体统一到下方画风质感）】\n"
             f"{mapping_lines}\n\n"
         )
 
@@ -295,7 +355,8 @@ def build_scene_cg_prompt(
 
     return (
         f"{ref_section}"
-        f"画风要求：{mood}，横屏电影感视觉小说 CG 插画，细腻日系光影与景深，富有戏剧张力，画面中严禁出现任何文字、对话框、UI 或水印。\n"
+        f"画风要求：{style_desc}。横屏剧场感叙事 CG 插画，与角色立绘保持完全一致的线稿、笔触肌理与典雅配色，"
+        "细腻景深与富有戏剧张力的场景光影，画面中严禁出现任何文字、对话框、UI 或水印。\n"
         f"剧本与高光节点：《{campaign.title}》 — {trigger_reason}\n"
         f"地点与时间：{ws.scene_location}（{ws.time_label}）｜场景：{ws.scene_title}\n"
         f"{hint_line}"

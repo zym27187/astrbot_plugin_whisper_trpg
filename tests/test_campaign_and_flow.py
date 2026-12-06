@@ -23,7 +23,14 @@ from astrbot_plugin_whisper_trpg.orchestrator import (
     TrpgOrchestrator,
 )
 from astrbot_plugin_whisper_trpg.render.card_renderer import CharacterCardRenderer
-from astrbot_plugin_whisper_trpg.render.image_gen import evaluate_key_moment
+from astrbot_plugin_whisper_trpg.render.image_gen import (
+    DEFAULT_IMAGE_STYLE_PRESET,
+    IMAGE_STYLE_PRESETS,
+    build_portrait_prompt,
+    build_scene_cg_prompt,
+    evaluate_key_moment,
+    resolve_image_style_prompt,
+)
 
 from .helpers import (
     _PROJECT_DIR,
@@ -524,7 +531,10 @@ async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
         opened = await orchestrator.start_campaign(umo)
         assert "沉没礼拜堂的回声" in opened.text
         await asyncio.sleep(0.15)
+        portrait_call = img_backend.calls[0]
         cg_call = img_backend.calls[-1]
+        assert "手绘厚涂与水彩融合插画风格" in str(portrait_call["prompt"])
+        assert "手绘厚涂与水彩融合插画风格" in str(cg_call["prompt"])
         assert len(cg_call["reference_paths"]) == 2
         assert "偏日系" in str(cg_call["prompt"]) or "日系" in str(cg_call["prompt"])
         assert any("实况关键 CG" in m[1].segments[0].sender for m in messenger.sent if m[1].segments)
@@ -1253,4 +1263,112 @@ async def test_free_roll_command_and_stale_media_cleanup(tmp_path: Path) -> None
         assert len(list(cg_dir.glob("cg_*.png"))) == 2
     finally:
         await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_granblue_image_style_presets_and_custom_prompt(tmp_path: Path) -> None:
+    """验证默认碧蓝幻想系统一画风（仅按规则微调冷暖光影）与 WebUI 画风预设/自定义透传。"""
+    assert DEFAULT_IMAGE_STYLE_PRESET == "granblue_painterly"
+    assert "granblue_painterly" in IMAGE_STYLE_PRESETS
+
+    # 1. 全规则共享碧蓝幻想系核心手绘厚涂水彩质感，仅光影氛围按规则微调，且不含易触发拦截的商业 IP 名
+    dnd_style = resolve_image_style_prompt(RuleSystem.DND5E_LITE)
+    coc_style = resolve_image_style_prompt(RuleSystem.COC7_LITE)
+    free_style = resolve_image_style_prompt(RuleSystem.FREEFORM)
+    for text in (dnd_style, coc_style, free_style):
+        assert "手绘厚涂与水彩融合插画风格" in text
+        assert "手绘素描线稿" in text
+        assert "Granblue" not in text and "碧蓝幻想" not in text
+    assert "暖金日光" in dnd_style
+    assert "冷青灰雾雨" in coc_style
+    assert "剧场级自然光影" in free_style
+
+    # 2. 自定义模式与预设附加词 + 未知预设回退
+    custom_only = resolve_image_style_prompt(
+        RuleSystem.COC7_LITE,
+        style_preset="custom",
+        custom_style_prompt="水墨淡彩志怪插画",
+    )
+    assert "水墨淡彩志怪插画" in custom_only
+    assert "手绘厚涂与水彩融合插画风格" not in custom_only
+    assert "冷青灰雾雨" in custom_only
+
+    preset_plus_extra = resolve_image_style_prompt(
+        RuleSystem.DND5E_LITE,
+        style_preset="cel_anime",
+        custom_style_prompt="增加星辉粒子逆光",
+    )
+    assert "清透赛璐璐插画风格" in preset_plus_extra
+    assert "增加星辉粒子逆光" in preset_plus_extra
+
+    fallback = resolve_image_style_prompt(
+        RuleSystem.FREEFORM, style_preset="unknown_preset"
+    )
+    assert "手绘厚涂与水彩融合插画风格" in fallback
+
+    # 3. 编排器端到端透传自定义画风到立绘与场景 CG 提示词
+    storage = TrpgStorage(tmp_path / "style.db")
+    backend = FakeLlmBackend(
+        responses=[
+            json.dumps(
+                {"reaction": "进场！", "proposed_actions": ["前探", "观察", "整备"]},
+                ensure_ascii=False,
+            )
+        ]
+    )
+    img_backend = FakeImageBackend(available=True)
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            default_rule_system=RuleSystem.COC7_LITE,
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+            enable_gpt_image=True,
+            image_style_preset="dark_gothic",
+            image_style_custom_prompt="强化复古鎏金边饰",
+        ),
+        image_backend=img_backend,
+        media_dir=tmp_path / "media",
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:89200"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "午夜钟楼")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await asyncio.sleep(0.1)
+        await orch.start_campaign(umo)
+        await asyncio.sleep(0.1)
+        assert len(img_backend.calls) >= 2
+        for call in img_backend.calls[:2]:
+            prompt_text = str(call["prompt"])
+            assert "暗黑哥特厚涂油画插画风格" in prompt_text
+            assert "强化复古鎏金边饰" in prompt_text
+            assert "冷青灰雾雨" in prompt_text
+
+        # 4. 直接构造接口验证立绘与 CG 同步参数兼容性
+        protag = await storage.get_latest_character(umo, CharacterStatus.ACTIVE)
+        camp = await storage.get_active_campaign(umo)
+        assert protag is not None and camp is not None
+        p_prompt = build_portrait_prompt(protag, style_preset="granblue_painterly")
+        c_prompt = build_scene_cg_prompt(
+            campaign=camp,
+            character=protag,
+            companions=[],
+            narration="钟楼顶层雨声骤紧。",
+            trigger_reason="测试节点",
+            style_preset="granblue_painterly",
+        )
+        assert "手绘厚涂与水彩融合插画风格" in p_prompt
+        assert "手绘厚涂与水彩融合插画风格" in c_prompt
+    finally:
+        await orch.shutdown()
+
 

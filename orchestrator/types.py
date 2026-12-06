@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ..core.models import BotPersonaProfile, RuleSystem
+from ..render.image_gen import DEFAULT_IMAGE_STYLE_PRESET
 
 
 @dataclass
@@ -55,6 +56,8 @@ class OrchestratorConfig:
     suppress_default_chat: bool = True
     enable_card_image: bool = True
     enable_gpt_image: bool = False
+    image_style_preset: str = DEFAULT_IMAGE_STYLE_PRESET
+    image_style_custom_prompt: str = ""
     cg_cooldown_turns: int = 2
     max_auto_cg_per_campaign: int = 8
     summary_interval_turns: int = 5
