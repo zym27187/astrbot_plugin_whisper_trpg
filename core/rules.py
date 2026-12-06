@@ -279,6 +279,122 @@ def format_attribute_label(attr_key: str, *, style: str = "space") -> str:
     if style == "paren":
         return f"{zh}({upper})"
     return f"{zh} {upper}"
+_COC_ATTR_COMMENTS: dict[str, tuple[str, str, str, str, str]] = {
+    "STR": ("手无缚鸡", "臂力偏弱", "力气寻常", "孔武有力", "力能扛鼎"),
+    "CON": ("体弱多病", "容易疲惫", "体格康健", "身强体壮", "铁打身板"),
+    "DEX": ("动作迟缓", "略显笨拙", "身手麻利", "身轻如燕", "疾如闪电"),
+    "APP": ("略显沧桑", "貌不惊人", "端正耐看", "眉目出众", "风华绝代"),
+    "POW": ("心神脆弱", "易受动摇", "心志平稳", "意志坚定", "心如磐石"),
+    "SIZ": ("纤细娇小", "身形清瘦", "中等身材", "高大魁梧", "铁塔伟岸"),
+    "INT": ("反应迟钝", "偶有迷糊", "头脑清晰", "聪慧敏锐", "洞若观火"),
+    "EDU": ("涉世尚浅", "初通文墨", "学识扎实", "博学多才", "学富五车"),
+}
+_COC_DEFAULT_COMMENTS: tuple[str, str, str, str, str] = (
+    "明显短板",
+    "略低于常人",
+    "常人水准",
+    "出众优异",
+    "顶尖超群",
+)
+
+_DND_ATTR_COMMENTS: dict[str, tuple[str, str, str, str, str, str, str]] = {
+    "STR": ("手无缚鸡", "臂力偏弱", "力气寻常", "劲力充沛", "孔武有力", "力能扛鼎", "神力盖世"),
+    "DEX": ("步履蹒跚", "略显笨拙", "身手寻常", "动作灵巧", "身轻如燕", "疾如魅影", "电光石火"),
+    "CON": ("体弱多病", "气血稍虚", "体格康健", "精力充沛", "身强体壮", "铁打身板", "金刚不坏"),
+    "INT": ("懵懂迟钝", "不善深思", "头脑清晰", "悟性颇佳", "聪慧博学", "智计无双", "洞察奥秘"),
+    "WIS": ("粗心大意", "后知后觉", "耳目清明", "眼光毒辣", "明察秋毫", "洞悉世事", "先知先觉"),
+    "CHA": ("不善言辞", "略显木讷", "平易近人", "谈吐得体", "颇具亲和", "风采斐然", "万众倾心"),
+}
+_DND_DEFAULT_COMMENTS: tuple[str, str, str, str, str, str, str] = (
+    "明显短板",
+    "略显不足",
+    "常人水准",
+    "小有所成",
+    "颇为出众",
+    "卓尔不群",
+    "登峰造极",
+)
+
+_FREEFORM_ATTR_COMMENTS: dict[str, tuple[str, str, str, str]] = {
+    "体魄": ("颇为柔弱", "体格寻常", "结实抗造", "虎背熊腰"),
+    "机敏": ("手忙脚乱", "反应寻常", "身手麻利", "滑不留手"),
+    "洞察": ("大条迷糊", "观察寻常", "眼尖心细", "火眼金睛"),
+    "口才": ("嘴笨词穷", "言辞平实", "能说会道", "舌灿莲花"),
+}
+_FREEFORM_DEFAULT_COMMENTS: tuple[str, str, str, str] = (
+    "明显短板",
+    "表现寻常",
+    "颇为擅长",
+    "拿手绝活",
+)
+
+
+def format_attribute_comment(attr_key: str, value: int, rule_system: RuleSystem) -> str:
+    """根据规则体系与数值分档，为单个基础属性生成简短中文评语。"""
+    raw = str(attr_key).strip()
+    upper = raw.upper()
+    val = int(value)
+
+    if rule_system == RuleSystem.COC7_LITE:
+        table = _COC_ATTR_COMMENTS.get(upper, _COC_DEFAULT_COMMENTS)
+        if val <= 35:
+            return table[0]
+        if val < 50:
+            return table[1]
+        if val < 65:
+            return table[2]
+        if val < 80:
+            return table[3]
+        return table[4]
+
+    if rule_system == RuleSystem.DND5E_LITE:
+        table = _DND_ATTR_COMMENTS.get(upper, _DND_DEFAULT_COMMENTS)
+        if val <= 7:
+            return table[0]
+        if val <= 9:
+            return table[1]
+        if val <= 11:
+            return table[2]
+        if val <= 13:
+            return table[3]
+        if val <= 15:
+            return table[4]
+        if val <= 17:
+            return table[5]
+        return table[6]
+
+    table = _FREEFORM_ATTR_COMMENTS.get(raw, _FREEFORM_DEFAULT_COMMENTS)
+    if val <= -1:
+        return table[0]
+    if val == 0:
+        return table[1]
+    if val == 1:
+        return table[2]
+    return table[3]
+
+
+def attribute_comment_tier(value: int, rule_system: RuleSystem) -> str:
+    """返回属性数值档位（``"high"`` / ``"low"`` / ``"normal"``），用于卡片视觉强调。"""
+    val = int(value)
+    if rule_system == RuleSystem.COC7_LITE:
+        if val >= 65:
+            return "high"
+        if val <= 35:
+            return "low"
+        return "normal"
+    if rule_system == RuleSystem.DND5E_LITE:
+        if val >= 14:
+            return "high"
+        if val <= 7:
+            return "low"
+        return "normal"
+    if val >= 1:
+        return "high"
+    if val <= -1:
+        return "low"
+    return "normal"
+
+
 DND_ATTR_ALIASES: dict[str, str] = {
     "str": "STR",
     "力量": "STR",
@@ -1835,12 +1951,20 @@ def format_character_text(character: CharacterSheet) -> str:
     if character.attributes:
         if character.rule_system == RuleSystem.DND5E_LITE:
             attr_str = "  ".join(
-                f"{format_attribute_label(k, style='paren')}:{v}({dnd_ability_modifier(v):+d})"
+                f"{format_attribute_label(k, style='paren')}:{v}({dnd_ability_modifier(v):+d})·"
+                f"{format_attribute_comment(k, v, character.rule_system)}"
+                for k, v in character.attributes.items()
+            )
+        elif character.rule_system == RuleSystem.FREEFORM:
+            attr_str = "  ".join(
+                f"{format_attribute_label(k, style='paren')}:{v:+d}·"
+                f"{format_attribute_comment(k, v, character.rule_system)}"
                 for k, v in character.attributes.items()
             )
         else:
             attr_str = "  ".join(
-                f"{format_attribute_label(k, style='paren')}:{v}"
+                f"{format_attribute_label(k, style='paren')}:{v}·"
+                f"{format_attribute_comment(k, v, character.rule_system)}"
                 for k, v in character.attributes.items()
             )
         lines.append(f"属性：{attr_str}")

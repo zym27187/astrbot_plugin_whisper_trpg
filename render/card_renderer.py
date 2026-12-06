@@ -11,7 +11,13 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from ..core.abilities import ensure_character_abilities
 from ..core.dice import dnd_ability_modifier, dnd_proficiency_bonus
 from ..core.models import CharacterRole, CharacterSheet, CharacterStatus, RuleSystem
-from ..core.rules import dnd_next_level_xp, format_attribute_label, rule_system_label
+from ..core.rules import (
+    attribute_comment_tier,
+    dnd_next_level_xp,
+    format_attribute_comment,
+    format_attribute_label,
+    rule_system_label,
+)
 from .manual_renderer import ManualRendererMixin
 
 try:
@@ -316,7 +322,9 @@ class CharacterCardRenderer(ManualRendererMixin):
             f_section = self._load_font(22, bold=True)
             f_body = self._load_font(19, bold=False)
             f_stat_name = self._load_font(16, bold=True)
-            f_stat_val = self._load_font(28, bold=True)
+            f_stat_val = self._load_font(26, bold=True)
+            f_stat_cmt = self._load_font(15, bold=False)
+            f_stat_cmt_xs = self._load_font(13, bold=False)
             f_small = self._load_font(16, bold=False)
         except Exception as exc:
             logger.warning("加载角色卡字体失败，自动降级为纯文本: %s", exc)
@@ -631,13 +639,46 @@ class CharacterCardRenderer(ManualRendererMixin):
                     val_str = f"{v:+d}"
                 else:
                     val_str = str(v)
+                cmt_text = format_attribute_comment(k, v, character.rule_system)
+                cmt_str = f"· {cmt_text}" if cmt_text else ""
+                tier = attribute_comment_tier(v, character.rule_system)
+                cmt_color = (
+                    theme.accent
+                    if tier == "high"
+                    else ((218, 122, 122) if tier == "low" else theme.text_secondary)
+                )
                 v_box = draw.textbbox((0, 0), val_str, font=f_stat_val)
+                val_w = v_box[2] - v_box[0]
+                val_h = v_box[3] - v_box[1]
+                cmt_font = f_stat_cmt
+                gap_vc = 8 if cmt_str else 0
+                c_box = draw.textbbox((0, 0), cmt_str, font=cmt_font) if cmt_str else (0, 0, 0, 0)
+                cmt_w = c_box[2] - c_box[0]
+                if cmt_str and val_w + gap_vc + cmt_w > cell_w - 16:
+                    cmt_font = f_stat_cmt_xs
+                    gap_vc = 6
+                    c_box = draw.textbbox((0, 0), cmt_str, font=cmt_font)
+                    cmt_w = c_box[2] - c_box[0]
+                total_w = val_w + gap_vc + cmt_w
+                start_x = cx + (cell_w - total_w) // 2
+                val_y = cy + 36
                 draw.text(
-                    (cx + (cell_w - (v_box[2] - v_box[0])) // 2, cy + 34),
+                    (start_x, val_y),
                     val_str,
                     fill=theme.text_primary,
                     font=f_stat_val,
                 )
+                if cmt_str:
+                    cmt_h = c_box[3] - c_box[1]
+                    # 将评语按数值墨迹垂直居中略偏基线对齐，视觉更自然
+                    val_center_y = val_y + v_box[1] + val_h / 2
+                    cmt_y = int(round(val_center_y - (c_box[1] + cmt_h / 2) + 1))
+                    draw.text(
+                        (start_x + val_w + gap_vc, cmt_y),
+                        cmt_str,
+                        fill=cmt_color,
+                        font=cmt_font,
+                    )
             y += attrs_h + gap
 
         # ---------------- 4. 核心技能 / 专长 ----------------

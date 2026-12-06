@@ -29,7 +29,9 @@ from astrbot_plugin_whisper_trpg.core.rules import (
     apply_rest_growth,
     apply_state_patch,
     apply_turn_condition_effects,
+    attribute_comment_tier,
     consume_inventory_item,
+    format_attribute_comment,
     format_attribute_label,
     format_character_text,
     generate_random_character,
@@ -176,19 +178,50 @@ def test_character_attribute_chinese_labels_in_text_and_card(
     assert format_attribute_label("WIS", style="zh") == "感知"
     assert format_attribute_label("体魄") == "体魄"
 
+    # 验证各规则档位评语与配色分级
+    assert format_attribute_comment("STR", 80, RuleSystem.COC7_LITE) == "力能扛鼎"
+    assert format_attribute_comment("STR", 35, RuleSystem.COC7_LITE) == "手无缚鸡"
+    assert format_attribute_comment("INT", 16, RuleSystem.DND5E_LITE) == "智计无双"
+    assert format_attribute_comment("DEX", 6, RuleSystem.DND5E_LITE) == "步履蹒跚"
+    assert format_attribute_comment("洞察", 2, RuleSystem.FREEFORM) == "火眼金睛"
+    assert attribute_comment_tier(70, RuleSystem.COC7_LITE) == "high"
+    assert attribute_comment_tier(30, RuleSystem.COC7_LITE) == "low"
+    assert attribute_comment_tier(11, RuleSystem.DND5E_LITE) == "normal"
+
     coc = generate_random_character("g_attr_zh", RuleSystem.COC7_LITE)
+    coc.attributes["STR"] = 80
+    coc.attributes["EDU"] = 35
     coc_txt = format_character_text(coc)
-    for label in ("力量(STR):", "体质(CON):", "敏捷(DEX):", "外貌(APP):", "意志(POW):", "体型(SIZ):", "智力(INT):", "教育(EDU):"):
+    for label in (
+        "力量(STR):80·力能扛鼎",
+        "体质(CON):",
+        "敏捷(DEX):",
+        "外貌(APP):",
+        "意志(POW):",
+        "体型(SIZ):",
+        "智力(INT):",
+        "教育(EDU):35·涉世尚浅",
+    ):
         assert label in coc_txt
 
     dnd = generate_random_character("g_attr_zh", RuleSystem.DND5E_LITE)
+    dnd.attributes["INT"] = 16
+    dnd.attributes["DEX"] = 7
     dnd_txt = format_character_text(dnd)
-    for label in ("力量(STR):", "敏捷(DEX):", "体质(CON):", "智力(INT):", "感知(WIS):", "魅力(CHA):"):
+    for label in (
+        "力量(STR):",
+        "敏捷(DEX):7(-2)·步履蹒跚",
+        "体质(CON):",
+        "智力(INT):16(+3)·智计无双",
+        "感知(WIS):",
+        "魅力(CHA):",
+    ):
         assert label in dnd_txt
 
     free = generate_random_character("g_attr_zh", RuleSystem.FREEFORM)
+    free.attributes["洞察"] = 2
     free_txt = format_character_text(free)
-    assert "体魄:" in free_txt and "机敏:" in free_txt and "洞察:" in free_txt and "口才:" in free_txt
+    assert "体魄:" in free_txt and "机敏:" in free_txt and "洞察:+2·火眼金睛" in free_txt and "口才:" in free_txt
 
     renderer = CharacterCardRenderer(output_dir=tmp_path)
     drawn_texts: list[str] = []
@@ -206,14 +239,34 @@ def test_character_attribute_chinese_labels_in_text_and_card(
     coc.id = 101
     out_coc = renderer.render(coc, filename_prefix="card_coc_zh")
     if out_coc is not None:
-        for expected in ("力量 STR", "体质 CON", "敏捷 DEX", "外貌 APP", "意志 POW", "体型 SIZ", "智力 INT", "教育 EDU"):
+        for expected in (
+            "力量 STR",
+            "体质 CON",
+            "敏捷 DEX",
+            "外貌 APP",
+            "意志 POW",
+            "体型 SIZ",
+            "智力 INT",
+            "教育 EDU",
+            "· 力能扛鼎",
+            "· 涉世尚浅",
+        ):
             assert expected in drawn_texts
 
     drawn_texts.clear()
     dnd.id = 102
     out_dnd = renderer.render(dnd, filename_prefix="card_dnd_zh")
     if out_dnd is not None:
-        for expected in ("力量 STR", "敏捷 DEX", "体质 CON", "智力 INT", "感知 WIS", "魅力 CHA"):
+        for expected in (
+            "力量 STR",
+            "敏捷 DEX",
+            "体质 CON",
+            "智力 INT",
+            "感知 WIS",
+            "魅力 CHA",
+            "· 智计无双",
+            "· 步履蹒跚",
+        ):
             assert expected in drawn_texts
 
 
