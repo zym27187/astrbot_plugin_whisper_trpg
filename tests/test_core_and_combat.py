@@ -274,7 +274,7 @@ def test_builtin_scenarios_load() -> None:
     """验证内置 YAML 模组可正确加载与检索。"""
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
     items = repo.list_scenarios()
-    assert len(items) == 3
+    assert len(items) == 4
     for removed in ("midnight_belltower", "sunken_chapel", "night_train_404"):
         assert repo.find_scenario(removed) is None
 
@@ -314,6 +314,19 @@ def test_builtin_scenarios_load() -> None:
     assert "chapters_and_locations" in winter.secret_outline
     assert len(winter.secret_outline.get("preset_enemies", [])) >= 4
     assert repo.find_scenario("isle_of_eternal_winter") is not None
+
+    elegy = repo.find_scenario("寂静挽歌")
+    assert elegy is not None
+    assert elegy.slug == "silent_elegy"
+    assert elegy.title == "寂静挽歌"
+    assert elegy.rule_system == RuleSystem.DND5E_LITE
+    assert elegy.min_players == 2
+    assert elegy.max_players == 5
+    assert len(elegy.suggested_actions) == 3
+    assert "core_truth" in elegy.secret_outline
+    assert "chapters_and_locations" in elegy.secret_outline
+    assert len(elegy.secret_outline.get("preset_enemies", [])) >= 3
+    assert repo.find_scenario("silent_elegy") is not None
 
 
 @pytest.mark.asyncio
@@ -811,7 +824,7 @@ def test_expanded_scenarios_and_character_growth(monkeypatch: pytest.MonkeyPatch
     """验证现存内置详版模组以及 COC/D&D 长休轻量成长机制。"""
     repo = ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios")
     scenarios = {s.slug: s for s in repo.list_scenarios()}
-    assert {"theran_starlight_court", "wild_sheep_chase", "isle_of_eternal_winter"} <= set(
+    assert {"theran_starlight_court", "wild_sheep_chase", "isle_of_eternal_winter", "silent_elegy"} <= set(
         scenarios.keys()
     )
     sheep = scenarios["wild_sheep_chase"]
