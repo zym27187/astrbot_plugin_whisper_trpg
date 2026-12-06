@@ -9,3 +9,5 @@ __pycache__/
 *.db-shm
 .DS_Store
 tests/artifacts/
+.agents/skills/
+
