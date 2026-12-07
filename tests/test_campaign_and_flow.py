@@ -474,6 +474,13 @@ async def test_gpt_image_portraits_and_async_key_moment_cg_with_refs(
         responses=[
             # 队友张三随机车卡 LLM 润色
             json.dumps({"name": "张三", "appearance": "披挂鳞甲、手持战锤与圣徽的年轻牧师。"}, ensure_ascii=False),
+            # 开团序幕：融合主角与队友张三初次结识
+            json.dumps(
+                {
+                    "opening_scene": "午后集市微风拂过，你在石泉边与同样听闻异事的牧师张三初次结识并决定搭伙同行，正欲迈步之际，一只口吐人言的绵羊冲进了视野。"
+                },
+                ensure_ascii=False,
+            ),
             # 开团序幕 POV 预设行动
             json.dumps(
                 {
@@ -698,6 +705,8 @@ async def test_progress_brief_no_spoiler_cache_and_fallback(tmp_path: Path) -> N
                 },
                 ensure_ascii=False,
             ),
+            # 开团序幕：主角与艾拉初次结识
+            json.dumps({"opening_scene": "林间薄雾里，你与抱着星图笔记的学徒艾拉初次结识，约定结伴查探星夜庭古碑。"}, ensure_ascii=False),
             # 第 1 回合 DM 直接结算（dm_only 下若 state_patch 自带 suggested_actions 则不再额外调用预设行动）
             json.dumps(
                 {
@@ -844,6 +853,8 @@ async def test_orchestrator_semi_tactical_combat_flow_and_rollback(
                 },
                 ensure_ascii=False,
             ),
+            # 开团序幕：主角与林野初次结识
+            json.dumps({"opening_scene": "镇北营火旁，你与寒林游侠林野初次结识并约定同行，一同踏上冰雾林道。"}, ensure_ascii=False),
             # 第 1 回合：直接结算并触发遇敌 start_combat
             json.dumps(
                 {
@@ -1128,6 +1139,8 @@ async def test_multi_check_exploration_combat_cg_and_force_end_combat(
                 },
                 ensure_ascii=False,
             ),
+            # 开团序幕：主角与夜枭初次结识
+            json.dumps({"opening_scene": "星夜庭石门前，你与潜行斥候夜枭偶遇结识，互通姓名后并肩迈入前庭。"}, ensure_ascii=False),
             # R1 阶段 1：非战斗多角色并发检定 check_requests (2 条)
             json.dumps(
                 {
@@ -2162,6 +2175,8 @@ async def test_natural_ending_generates_epilogue_before_report_and_handles_failu
         responses=[
             # 队友入队车卡润色
             json.dumps({"name": "林野", "appearance": "背着猎弓的银发游侠。"}, ensure_ascii=False),
+            # 开团序幕：主角与林野初次结识
+            json.dumps({"opening_scene": "集市钟声下，你与银发游侠林野因同赴委托而初次结识并结伴启程。"}, ensure_ascii=False),
             # 终局回合 DM 直接判定自然结团
             json.dumps(
                 {
@@ -2197,7 +2212,7 @@ async def test_natural_ending_generates_epilogue_before_report_and_handles_failu
     umo = "aiocqhttp:GroupMessage:77880"
     try:
         await orch.bind_group(umo, "admin")
-        await orch.select_scenario(umo, "狂野逐羊")
+        await orch.select_scenario(umo, "星夜庭")
         await orch.create_random_character(umo)
         await orch.confirm_character(umo)
         await orch.create_user_random_character(umo, "u1", "玩家甲")
@@ -2604,7 +2619,7 @@ async def test_workday_scheduler_background_trigger_and_error_keeps_paused(tmp_p
     try:
         assert orch._workday_schedule_task is not None and not orch._workday_schedule_task.done()
         await orch.bind_group(umo, "admin")
-        await orch.select_scenario(umo, "狂野逐羊")
+        await orch.select_scenario(umo, "星夜庭")
         await orch.create_random_character(umo)
         await orch.confirm_character(umo)
         await orch.start_campaign(umo)
@@ -2843,6 +2858,272 @@ async def test_pov_proactivity_progress_context_and_anti_stall() -> None:
     assert "【前情提要】" in synth_call["user_prompt"]
     assert "【节奏推进强提醒】" in synth_call["user_prompt"]
     assert "低语" not in synth_all
+
+
+@pytest.mark.asyncio
+async def test_opening_party_meeting_for_builtin_and_improv_scenarios(tmp_path: Path) -> None:
+    """验证内置模组（含 LLM 成功与降级兜底）与即兴开团均包含主角与队友的初次结识过程。"""
+    storage = TrpgStorage(tmp_path / "meeting.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 1a. 内置模组队友车卡润色
+            json.dumps(
+                {
+                    "name": "陆离",
+                    "occupation": "流浪剑士",
+                    "appearance": "束高马尾、腰悬青霜长剑的年轻剑士。",
+                    "personality": "豪爽重义",
+                    "background": "听闻异象专程赶来调查的剑士。",
+                },
+                ensure_ascii=False,
+            ),
+            # 1b. 内置模组开团结识序幕
+            json.dumps(
+                {
+                    "opening_scene": "午后集市的石桥旁，你与同样追查怪羊传闻的流浪剑士陆离不期而遇，互通姓名后一拍即合决定结伴同行；正说话间，一只口吐人言的绵羊跌跌撞撞冲向你们！",
+                },
+                ensure_ascii=False,
+            ),
+            # 1c. 开团序幕 POV 预设行动
+            json.dumps(
+                {
+                    "reaction": "刚认识的新搭档陆离看起来挺靠得住，先拦住这只怪羊问清楚！",
+                    "proposed_actions": ["与陆离联手拦住说话绵羊", "追问绵羊背后追兵来历", "顺着巷口查看追兵动向"],
+                },
+                ensure_ascii=False,
+            ),
+            # 1d. 强制结团战报
+            "第一局结团。",
+            # 2a. 即兴主题队友车卡润色
+            json.dumps(
+                {
+                    "name": "苏棠",
+                    "occupation": "占星学者",
+                    "appearance": "提着黄铜星盘的深蓝长袍学者。",
+                },
+                ensure_ascii=False,
+            ),
+            # 2b. 即兴主题开团剧本（带结识过场）
+            json.dumps(
+                {
+                    "title": "雪夜列车谜案",
+                    "initial_location": "极地夜行列车餐车",
+                    "initial_time": "第1夜 · 暴雪时刻",
+                    "opening_scene": "汽笛划破暴雪，你在摇晃的餐车长桌旁结识了同查星轨异象的占星学者苏棠，刚交换完名片，车厢灯光骤然熄灭。",
+                    "suggested_actions": ["摸黑推开包厢门", "向列车长质询停电原因", "让苏棠借星盘查验异常"],
+                    "secret_outline": {
+                        "core_truth": "车头藏着被窃的星核。",
+                        "key_npcs": {"列车长": "隐瞒了乘客名单"},
+                        "key_clues": ["断裂的铜钥"],
+                        "threat_clock": ["灯光熄灭", "车厢封锁", "列车脱轨危机"],
+                        "ending_conditions": "夺回星核并稳住列车。",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # 2c. 即兴开团序幕 POV 预设行动
+            json.dumps(
+                {
+                    "reaction": "刚跟苏棠交换完名字就停电了，先推门探探情况！",
+                    "proposed_actions": ["推开包厢门查探", "质询列车长", "检查餐车暗格"],
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(
+            pov_mode="dual_llm",
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+        ),
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:91001"
+    try:
+        await orch.bind_group(umo, "admin")
+        # 1. 内置模组带队友开团
+        await orch.select_scenario(umo, "狂野逐羊")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.create_user_random_character(umo, "u1", "玩家一")
+        await orch.join_party(umo, "u1", "玩家一")
+        opened = await orch.start_campaign(umo)
+        assert "不期而遇" in opened.text and "陆离" in opened.text
+        # 验证 compose_opening_with_party_meeting 提示词要求写初次结识，且 POV 序幕带初见提示
+        meeting_call = backend.calls[1]
+        assert "初次结识" in meeting_call["system_prompt"]
+        assert "陆离" in meeting_call["user_prompt"]
+        pov_open_call = backend.calls[2]
+        assert "【初见同行提示】" in pov_open_call["system_prompt"]
+        assert "不期而遇" in pov_open_call["user_prompt"]
+
+        await orch.end_campaign(umo)
+
+        # 2. 即兴主题带队友开团
+        await orch.select_scenario(umo, "雪夜列车谜案")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.create_user_random_character(umo, "u2", "玩家二")
+        await orch.join_party(umo, "u2", "玩家二")
+        opened2 = await orch.start_campaign(umo)
+        assert "苏棠" in opened2.text
+        improv_call = next(c for c in backend.calls if "剧本主题：雪夜列车谜案" in c["user_prompt"])
+        assert "初次结识" in improv_call["system_prompt"]
+    finally:
+        await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mid_campaign_join_companion_included_in_scene_cg_prompt_and_refs(
+    tmp_path: Path,
+) -> None:
+    """验证多人小队中，中途入队的新队友会完整进入 DM 构图提示、合流 CG 在场角色与优先立绘参考图（含回合内新落成立绘）。"""
+    from astrbot_plugin_whisper_trpg.core.models import CharacterRole
+
+    storage = TrpgStorage(tmp_path / "mid_join_cg.db")
+    backend = FakeLlmBackend(
+        responses=[
+            # 3 位开团前老队友车卡润色
+            json.dumps({"name": "老甲", "appearance": "穿银甲的骑士。"}, ensure_ascii=False),
+            json.dumps({"name": "老乙", "appearance": "披翠绿斗篷的游侠。"}, ensure_ascii=False),
+            json.dumps({"name": "老丙", "appearance": "戴金丝眼镜的法师。"}, ensure_ascii=False),
+            # 开团结识序幕
+            json.dumps(
+                {"opening_scene": "你在集市与老甲、老乙、老丙初次结识并结伴同行。"},
+                ensure_ascii=False,
+            ),
+            # 中途入队新队友第 4 人车卡润色
+            json.dumps(
+                {
+                    "name": "绯月",
+                    "occupation": "星穹舞剑士",
+                    "appearance": "赤红长发、身着白金礼装剑服并佩双月弯刀的灵动剑士。",
+                },
+                ensure_ascii=False,
+            ),
+            # 第 1 回合 DM 结算（安排中途入队的绯月合流）
+            json.dumps(
+                {
+                    "need_check": False,
+                    "narration": "正当小队在石桥边与魔兽对峙时，赤红长发的星穹舞剑士绯月纵身跃下屋檐挡在身前，简短报上名号与你们并肩合流！",
+                    "state_patch": {
+                        "scene_title": "石桥援手",
+                        "cg_prompt_hint": "赤红长发的绯月持双月弯刀跃落石桥，与主角及老甲老乙老丙并肩迎敌",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    img_backend = FakeImageBackend(available=True)
+    messenger = FakeMessenger()
+    orch = TrpgOrchestrator(
+        storage=storage,
+        llm_service=TrpgLlmService(backend),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=messenger,
+        config=OrchestratorConfig(
+            pov_mode="dm_only",
+            max_party_size=5,
+            adapt_persona_to_scenario=False,
+            idle_auto_advance_seconds=0,
+            enable_card_image=False,
+            enable_gpt_image=True,
+            cg_cooldown_turns=2,
+            max_auto_cg_per_campaign=8,
+        ),
+        image_backend=img_backend,
+        media_dir=tmp_path / "media",
+    )
+    await orch.initialize()
+    umo = "aiocqhttp:GroupMessage:91002"
+    try:
+        await orch.bind_group(umo, "admin")
+        await orch.select_scenario(umo, "星夜庭")
+        await orch.create_random_character(umo)
+        await orch.confirm_character(umo)
+        await orch.set_portrait_from_bytes(
+            umo, is_protagonist=True, raw_bytes=_make_sample_png_bytes((90, 120, 200))
+        )
+
+        # 开团前加入 3 位老队友且全部设定专属立绘（确保旧 3 图 / 3 队友上限一定会被撑爆）
+        for uid, uname, color in (
+            ("u1", "甲", (180, 90, 90)),
+            ("u2", "乙", (90, 180, 90)),
+            ("u3", "丙", (90, 90, 180)),
+        ):
+            await orch.create_user_random_character(umo, uid, uname)
+            await orch.set_portrait_from_bytes(
+                umo, is_protagonist=False, user_id=uid, user_name=uname, raw_bytes=_make_sample_png_bytes(color)
+            )
+            await orch.join_party(umo, uid, uname)
+
+        await orch.start_campaign(umo)
+        await asyncio.sleep(0.15)
+        calls_after_open = len(img_backend.calls)
+
+        # 中途车第 4 位新队友绯月，先设立绘并申请中途入队（PENDING_JOIN）
+        await orch.create_user_random_character(umo, "u4", "丁")
+        await orch.set_portrait_from_bytes(
+            umo, is_protagonist=False, user_id="u4", user_name="丁", raw_bytes=_make_sample_png_bytes((220, 60, 80))
+        )
+        join_res = await orch.join_party(umo, "u4", "丁")
+        assert "中途入队候补" in join_res.text
+
+        # 获取绯月的立绘绝对路径，用于校验 CG 参考图是否精确携带
+        feiyue_char = await storage.get_latest_character(
+            umo,
+            CharacterStatus.ACTIVE,
+            role_type=CharacterRole.COMPANION,
+            owner_user_id="u4",
+        )
+        assert feiyue_char is not None and feiyue_char.portrait_path
+
+        # 推进第 1 回合，触发绯月合流并自动绘制「新队友合流」场景 CG
+        await orch.submit_whisper(umo, "u1", "甲", "我们顶住桥头迎击追兵！")
+        await orch.trigger_resolve_now(umo)
+        await asyncio.sleep(0.2)
+
+        # 1. 验证 DM 提示词要求在新队友合流时写结识与 cg_prompt_hint
+        dm_call = backend.calls[-1]
+        assert "新队友合流" in dm_call["system_prompt"]
+        assert "cg_prompt_hint" in dm_call["user_prompt"]
+        assert "绯月" in dm_call["user_prompt"]
+
+        # 2. 验证合流 CG 已生成，且提示词与参考图完整带入中途入队的第 4 位队友「绯月」
+        assert len(img_backend.calls) > calls_after_open
+        join_cg_call = img_backend.calls[-1]
+        join_cg_prompt = str(join_cg_call["prompt"])
+        join_cg_refs = list(join_cg_call["reference_paths"] or [])
+        assert "本幕新合流登场：新队友 绯月" in join_cg_prompt
+        assert "新合流队友 绯月" in join_cg_prompt
+        assert "赤红长发" in join_cg_prompt
+        # 全部 4 名在场队友均进入【在场角色】，不再被 [:3] 截断
+        for mate_name in ("老甲", "老乙", "老丙", "绯月"):
+            assert mate_name in join_cg_prompt
+        # 参考图包含画风锚点 + 主角立绘 + 优先置顶的绯月立绘（共 5 张：1 画风 + 4 角色）
+        assert feiyue_char.portrait_path in join_cg_refs
+        assert len(join_cg_refs) == 5
+        assert join_cg_refs[0].endswith("style_anchor_granblue.png")
+        assert join_cg_refs[2] == feiyue_char.portrait_path
+
+        # 3. 验证合流后手动 `/trpg 画图` 同样能完整带入已合流的第 4 位队友绯月
+        await orch.draw_current_scene_command(umo, "全员列阵特写")
+        await asyncio.sleep(0.15)
+        manual_cg_prompt = str(img_backend.calls[-1]["prompt"])
+        assert "绯月" in manual_cg_prompt
+        assert "老甲" in manual_cg_prompt and "老丙" in manual_cg_prompt
+    finally:
+        await orch.shutdown()
+
 
 
 

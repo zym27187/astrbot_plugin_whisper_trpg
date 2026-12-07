@@ -278,6 +278,37 @@ class CampaignMixin:
                 and m.character.rule_system == campaign.rule_system
             ]
 
+            # 内置模组有随行队友一同开团时，自然融入主角与队友的初次结识与结伴过场
+            if scenario is not None and companions:
+                meeting_opening = ""
+                try:
+                    meeting_opening = await self._llm.compose_opening_with_party_meeting(
+                        umo=group_umo,
+                        title=title,
+                        rule_system=campaign.rule_system,
+                        opening_scene=world.current_narration,
+                        initial_location=world.scene_location,
+                        initial_time=world.time_label,
+                        character=character,
+                        companions=companions,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "开团主角与队友结识序幕生成失败（%s），将附加自然结识衔接段",
+                        format_llm_error(exc),
+                    )
+                if meeting_opening:
+                    world.current_narration = meeting_opening
+                else:
+                    mate_brief = "、".join(
+                        f"{c.name}（{c.race}{c.occupation}）" for c in companions
+                    )
+                    world.current_narration = (
+                        f"{world.current_narration}\n\n"
+                        f"临行交汇之际，你在{world.scene_location}与同赴此行的{mate_brief}初次碰面。"
+                        "简短互通姓名与来意后，众人发现彼此目标契合，当即决定结伴同行、互相照应。"
+                    )
+
             pov_reaction = await self._refresh_pov_proposals(
                 group_umo=group_umo,
                 character=character,

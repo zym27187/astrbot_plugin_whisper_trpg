@@ -54,18 +54,33 @@ class MediaMixin:
         task.add_done_callback(self._bg_image_tasks.discard)
 
     def _collect_portrait_references(
-        self, character: CharacterSheet, companions: list[CharacterSheet]
+        self,
+        character: CharacterSheet,
+        companions: list[CharacterSheet],
+        *,
+        priority_names: list[str] | None = None,
+        max_portraits: int = 4,
     ) -> tuple[list[str], list[str]]:
-        """收集主角与在队队友已生成的立绘路径（最多 3 张）作为场景 CG 锁脸参考。"""
+        """收集主角与在队队友已生成的立绘路径作为场景 CG 锁脸参考（新合流队友紧随主角优先保留）。"""
+        priority_set = {str(n).strip() for n in (priority_names or []) if str(n).strip()}
+        ordered_companions = [
+            *[c for c in companions if c.name in priority_set],
+            *[c for c in companions if c.name not in priority_set],
+        ]
         ref_paths: list[str] = []
         ref_labels: list[str] = []
-        for idx, ch in enumerate([character, *companions]):
-            if len(ref_paths) >= 3:
+        for idx, ch in enumerate([character, *ordered_companions]):
+            if len(ref_paths) >= max(1, max_portraits):
                 break
             p = Path(ch.portrait_path) if ch.portrait_path else None
             if p is not None and p.is_file():
                 ref_paths.append(str(p))
-                role = "主角" if idx == 0 else "队友"
+                if idx == 0:
+                    role = "主角"
+                elif ch.name in priority_set:
+                    role = "新合流队友"
+                else:
+                    role = "队友"
                 ref_labels.append(f"{role} {ch.name}（{ch.race}{ch.occupation}）")
         return ref_paths, ref_labels
 
@@ -222,6 +237,7 @@ class MediaMixin:
         trigger_reason: str,
         cg_hint: str = "",
         extra_hint: str = "",
+        joined_names: list[str] | None = None,
         notify_on_fail: bool = False,
     ) -> bool:
         """后台异步生成偏日系关键节点场景 CG，完成后以折叠卡片补发到群聊。"""
@@ -229,11 +245,15 @@ class MediaMixin:
             return False
 
         style_ref = self._resolve_style_reference_path()
-        ref_paths, ref_labels = self._collect_portrait_references(character, companions)
+        ref_paths, ref_labels = self._collect_portrait_references(
+            character,
+            companions,
+            priority_names=joined_names,
+            max_portraits=4,
+        )
         if style_ref:
-            # 最多 3 张参考图：优先保留画风锚点 + 最多 2 张角色立绘
-            ref_paths = [style_ref, *ref_paths[:2]]
-            ref_labels = ref_labels[:2]
+            # 保留画风锚点 + 最多 4 张角色立绘（主角 + 优先带入新合流与在队队友）
+            ref_paths = [style_ref, *ref_paths]
         prompt = build_scene_cg_prompt(
             campaign=campaign,
             character=character,
@@ -244,6 +264,7 @@ class MediaMixin:
             ref_labels=ref_labels,
             has_style_reference=bool(style_ref),
             extra_hint=extra_hint,
+            joined_names=joined_names,
             style_preset=self._config.image_style_preset,
             custom_style_prompt=self._config.image_style_custom_prompt,
         )

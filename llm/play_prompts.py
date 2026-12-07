@@ -223,6 +223,12 @@ class PlayLlmMixin:
             if companions
             else ""
         )
+        opening_meeting_note = (
+            "【初见同行提示】当前是冒险序幕，你刚刚与身旁的新同伴结识并决定同行；"
+            "请在第一人称反应中自然带出对新同伴的初见印象或搭伙默契，再给出立刻推进眼下局势的 3 个预设行动。\n"
+            if campaign.turn_count == 0 and companions
+            else ""
+        )
         is_freeform = campaign.rule_system == RuleSystem.FREEFORM
         proactivity_rules = self._build_pov_proactivity_rules(
             proactivity,
@@ -238,6 +244,7 @@ class PlayLlmMixin:
             f"{gm_short} 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
             "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行、能实质推进剧情的【预设行动方案】作为下一步备选。\n"
             f"{party_note}"
+            f"{opening_meeting_note}"
             f"{proactivity_rules}"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
@@ -654,7 +661,7 @@ class PlayLlmMixin:
                 '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "mp_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": []}},\n'
                 '    "start_combat": null,\n'
                 '    "suggested_actions": ["方向1", "方向2", "方向3"],\n'
-                '    "is_key_moment": false, "cg_prompt_hint": "仅当出现Boss现身/重大反转/视觉奇观时填一句话画面构图，否则留空",\n'
+                '    "is_key_moment": false, "cg_prompt_hint": "当出现Boss现身/重大反转/视觉奇观/新队友合流登场时填一句话画面构图（若有新队友合流须写入其外貌特征与登场互动），否则留空",\n'
                 '    "campaign_ended": false, "ending_type": ""\n'
                 "  }\n"
                 "}"
@@ -1139,7 +1146,8 @@ class PlayLlmMixin:
         join_note = ""
         if pending_join:
             join_note = (
-                "\n【本回合必须安排剧情合流的新队友（禁止凭空瞬移，请结合当前环境设计合理偶遇/支援桥段）】\n"
+                "\n【本回合必须安排剧情合流的新队友（禁止凭空瞬移，请结合当前环境设计合理偶遇/支援并自然写出互通姓名与简短结识过程；"
+                "若本回合直接输出最终 narration，请在 state_patch.cg_prompt_hint 中填一句包含新队友标志性外貌与合流互动的画面构图）】\n"
                 + _format_companions_snapshot(pending_join, include_abilities=False)
                 + "\n"
             )

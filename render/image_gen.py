@@ -465,6 +465,7 @@ def build_scene_cg_prompt(
     ref_labels: list[str] | None = None,
     has_style_reference: bool = False,
     extra_hint: str = "",
+    joined_names: list[str] | None = None,
     style_preset: str = DEFAULT_IMAGE_STYLE_PRESET,
     custom_style_prompt: str = "",
 ) -> str:
@@ -476,16 +477,33 @@ def build_scene_cg_prompt(
     )
     ws = campaign.world_state
 
+    joined_clean = [str(n).strip() for n in (joined_names or []) if str(n).strip()]
+    joined_set = set(joined_clean)
     hint_line = f"镜头重点：{cg_hint.strip()}\n" if cg_hint.strip() else ""
     extra_line = f"视角补充：{extra_hint.strip()}\n" if extra_hint.strip() else ""
+    joined_focus_line = (
+        f"本幕新合流登场：新队友 {'、'.join(joined_clean)} 正式与主角小队会合，请务必将其清晰画入画面并体现其标志性外貌、服饰与登场互动。\n"
+        if joined_clean
+        else ""
+    )
 
+    # 优先排列本幕新合流队友，确保中途入队队友不会被截断或边缘化（完整覆盖最多 7 名队友）
+    ordered_companions = [
+        *[c for c in companions if c.name in joined_set],
+        *[c for c in companions if c.name not in joined_set],
+    ]
     party_desc_lines = [
         f"- 主角 {character.name}（{character.race}{character.occupation}）：{(character.appearance or character.personality)[:80]}"
     ]
-    for comp in companions[:3]:
-        party_desc_lines.append(
-            f"- 队友 {comp.name}（{comp.race}{comp.occupation}）：{(comp.appearance or comp.personality)[:70]}"
-        )
+    for comp in ordered_companions[:7]:
+        if comp.name in joined_set:
+            party_desc_lines.append(
+                f"- 新合流队友 {comp.name}（{comp.race}{comp.occupation}｜本幕新登场，务必清晰绘入画面）：{(comp.appearance or comp.personality)[:90]}"
+            )
+        else:
+            party_desc_lines.append(
+                f"- 队友 {comp.name}（{comp.race}{comp.occupation}）：{(comp.appearance or comp.personality)[:70]}"
+            )
 
     ref_blocks: list[str] = []
     start_idx = 1
@@ -512,6 +530,7 @@ def build_scene_cg_prompt(
         f"【场景与剧情画面】\n"
         f"剧本：《{campaign.title}》 — {trigger_reason}\n"
         f"地点与时间：{ws.scene_location}（{ws.time_label}）｜{ws.scene_title}\n"
+        f"{joined_focus_line}"
         f"{hint_line}"
         f"{extra_line}"
         f"剧情：{narration[:420]}\n\n"

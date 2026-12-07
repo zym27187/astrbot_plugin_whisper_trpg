@@ -1,6 +1,6 @@
 # astrbot_plugin_whisper_trpg（Whisper 实况跑团）
 
-> 当前版本：`v0.3.21`
+> 当前版本：`v0.3.22`
 
 一款以 **Bot 为第一视角主角（POV）**、**独立主持人 LLM（CoC 称 KP / D&D 称 DM / 通用称 GM）主持世界**、**指定群聊群友作为「脑内低语」集体指挥冒险** 的 AstrBot 跑团插件。
 

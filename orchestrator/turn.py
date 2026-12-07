@@ -1573,14 +1573,28 @@ class TurnMixin:
 
                 # 5.5 若命中关键节点，后台异步补发日系场景 CG（不阻塞文字回合）
                 if will_draw_cg:
+                    # 刷新主角与在队/刚合流队友的最新立绘路径，避免回合结算期间刚落成的立绘漏带入 CG
+                    cg_character = character
+                    if character.id is not None:
+                        latest_protag = await self._storage.get_character_by_id(int(character.id))
+                        if latest_protag is not None and latest_protag.portrait_path:
+                            cg_character.portrait_path = latest_protag.portrait_path
+                    cg_companions: list[CharacterSheet] = []
+                    for comp in next_active_companions:
+                        if comp.id is not None:
+                            latest_comp = await self._storage.get_character_by_id(int(comp.id))
+                            if latest_comp is not None and latest_comp.portrait_path:
+                                comp.portrait_path = latest_comp.portrait_path
+                        cg_companions.append(comp)
                     self._schedule_scene_cg(
                         group_umo=group_umo,
                         campaign=campaign,
-                        character=character,
-                        companions=next_active_companions,
+                        character=cg_character,
+                        companions=cg_companions,
                         narration=dm_narration,
                         trigger_reason=cg_decision.reason,
                         cg_hint=state_patch.cg_prompt_hint,
+                        joined_names=joined_names,
                     )
 
                 # 6. 定期滚动摘要压缩（后台静默落库，不打扰群聊）

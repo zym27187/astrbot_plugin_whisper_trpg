@@ -415,6 +415,51 @@ class CreationLlmMixin:
         )
         return parsed or {}
 
+    async def compose_opening_with_party_meeting(
+        self,
+        *,
+        umo: str,
+        title: str,
+        rule_system: RuleSystem,
+        opening_scene: str,
+        initial_location: str,
+        initial_time: str,
+        character: CharacterSheet,
+        companions: list[CharacterSheet],
+    ) -> str:
+        """为内置模组开团自然融入主角与随行队友的初次结识与结伴同行序幕。"""
+        if not companions:
+            return ""
+        gm_role = gm_role_label(rule_system)
+        system_prompt = (
+            f"你是资深 TRPG {gm_role}。本局模组《{title}》（{rule_system_label(rule_system)}）即将开团，主角与随行队友将在此刻同行。\n"
+            "【核心要求】\n"
+            "1. 完整保留原模组开场白的核心场景氛围、初始地点/时间与首幕悬念钩子，严禁剧透未知幕后真相；\n"
+            "2. 严禁把随行队友写成凭空就已经熟识站在主角身旁！请结合主角与每位队友的职业、外貌、性格与来历，"
+            "在开场序幕中自然写出一段【主角与这些队友初次结识、互通姓名/简短搭话并因共同委托、同路避险或线索交汇而决定结伴同行】的生动相遇过程；\n"
+            "3. 采用沉浸式第二人称“你”面向主角，依次带出每位在场队友的初见印象与标志性细节，再顺滑衔接进眼前的开局悬念（总长 240~420 字）；\n"
+            "4. 严禁出现系统术语（如 HP/SAN/玩家/群友/检定/回合）。\n"
+            "严格只输出一个 JSON 对象：\n"
+            '{"opening_scene": "融合了初次结识过程与原开场悬念的完整序幕描写"}'
+        )
+        user_prompt = (
+            f"【模组标题】《{title}》\n"
+            f"【初始地点与时间】{initial_location} · {initial_time}\n"
+            f"【原模组开场白】\n{opening_scene}\n\n"
+            f"【主角档案】\n{_format_character_snapshot(character, include_abilities=False)}\n\n"
+            f"【开团结伴的随行队友（需写出初次结识过程）】\n"
+            f"{_format_companions_snapshot(companions, include_abilities=False)}"
+        )
+        parsed, _ = await self._complete_json(
+            role="dm",
+            umo=umo,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+        if parsed and str(parsed.get("opening_scene", "")).strip():
+            return str(parsed["opening_scene"]).strip()[:650]
+        return ""
+
     async def generate_improv_scenario(
         self,
         *,
@@ -427,7 +472,9 @@ class CreationLlmMixin:
         gm_role = gm_role_label(character.rule_system)
         gm_short = gm_short_label(character.rule_system)
         party_hint = (
-            "本局有随行群友队友与主角同行，请在开场描写中自然提及这些同伴就在主角身旁。\n"
+            "本局有随行群友队友与主角同行，严禁把他们写成凭空早就熟识站在身旁！"
+            "请在 opening_scene 中自然写出一段【主角与这些队友初次结识、互通姓名并因共同委托/同乘车船/意外偶遇而决定结伴同行】的生动过程，"
+            "点出每位队友的初见印象，再自然引出开场危机与悬念。\n"
             if companions
             else ""
         )

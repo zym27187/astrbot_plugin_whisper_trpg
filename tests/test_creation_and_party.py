@@ -182,6 +182,13 @@ async def test_companion_party_lifecycle_check_assist_cap_and_rollback(
         responses=[
             # 0a. 开团前队友张三随机车卡 LLM 润色
             json.dumps({"name": "张三", "appearance": "精干的游荡者，身穿暗灰轻皮甲。"}, ensure_ascii=False),
+            # 0a2. 开团序幕：融合主角与队友张三初次结识过程
+            json.dumps(
+                {
+                    "opening_scene": "午后集市喧嚣间，你在码头酒馆与同样接下探查悬赏的游荡者张三初次碰面，几句寒暄后决定结伴同行；此刻你们正踏入狂野逐羊的起风广场。"
+                },
+                ensure_ascii=False,
+            ),
             # 0b. 开团序幕：POV 生成预设行动（已携带队友张三）
             json.dumps(
                 {
@@ -625,10 +632,14 @@ async def test_select_scenario_first_and_strict_one_card_per_campaign(tmp_path: 
         responses=[
             # 局 1 队友张三随机车卡润色
             json.dumps({"name": "张三", "appearance": "身披厚毛皮斗篷的寒北游侠。"}, ensure_ascii=False),
+            # 局 1 开团序幕：主角与张三初次结识
+            json.dumps({"opening_scene": "寒雾渐起，你在林道口结识了同行的游侠张三，随后一同踏入星夜庭外阶。"}, ensure_ascii=False),
             # 局 1（强制结团）战报
             "第一局《星夜庭》完美收官。",
             # 局 2 队友李四随机车卡润色
             json.dumps({"name": "李四", "appearance": "身着防水海旅长袍的牧师。"}, ensure_ascii=False),
+            # 局 2 开团序幕：主角与李四初次结识
+            json.dumps({"opening_scene": "集市石阶旁，你与牧师李四因同接委托而初次结识并结伴启程。"}, ensure_ascii=False),
             # 局 2（自然完结）第 1 回合 DM 判定直接触发 campaign_ended=True
             json.dumps(
                 {
@@ -1024,6 +1035,8 @@ async def test_companion_tweak_and_archive_report_history(tmp_path: Path) -> Non
                 },
                 ensure_ascii=False,
             ),
+            # 开团序幕：主角与云雀初次结识
+            json.dumps({"opening_scene": "雪幕之下，你在营地篝火旁结识了背着鲁特琴的云雀，相谈甚欢后结伴踏上星夜庭之路。"}, ensure_ascii=False),
             # 结团战报
             "星夜庭首局精彩战报！",
             # 按序号重温战报
