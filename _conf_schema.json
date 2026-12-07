@@ -1,6 +1,6 @@
 {
   "dm_provider_id": {
-    "description": "DM（守秘人）专用 LLM Provider",
+    "description": "主持人（CoC 称 KP / D&D 称 DM）专用 LLM Provider",
     "type": "string",
     "default": "",
     "hint": "负责世界推演、隐藏剧本掌控、检定判定与状态更新。留空则使用 AstrBot 当前默认聊天 Provider。",
@@ -21,7 +21,7 @@
       "dual_llm",
       "dm_only"
     ],
-    "hint": "dual_llm=双引擎沉浸模式（DM 与 Bot 主视角分离，戏味最足）；dm_only=单 DM 轻量模式（更省 Token）。"
+    "hint": "dual_llm=双引擎沉浸模式（主持人 KP/DM 与 Bot 主视角分离，戏味最足）；dm_only=单主持轻量模式（更省 Token）。"
   },
   "default_rule_system": {
     "description": "默认车卡与检定规则体系",
@@ -188,7 +188,7 @@
     "default": 2,
     "minimum": 0,
     "maximum": 10,
-    "hint": "距上次自动生图不足该回合数时，普通切图/DM 提名会静默跳过；开团序幕、大成功/大失败、新队友合流、终局可穿透冷却。"
+    "hint": "距上次自动生图不足该回合数时，普通切图/主持人（KP/DM）提名会静默跳过；开团序幕、大成功/大失败、新队友合流、终局可穿透冷却。"
   },
   "max_auto_cg_per_campaign": {
     "description": "单局自动场景 CG 数量硬上限（张）",
@@ -243,7 +243,7 @@
     "default": 6,
     "minimum": 2,
     "maximum": 15,
-    "hint": "每次请求 DM 与主角 LLM 时附带的最近完整回合数。"
+    "hint": "每次请求主持人（KP/DM）与主角 LLM 时附带的最近完整回合数。"
   },
   "llm_timeout_seconds": {
     "description": "单次 LLM 调用超时时间（秒）",

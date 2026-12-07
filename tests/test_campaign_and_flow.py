@@ -288,7 +288,7 @@ async def test_wizard_dm_only_summary_and_error_recovery(tmp_path: Path) -> None
         # 第 1 次结算触发超时异常，验证状态机恢复且保留低语
         await orchestrator.submit_whisper(umo, "u1", "玩家甲", "推开中殿大门")
         await orchestrator.trigger_resolve_now(umo)
-        assert any("守秘人信号受到未知干扰" in m[1].text for m in messenger.sent)
+        assert any("地下城主 DM 信号受到未知干扰" in m[1].text for m in messenger.sent)
         c_mid = await storage.get_active_campaign(umo)
         assert c_mid is not None and c_mid.phase == CampaignPhase.WAITING_WHISPERS
 

@@ -28,6 +28,7 @@ from ..core.models import (
     RuleSystem,
     StatePatch,
 )
+from ..core.rules import gm_short_label
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
@@ -599,7 +600,7 @@ def evaluate_key_moment(
         ):
             reason = f"抵达新场景（{cur_loc}）"
         elif patch is not None and patch.is_key_moment:
-            reason = "DM 提名高光转折"
+            reason = f"{gm_short_label(campaign.rule_system)} 提名高光转折"
 
     if not reason:
         return KeyMomentDecision(should_draw=False)

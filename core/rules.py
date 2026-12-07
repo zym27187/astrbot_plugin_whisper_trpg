@@ -975,6 +975,49 @@ def rule_system_label(rule_system: RuleSystem) -> str:
     return labels[rule_system]
 
 
+def gm_short_label(rule_system: RuleSystem | None = None) -> str:
+    """返回当前规则体系下规范的主持人简称（CoC=KP、D&D=DM、通用=GM）。"""
+    if rule_system == RuleSystem.COC7_LITE:
+        return "KP"
+    if rule_system == RuleSystem.DND5E_LITE:
+        return "DM"
+    if rule_system == RuleSystem.FREEFORM:
+        return "GM"
+    return "主持人"
+
+
+def gm_title_zh(rule_system: RuleSystem | None = None) -> str:
+    """返回当前规则体系下规范的主持人中文头衔。"""
+    if rule_system == RuleSystem.COC7_LITE:
+        return "守秘人"
+    if rule_system == RuleSystem.DND5E_LITE:
+        return "地下城主"
+    return "主持人"
+
+
+def gm_full_label(rule_system: RuleSystem | None = None) -> str:
+    """返回展示在消息头与状态提示中的规范主持人称谓（如「守秘人 KP」「地下城主 DM」「主持人 GM」）。"""
+    if rule_system is None:
+        return "主持人"
+    return f"{gm_title_zh(rule_system)} {gm_short_label(rule_system)}"
+
+
+def gm_role_label(rule_system: RuleSystem | None = None) -> str:
+    """返回用于 LLM Prompt 身份设定的规范主持人称谓（如「守秘人（KP）」「地下城主（DM）」「游戏主持人（GM）」）。"""
+    if rule_system == RuleSystem.COC7_LITE:
+        return "守秘人（KP）"
+    if rule_system == RuleSystem.DND5E_LITE:
+        return "地下城主（DM）"
+    if rule_system == RuleSystem.FREEFORM:
+        return "游戏主持人（GM）"
+    return "主持人（KP/DM）"
+
+
+def gm_handbook_label(rule_system: RuleSystem | None = None) -> str:
+    """返回当前规则体系下的隐藏大纲标题。"""
+    return f"{gm_title_zh(rule_system)}隐藏大纲"
+
+
 def _compute_dnd_vitals(
     cls_key: str | None,
     attrs: dict[str, int],

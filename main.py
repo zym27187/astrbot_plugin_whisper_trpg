@@ -42,8 +42,8 @@ from .render.image_gen import (
 @register(
     "astrbot_plugin_whisper_trpg",
     "zym27187",
-    "以 Bot 为第一视角主角、DM LLM 主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
-    "0.3.18",
+    "以 Bot 为第一视角主角、独立主持人 LLM（CoC 称 KP / D&D 称 DM）主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
+    "0.3.19",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):

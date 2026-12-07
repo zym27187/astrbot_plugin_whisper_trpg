@@ -18,6 +18,7 @@ from ..core.models import (
 )
 from ..core.rules import (
     generate_random_character,
+    gm_short_label,
     parse_rule_system,
     rule_system_label,
     sanitize_custom_character,
@@ -204,7 +205,7 @@ class CreationMixin:
                 segments=[
                     ForwardSegment(
                         sender="📚 模组库",
-                        text="当前暂无本地模组。你可以直接发 `/trpg 选团 <任意主题>` 由 DM 筹备即兴剧本！",
+                        text="当前暂无本地模组。你可以直接发 `/trpg 选团 <任意主题>` 由主持人（KP/DM）筹备即兴剧本！",
                     )
                 ]
             )
@@ -592,7 +593,7 @@ class CreationMixin:
                 warning_prefix = (
                     f"⚠️ 关联人格「{persona_label}」提炼设定失败：{persona_error}\n"
                     "本次已降级使用基础随机模板生成草稿（不消耗重投次数），"
-                    "请检查 DM 模型状态或稍后重试 `/trpg 车卡 随机` / `/trpg 微调 <描述>`。\n\n"
+                    f"请检查主持人（{gm_short_label(sheet.rule_system)}）模型状态或稍后重试 `/trpg 车卡 随机` / `/trpg 微调 <描述>`。\n\n"
                 )
                 persona_tip = f"｜人格「{persona_label}」提炼失败已降级"
             else:
@@ -682,7 +683,7 @@ class CreationMixin:
         persona_tip = f"｜基于人格「{sheet.persona_name}」" if sheet.persona_name else ""
         warning_prefix = (
             f"⚠️ 定制车卡 LLM 调用失败：{llm_error}\n"
-            "已自动回退为随机规则底稿，请检查 DM 模型状态或稍后重新 `/trpg 车卡 定制` / `/trpg 微调 <描述>`。\n\n"
+            f"已自动回退为随机规则底稿，请检查主持人（{gm_short_label(rule_system)}）模型状态或稍后重新 `/trpg 车卡 定制` / `/trpg 微调 <描述>`。\n\n"
             if llm_error
             else ""
         )
@@ -712,7 +713,9 @@ class CreationMixin:
             active_camp = await self._storage.get_active_campaign(group_umo)
             if active_camp is not None:
                 if active_camp.phase == CampaignPhase.RESOLVING:
-                    return ReplyPayload(text="⏳ 当前回合正在 DM 结算中，请等结算完成后再微调主角设定。")
+                    return ReplyPayload(
+                        text=f"⏳ 当前回合正在 {gm_short_label(active_camp.rule_system)} 结算中，请等结算完成后再微调主角设定。"
+                    )
                 if self._config.restrict_sensitive_commands and not is_admin:
                     return ReplyPayload(text="⚠️ 为防跑团中途篡改主角设定，开团后仅管理员可执行 `/trpg 微调`。")
                 char = await self._storage.get_character_by_id(active_camp.character_id)

@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 from ..core.models import BotPersonaProfile, CharacterSheet, RuleSystem
-from ..core.rules import rule_system_label
+from ..core.rules import gm_role_label, gm_short_label, rule_system_label
 from .backend import (
     _build_rule_localization_guide,
     _format_character_snapshot,
@@ -134,16 +134,17 @@ class CreationLlmMixin:
         localization_guide = _build_rule_localization_guide(
             character.rule_system, era_style=era_style
         )
+        gm_role = gm_role_label(character.rule_system)
         if is_companion:
             role_intro = (
-                "你是资深 TRPG 守秘人与角色造型顾问。现在要微调一名【群友操控的独立随行队友】的外貌、着装或背景设定。\n"
+                f"你是资深 TRPG {gm_role}与角色造型顾问。现在要微调一名【群友操控的独立随行队友】的外貌、着装或背景设定。\n"
                 f"当前规则：{rule_system_label(character.rule_system)}。\n"
                 "请严格保留该队友的姓名、种族、核心性格与独立身份，结合玩家给出的微调要求与本局模组时代气候进行自然润色；"
                 "严禁套用 Bot 本体人格，也绝对不要写主角专属的“脑内低语/耳畔声音”伏笔。\n"
             )
         else:
             role_intro = (
-                "你是资深 TRPG 守秘人与人设本地化顾问。现在要把一个已关联 Bot 本体人格的主角放入一部新模组中。\n"
+                f"你是资深 TRPG {gm_role}与人设本地化顾问。现在要把一个已关联 Bot 本体人格的主角放入一部新模组中。\n"
                 f"当前规则：{rule_system_label(character.rule_system)}。\n"
                 "请在不改变主角姓名、核心性格与天生生理外貌特征（发色、瞳色、大致发型与容貌气质）的前提下，"
                 "严格结合【主角本局职业特征】与【模组时代背景、气候环境】，为主角【重新设计一整套贴合职业定位的专属服饰、配色与装备细节】"
@@ -378,9 +379,9 @@ class CreationLlmMixin:
         mutator_directive: str,
         run_number: int,
     ) -> dict[str, Any]:
-        """开团前由 DM LLM 按抽中的词缀方向，重写出一套 100% 逻辑自洽且仅限本周目生效的大纲与开场伏笔。"""
+        """开团前由主持人 LLM 按抽中的词缀方向，重写出一套 100% 逻辑自洽且仅限本周目生效的大纲与开场伏笔。"""
         system_prompt = (
-            "你是顶级 TRPG 模组编剧与守秘人（DM）。\n"
+            f"你是顶级 TRPG 模组编剧与{gm_role_label(rule_system)}。\n"
             f"玩家群即将第 {run_number} 次游玩模组《{title}》（{rule_system_label(rule_system)}）。\n"
             "为了让本周目拥有新鲜感且防止背板，系统为本周目抽取了专属【扭曲词缀】。\n"
             "【核心铁律】\n"
@@ -422,14 +423,16 @@ class CreationLlmMixin:
         character: CharacterSheet,
         companions: list[CharacterSheet] | None = None,
     ) -> dict[str, Any]:
-        """根据自定义主题生成隐藏守秘人手册与开场场景。"""
+        """根据自定义主题生成隐藏主持手册与开场场景。"""
+        gm_role = gm_role_label(character.rule_system)
+        gm_short = gm_short_label(character.rule_system)
         party_hint = (
             "本局有随行群友队友与主角同行，请在开场描写中自然提及这些同伴就在主角身旁。\n"
             if companions
             else ""
         )
         system_prompt = (
-            "你是顶级 TRPG 守秘人（DM）。你将主持一场「Bot 第一视角主角 + 群友脑内低语与随行队友」的短篇跑团（预计 8~15 回合完结）。\n"
+            f"你是顶级 TRPG {gm_role}。你将主持一场「Bot 第一视角主角 + 群友脑内低语与随行队友」的短篇跑团（预计 8~15 回合完结）。\n"
             f"{party_hint}"
             "请先构思完整、有悬念和反转的隐藏剧本大纲，再写出极具画面感的开场场景。\n"
             "严格只输出一个 JSON 对象，包含字段：\n"
@@ -438,7 +441,7 @@ class CreationLlmMixin:
             "- initial_time: 初始时间标签（如：第1天 · 暴雨午夜）\n"
             "- opening_scene: 180~320字开场描写，采用沉浸式氛围、第二人称“你”面向主角，给出明确的第一步危机或悬念\n"
             "- suggested_actions: 3条可供参考的行动方向短句（列表）\n"
-            "- secret_outline: 对象，仅DM可见，包含：\n"
+            f"- secret_outline: 对象，仅 {gm_short} 可见，包含：\n"
             "    - core_truth: 核心真相与幕后反转\n"
             "    - acts: 3幕剧情推进脉络列表（如 第一幕/第二幕/第三幕）\n"
             "    - key_npcs: 2~3个关键NPC及其隐藏动机字典\n"

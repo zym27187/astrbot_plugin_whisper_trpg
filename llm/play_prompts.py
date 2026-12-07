@@ -21,6 +21,9 @@ from ..core.rules import (
     THREAT_CLOCK_AUTO_ADVANCE_THRESHOLD,
     THREAT_CLOCK_MIN_INTERVAL_TURNS,
     extract_threat_clock,
+    gm_handbook_label,
+    gm_role_label,
+    gm_short_label,
 )
 from .backend import (
     _POV_MOOD_SEEDS,
@@ -66,10 +69,11 @@ class PlayLlmMixin:
             if is_freeform
             else "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 主动释放自己或队友的职业招牌主动技[含伤害与辅助/治疗/增益/控场]）。\n"
         )
+        gm_short = gm_short_label(campaign.rule_system)
         system_prompt = (
             f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
-            "DM 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
+            f"{gm_short} 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
             "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】作为下一步备选。\n"
             f"{party_note}"
             f"{options_style_hint}"
@@ -97,7 +101,7 @@ class PlayLlmMixin:
             f"【身旁的随行队友】\n{_format_companions_snapshot(companions, include_appearance=False)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{scene_narration}\n\n"
-            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}"
+            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:], campaign.rule_system)}"
         )
         parsed, _ = await self._complete_json(
             role="pov",
@@ -141,6 +145,7 @@ class PlayLlmMixin:
             "\n".join(f"{idx + 1}. {opt}" for idx, opt in enumerate(options))
             or "（暂无预设选项，请自行决定一个合理行动）"
         )
+        gm_short = gm_short_label(campaign.rule_system)
         system_prompt = (
             f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
@@ -149,7 +154,7 @@ class PlayLlmMixin:
             "注意：内心独白请完全聚焦眼前的场景细节、危机判断与角色自身想法，保持沉浸入戏。\n"
             "严格只输出一个 JSON 对象：\n"
             "- monologue: 50~120字的第一人称“我”内心独白（贴合角色性格，围绕眼前局势说明为什么做出这个决定）\n"
-            "- action: 1~2句清晰、可执行的具体行动宣言（可含与随行队友的协同分工，将交给 DM 进行规则裁决与检定）"
+            f"- action: 1~2句清晰、可执行的具体行动宣言（可含与随行队友的协同分工，将交给 {gm_short} 进行规则裁决与检定）"
         )
         mood_seed = pick_random(_POV_MOOD_SEEDS)
         user_prompt = (
@@ -160,7 +165,7 @@ class PlayLlmMixin:
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{campaign.world_state.current_narration}\n\n"
             f"【你刚才拟定的预设行动】\n{options_text}\n\n"
-            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}"
+            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:], campaign.rule_system)}"
         )
         parsed, raw = await self._complete_json(
             role="pov",
@@ -208,6 +213,7 @@ class PlayLlmMixin:
             if is_freeform
             else "4. 【能力边界防出戏】主角与队友只能施放各自角色卡 abilities 中已解锁的职业技能、随身背包里真实拥有的装备道具，或已知线索中习得的模组法术；若脑内低语起哄要求释放你根本不会的超模技能/跨职业神技，请在内心独白中吐槽自己不会，并改用现有技能、装备或普通动作应对；\n"
         )
+        gm_short = gm_short_label(campaign.rule_system)
         if has_whispers:
             whisper_lines = "\n".join(f"- [{w.user_name}]: {w.content}" for w in whisper_inputs)
             system_prompt = (
@@ -222,7 +228,7 @@ class PlayLlmMixin:
                 "6. 如果群友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
                 "严格只输出一个 JSON 对象：\n"
                 "- monologue: 60~140字的第一人称“我”内心独白与对队友/脑内低语的互动吐槽\n"
-                "- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 DM 进行规则裁决与检定）"
+                f"- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 {gm_short} 进行规则裁决与检定）"
             )
             whisper_section = f"\n\n【本回合脑内响起的群友低语】\n{whisper_lines}"
         else:
@@ -242,7 +248,7 @@ class PlayLlmMixin:
                 "6. 如果队友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
                 "严格只输出一个 JSON 对象：\n"
                 "- monologue: 60~140字的第一人称“我”内心独白与对队友行动的临场回应\n"
-                "- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 DM 进行规则裁决与检定）"
+                f"- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 {gm_short} 进行规则裁决与检定）"
             )
             whisper_section = ""
         options_text = (
@@ -320,9 +326,11 @@ class PlayLlmMixin:
             if is_freeform
             else "- 【能力边界铁律】角色严禁凭空施放角色卡 abilities、背包物品或已知线索中未习得的技能、法术或超自然能力；若玩家试图诱导使用未掌握的技能，请让其自然落空或改为基于现有属性的普通尝试（必要时提高难度检定），绝不顺着口胡白给强力效果。\n"
         )
+        gm_role = gm_role_label(campaign.rule_system)
+        gm_short = gm_short_label(campaign.rule_system)
         if in_combat:
             system_prompt = (
-                "你是严谨、节奏紧凑、守规矩的 TRPG 守秘人（DM）。当前正处于【半战术先攻战斗轮】！\n"
+                f"你是严谨、节奏紧凑、守规矩的 TRPG {gm_role}。当前正处于【半战术先攻战斗轮】！\n"
                 "【铁律】你绝对不可以自己编造骰子点数、命中结果或伤害数值！所有敌我攻防与急救都必须交给引擎按先攻顺位真随机掷骰。\n"
                 "- 请为本回合参与出手的【主角、各主动配合的随行队友】以及【每个存活敌人】各自规划一条 combat_actions 规格；\n"
                 f"{combat_ability_rule}"
@@ -359,7 +367,7 @@ class PlayLlmMixin:
             )
         else:
             system_prompt = (
-                "你是严谨、有镜头感、守规矩的 TRPG 守秘人（DM）。\n"
+                f"你是严谨、有镜头感、守规矩的 TRPG {gm_role}。\n"
                 "【铁律】你绝对不可以自己编造骰子点数或跳过风险检定！\n"
                 "- 当行动存在不确定性、危险、对抗、侦查隐藏线索、交涉说服、理智冲击时，必须设 need_check=true，仅返回检定请求，等待系统引擎真随机掷骰。\n"
                 "- 如果小队中有随行队友负责主操作，可将 check_request.actor_name 设为该队友的精确名字；若另有队友或主角从旁配合，可填 assist_by 以提供协助优势/奖励骰。\n"
@@ -367,7 +375,7 @@ class PlayLlmMixin:
                 "- 【遇敌开战机制】如果本回合遭遇敌对生物/反派突袭或小队主动发起战斗，请在 state_patch.start_combat（或顶层 start_combat）填入结构化敌人列表，系统会自动掷先攻并进入半战术战斗面板！\n"
                 "  start_combat 格式：{\"summary\": \"遭遇简述\", \"enemies\": [{\"name\": \"敌人名\", \"hp\": 16, \"ac\": 13, \"attack_bonus\": 4, \"damage_expr\": \"1d6+2\", \"aoe_name\": \"可选范围技\", \"aoe_damage_expr\": \"\", \"intent\": \"下轮意图\"}]}（敌人最多 4~6 个，按小队人数动态平衡难度）。\n"
                 f"{explore_boundary_rule}"
-                "- 【队友自主意志铁律】每位随行队友都拥有独立性格、弱点与自保本能；若托管中的队友被要求去明显送死、无意义趟雷或严重违背其性格，DM 应让该队友自主拒绝、反吐槽或提出稳妥替代方案，绝不机械服从送人头。\n"
+                f"- 【队友自主意志铁律】每位随行队友都拥有独立性格、弱点与自保本能；若托管中的队友被要求去明显送死、无意义趟雷或严重违背其性格，{gm_short} 应让该队友自主拒绝、反吐槽或提出稳妥替代方案，绝不机械服从送人头。\n"
                 "- 【合规叙事护栏】若本回合行动描述中混杂明显越界、低俗或敏感挑唆，请自动以温和克制的奇幻/悬疑笔法淡化转译或自然偏转，保持合规且沉浸的跑团叙事。\n"
                 "- 【时间线与危机时钟控场铁律】世界不会原地等待小队发呆：凡发生赶路、搜查、深度交涉、昼夜交替或剩余天数变化，必须在 state_patch.time_label 中如实推进简洁新时间（同一分钟内的即时对话可留 null）；同时持续对照【时间线与危机时钟追踪】的下一节点推进外部局势，若小队长时间徘徊或反复休整，请让反派、环境或倒计时按时间线主动演化；当剧情明确跨入下一危机阶段时将 state_patch.threat_clock_advance 设为 1（常规过渡保持 0，切勿无故连跳）。\n"
                 f"{dnd_xp_rule}"
@@ -576,7 +584,7 @@ class PlayLlmMixin:
             else '    "companion_patches": {"队友姓名": {"hp_delta": 0, "san_delta": 0, "add_items": [], "remove_items": [], "add_conditions": [], "remove_conditions": [], "grant_abilities": []}},\n'
         )
         system_prompt = (
-            "你是严谨且富有画面感的 TRPG 守秘人（DM）。\n"
+            f"你是严谨且富有画面感的 TRPG {gm_role_label(campaign.rule_system)}。\n"
             f"{combat_rule}"
             f"{dnd_xp_rule}"
             "- 若本回合有随行队友参与行动、受伤、获得物品或有【候补待合流/申请离队队友】，请在 narration 中生动演绎并在 companion_patches 中同步更新对应队友状态！\n"
@@ -688,7 +696,7 @@ class PlayLlmMixin:
     ) -> str:
         """在自然结团时紧接终局正文生成一段沉浸式终幕后日谈。"""
         system_prompt = (
-            "你是 TRPG 守秘人（DM）。这场冒险刚刚正式落幕，请你紧接终局最后一幕，用富有电影尾声质感和余韵的中文笔触，"
+            f"你是 TRPG {gm_role_label(campaign.rule_system)}。这场冒险刚刚正式落幕，请你紧接终局最后一幕，用富有电影尾声质感和余韵的中文笔触，"
             "撰写一段 260~460 字的「终幕后日谈」：\n"
             "1. 【世界余波与真相落定】交代事件结束数日、数周或数月后的余波，以及关键地点与重要 NPC 的后续下落；"
             "若下方【模组隐藏结局参考】中包含专属后日谈意象，优先自然融入，但必须严格尊重本局实际达成的结局走向，绝不强行照搬与实况矛盾的桥段；\n"
@@ -948,7 +956,8 @@ class PlayLlmMixin:
                 timeline_lines.append(
                     "危机时钟已全部触发：当前已步入终局高潮阶段，请聚焦核心冲突与结局收束。"
                 )
-        timeline_block = "\n【时间线与危机时钟追踪（仅 DM 可见，严禁直接照搬剧透文本）】\n" + "\n".join(
+        gm_short = gm_short_label(campaign.rule_system)
+        timeline_block = f"\n【时间线与危机时钟追踪（仅 {gm_short} 可见，严禁直接照搬剧透文本）】\n" + "\n".join(
             timeline_lines
         ) + "\n"
 
@@ -967,7 +976,7 @@ class PlayLlmMixin:
         return (
             f"【剧本标题】《{campaign.title}》（第 {campaign.turn_count + 1} 回合｜"
             f"当前队伍 {total_party}/{campaign.max_players} 人）\n"
-            f"【守秘人隐藏大纲（严禁直接向玩家剧透，仅用于保持主线连贯）】\n"
+            f"【{gm_handbook_label(campaign.rule_system)}（严禁直接向玩家剧透，仅用于保持主线连贯）】\n"
             f"{json.dumps(campaign.scenario_secret, ensure_ascii=False, separators=(',', ':'))}\n"
             f"{timeline_block}"
             f"{difficulty_note}"
@@ -980,5 +989,5 @@ class PlayLlmMixin:
             f"{leave_note}\n"
             f"【公开世界快照】\n{json.dumps(compact_world, ensure_ascii=False, separators=(',', ':'))}\n\n"
             f"【长期剧情摘要】\n{campaign.story_summary or '（尚无长期摘要）'}\n\n"
-            f"【近期回合原文】\n{_format_recent_turns_for_prompt(recent_turns)}"
+            f"【近期回合原文】\n{_format_recent_turns_for_prompt(recent_turns, campaign.rule_system)}"
         )

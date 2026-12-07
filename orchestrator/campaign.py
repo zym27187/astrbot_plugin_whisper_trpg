@@ -28,6 +28,7 @@ from ..core.rules import (
     apply_party_rest,
     apply_rest_growth,
     extract_threat_clock,
+    gm_short_label,
     max_long_rests_for_scenario,
     rule_system_label,
 )
@@ -403,7 +404,7 @@ class CampaignMixin:
         phase_zh = {
             CampaignPhase.WAITING_WHISPERS: wait_desc,
             CampaignPhase.COLLECTING: f"低语收集中（已收到 {len(pending)} 位群友{collect_tip}）",
-            CampaignPhase.RESOLVING: "DM 结算中",
+            CampaignPhase.RESOLVING: f"{gm_short_label(campaign.rule_system)} 结算中",
             CampaignPhase.PAUSED: paused_desc,
         }.get(campaign.phase, campaign.phase.value)
 
@@ -651,7 +652,7 @@ class CampaignMixin:
         phase_label = {
             CampaignPhase.WAITING_WHISPERS: "等待干预中",
             CampaignPhase.COLLECTING: "低语收集中",
-            CampaignPhase.RESOLVING: "DM 结算中",
+            CampaignPhase.RESOLVING: f"{gm_short_label(campaign.rule_system)} 结算中",
             CampaignPhase.PAUSED: paused_brief_label,
         }.get(campaign.phase, campaign.phase.value)
 

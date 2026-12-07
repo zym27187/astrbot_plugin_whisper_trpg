@@ -47,6 +47,8 @@ from ..core.rules import (
     apply_state_patch,
     apply_turn_condition_effects,
     calculate_dnd_combat_xp,
+    gm_full_label,
+    gm_short_label,
     grant_dnd_xp,
     grant_party_dnd_xp,
     record_check_growth,
@@ -132,7 +134,9 @@ class TurnMixin:
                 await self._storage.save_campaign(campaign)
                 woke_from_pause = True
             if campaign.phase == CampaignPhase.RESOLVING:
-                return ReplyPayload(text="⏳ 主角正在执行上一轮行动，DM 结算完毕后即可继续低语。")
+                return ReplyPayload(
+                    text=f"⏳ 主角正在执行上一轮行动，{gm_short_label(campaign.rule_system)} 结算完毕后即可继续低语。"
+                )
 
             # 收到群友干预：取消无人自动推进倒计时，重置连续自动熔断计数
             self._cancel_idle_task(group_umo)
@@ -1676,7 +1680,7 @@ class TurnMixin:
                         group_umo,
                         ReplyPayload(
                             text=(
-                                f"⚠️ 守秘人信号受到未知干扰（{err_desc}），本回合尚未生效。\n"
+                                f"⚠️ {gm_full_label(fresh_campaign.rule_system)} 信号受到未知干扰（{err_desc}），本回合尚未生效。\n"
                                 f"{hint}"
                             )
                         ),
@@ -1727,7 +1731,7 @@ class TurnMixin:
         scene_header_lines.extend(["─" * 24, narration.strip()])
         segments.append(
             ForwardSegment(
-                sender=f"🎭 守秘人 DM · {'序幕' if is_opening else f'第 {campaign.turn_count} 回合'}",
+                sender=f"🎭 {gm_full_label(campaign.rule_system)} · {'序幕' if is_opening else f'第 {campaign.turn_count} 回合'}",
                 text="\n".join(scene_header_lines),
             )
         )

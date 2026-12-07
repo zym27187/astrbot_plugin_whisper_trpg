@@ -26,6 +26,7 @@ from ..core.rules import (
     dnd_level_progress_text,
     format_dnd_progression_text,
     generate_random_character,
+    gm_short_label,
     rule_system_label,
     sanitize_custom_character,
 )
@@ -635,7 +636,7 @@ class PartyMixin:
             campaign = await self._storage.get_active_campaign(group_umo)
             if campaign is not None and campaign.phase == CampaignPhase.RESOLVING:
                 return ReplyPayload(
-                    text="⏳ 当前回合正在 DM 结算中，请等本回合结算完成后再改名。"
+                    text=f"⏳ 当前回合正在 {gm_short_label(campaign.rule_system)} 结算中，请等本回合结算完成后再改名。"
                 )
 
             char: CharacterSheet | None = None
@@ -783,7 +784,7 @@ class PartyMixin:
             campaign = await self._storage.get_active_campaign(group_umo)
             if campaign is not None and campaign.phase == CampaignPhase.RESOLVING:
                 return ReplyPayload(
-                    text="⏳ 当前回合正在 DM 结算中，请等本回合结算完成后再微调队友卡。"
+                    text=f"⏳ 当前回合正在 {gm_short_label(campaign.rule_system)} 结算中，请等本回合结算完成后再微调队友卡。"
                 )
 
             char: CharacterSheet | None = None
@@ -1075,7 +1076,7 @@ class PartyMixin:
                 text=(
                     f"✨ {who_prefix}队友【{char.name}（{char.occupation}）】已登记中途入队候补！\n"
                     f"（当前编制：{1 + occupied + 1}/{effective_max} 人）\n"
-                    f"下一回合结算时，DM 会结合当前环境安排自然合理的剧情合流切入点，随后本人发 `/w` 即可亲自驱动该队友行动，没空时也会由 AI 自动托管协同！{p_tip}"
+                    f"下一回合结算时，{gm_short_label(campaign.rule_system)} 会结合当前环境安排自然合理的剧情合流切入点，随后本人发 `/w` 即可亲自驱动该队友行动，没空时也会由 AI 自动托管协同！{p_tip}"
                 )
             )
 
@@ -1176,7 +1177,7 @@ class PartyMixin:
                 matched.status = PartyMemberStatus.PENDING_LEAVE
                 await self._storage.save_party_member(matched)
                 return ReplyPayload(
-                    text=f"👋 已登记【{cname}】离队，下一回合 DM 会安排 TA 留守或撤离体面退场。"
+                    text=f"👋 已登记【{cname}】离队，下一回合 {gm_short_label(campaign.rule_system)} 会安排 TA 留守或撤离体面退场。"
                 )
             if query:
                 return ReplyPayload(text=f"ℹ️ 未在本局随行小队中找到名为「{query}」的队友。")

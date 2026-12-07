@@ -1190,4 +1190,86 @@ async def test_rest_limits_cooldown_and_threat_clock_pressure(tmp_path: Path) ->
         await orch.shutdown()
 
 
+def test_rule_system_gm_terminology_consistency(tmp_path: Path) -> None:
+    """验证各规则体系主持人用语严格规范：CoC 称守秘人 KP、D&D 称地下城主 DM、通用称主持人 GM。"""
+    from astrbot_plugin_whisper_trpg.core.rules import (
+        gm_full_label,
+        gm_handbook_label,
+        gm_role_label,
+        gm_short_label,
+        gm_title_zh,
+    )
+    from astrbot_plugin_whisper_trpg.llm.play_prompts import PlayLlmMixin
+
+    assert gm_short_label(RuleSystem.COC7_LITE) == "KP"
+    assert gm_title_zh(RuleSystem.COC7_LITE) == "守秘人"
+    assert gm_full_label(RuleSystem.COC7_LITE) == "守秘人 KP"
+    assert gm_role_label(RuleSystem.COC7_LITE) == "守秘人（KP）"
+    assert gm_handbook_label(RuleSystem.COC7_LITE) == "守秘人隐藏大纲"
+
+    assert gm_short_label(RuleSystem.DND5E_LITE) == "DM"
+    assert gm_title_zh(RuleSystem.DND5E_LITE) == "地下城主"
+    assert gm_full_label(RuleSystem.DND5E_LITE) == "地下城主 DM"
+    assert gm_role_label(RuleSystem.DND5E_LITE) == "地下城主（DM）"
+    assert gm_handbook_label(RuleSystem.DND5E_LITE) == "地下城主隐藏大纲"
+
+    assert gm_short_label(RuleSystem.FREEFORM) == "GM"
+    assert gm_title_zh(RuleSystem.FREEFORM) == "主持人"
+    assert gm_full_label(RuleSystem.FREEFORM) == "主持人 GM"
+    assert gm_role_label(RuleSystem.FREEFORM) == "游戏主持人（GM）"
+    assert gm_handbook_label(RuleSystem.FREEFORM) == "主持人隐藏大纲"
+
+    assert gm_short_label(None) == "主持人"
+    assert gm_full_label(None) == "主持人"
+
+    prompt_helper = PlayLlmMixin()
+    orch = TrpgOrchestrator(
+        storage=TrpgStorage(tmp_path / "term.db"),
+        llm_service=TrpgLlmService(FakeLlmBackend([])),
+        scenarios=ScenarioRepository(builtin_dir=_PROJECT_DIR / "scenarios"),
+        renderer=CharacterCardRenderer(output_dir=tmp_path / "renders"),
+        messenger=FakeMessenger(),
+        config=OrchestratorConfig(enable_card_image=False, idle_auto_advance_seconds=0),
+    )
+    cases = [
+        (RuleSystem.COC7_LITE, "守秘人 KP", "守秘人隐藏大纲", "仅 KP 可见", "KP 提名高光转折"),
+        (RuleSystem.DND5E_LITE, "地下城主 DM", "地下城主隐藏大纲", "仅 DM 可见", "DM 提名高光转折"),
+        (RuleSystem.FREEFORM, "主持人 GM", "主持人隐藏大纲", "仅 GM 可见", "GM 提名高光转折"),
+    ]
+    for rule_sys, expected_sender, expected_handbook, expected_visible, expected_cg in cases:
+        char = generate_random_character("g-term", rule_sys)
+        camp = CampaignState(
+            group_umo="g-term",
+            character_id=1,
+            title="术语规范校验",
+            rule_system=rule_sys,
+            scenario_secret={"core_truth": "真相"},
+            world_state=WorldState(scene_title="起点", scene_location="营地", time_label="第 1 天"),
+            turn_count=3,
+        )
+        ctx = prompt_helper._build_dm_context(char, camp, recent_turns=[])
+        assert expected_handbook in ctx
+        assert expected_visible in ctx
+        assert "守秘人 DM" not in ctx
+
+        payload = orch._build_scene_payload(
+            campaign=camp,
+            character=char,
+            narration="测试叙事",
+            changes=[],
+        )
+        assert payload.segments[0].sender == f"🎭 {expected_sender} · 第 3 回合"
+
+        cg_decision = evaluate_key_moment(
+            campaign=camp,
+            character=char,
+            patch=StatePatch(is_key_moment=True),
+            previous_location="营地",
+            cooldown_turns=0,
+        )
+        assert cg_decision.should_draw is True
+        assert cg_decision.reason == expected_cg
+
+
+
 

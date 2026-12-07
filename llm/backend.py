@@ -19,6 +19,7 @@ from ..core.models import (
     StatePatch,
     TurnRecord,
 )
+from ..core.rules import gm_short_label
 
 try:
     from astrbot.api import logger
@@ -634,16 +635,20 @@ class DmResolutionResult:
     state_patch: StatePatch
 
 
-def _format_recent_turns_for_prompt(turns: list[TurnRecord]) -> str:
+def _format_recent_turns_for_prompt(
+    turns: list[TurnRecord],
+    rule_system: RuleSystem | None = None,
+) -> str:
     if not turns:
         return "（本局刚刚开始，暂无历史回合）"
+    gm_short = gm_short_label(rule_system)
     blocks: list[str] = []
     for t in turns:
         dice_part = f"\n  检定：{t.dice_result.detail}" if t.dice_result else ""
         blocks.append(
             f"- 第 {t.turn_no} 回合：\n"
             f"  主角行动：{t.bot_decision}{dice_part}\n"
-            f"  DM 结算：{t.dm_narration[:280]}"
+            f"  {gm_short} 结算：{t.dm_narration[:280]}"
         )
     return "\n".join(blocks)
 
