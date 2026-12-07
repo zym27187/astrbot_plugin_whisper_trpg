@@ -43,7 +43,7 @@ from .render.image_gen import (
     "astrbot_plugin_whisper_trpg",
     "zym27187",
     "以 Bot 为第一视角主角、独立主持人 LLM（CoC 称 KP / D&D 称 DM）主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
-    "0.3.19",
+    "0.3.20",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
@@ -84,7 +84,7 @@ class WhisperTrpgPlugin(Star):
             backend=backend,
             bot_persona_hint=str(config.get("bot_persona_hint", "") or ""),
         )
-        raw_idle = config.get("idle_auto_advance_seconds", 120)
+        raw_idle = config.get("idle_auto_advance_seconds", 180)
         raw_auto_limit = config.get("max_consecutive_auto_turns", 3)
         raw_party_size = config.get("max_party_size", 5)
         raw_reroll = config.get("max_reroll_count", 3)
@@ -102,10 +102,10 @@ class WhisperTrpgPlugin(Star):
             adapt_persona_to_scenario=bool(config.get("adapt_persona_to_scenario", True)),
             enable_replay_mutator=bool(config.get("enable_replay_mutator", True)),
             whisper_collect_seconds=max(
-                5, int(config.get("whisper_collect_seconds", 35) or 35)
+                5, int(config.get("whisper_collect_seconds", 90) or 90)
             ),
             idle_auto_advance_seconds=max(
-                0, int(120 if raw_idle is None else raw_idle)
+                0, int(180 if raw_idle is None else raw_idle)
             ),
             max_consecutive_auto_turns=max(
                 0, int(3 if raw_auto_limit is None else raw_auto_limit)

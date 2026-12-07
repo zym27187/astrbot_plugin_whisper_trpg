@@ -23,6 +23,17 @@
     ],
     "hint": "dual_llm=双引擎沉浸模式（主持人 KP/DM 与 Bot 主视角分离，戏味最足）；dm_only=单主持轻量模式（更省 Token）。"
   },
+  "pov_proactivity": {
+    "description": "Bot 主角推进积极度",
+    "type": "string",
+    "default": "bold",
+    "options": [
+      "bold",
+      "balanced",
+      "cautious"
+    ],
+    "hint": "bold=果断破局（推荐，主动推门/交互/切换场景，拒绝原地反复观望，推进节奏明快）；balanced=均衡推进（稳健与冒险并重，停滞时自动提速）；cautious=谨慎求生（偏向先调查与留退路，适合高危克苏鲁硬核团，但仍避免原地空转）。"
+  },
   "default_rule_system": {
     "description": "默认车卡与检定规则体系",
     "type": "string",
@@ -51,7 +62,7 @@
   "whisper_collect_seconds": {
     "description": "首条低语后的收集倒计时（秒）",
     "type": "int",
-    "default": 35,
+    "default": 90,
     "minimum": 5,
     "maximum": 300,
     "hint": "场景发出后等待第 1 条低语，收到首条低语后启动此倒计时，给其他群友留出补充或反对的时间。"
@@ -59,7 +70,7 @@
   "idle_auto_advance_seconds": {
     "description": "无人干预自动推进倒计时（秒）",
     "type": "int",
-    "default": 120,
+    "default": 180,
     "minimum": 0,
     "maximum": 1800,
     "hint": "新场景与主角预设行动发出后，若超过此时间仍无群友低语干预，则由主视角 LLM 自动从预设行动中选择推进；设为 0 表示关闭自动推进。"
@@ -226,7 +237,7 @@
   "bot_persona_hint": {
     "description": "Bot 主角备用底色提示",
     "type": "string",
-    "default": "你是一名被迫卷入未知冒险的吐槽役主角，脑海里总回响着一群吵闹但偶尔靠谱的神秘低语。",
+    "default": "你是一名身处未知冒险现场、行动力果断的吐槽役主角，脑海里总回响着一群吵闹但偶尔靠谱的神秘低语。",
     "hint": "当未启用或未读取到 AstrBot 人格时作为备用人设；关联人格后也会作为跑团互动基调叠加。"
   },
   "summary_interval_turns": {

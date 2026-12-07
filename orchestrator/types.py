@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ..core.models import BotPersonaProfile, RuleSystem
+from ..llm.backend import DEFAULT_POV_PROACTIVITY
 from ..render.image_gen import DEFAULT_IMAGE_STYLE_PRESET
 
 
@@ -42,14 +43,15 @@ class OrchestratorConfig:
     """编排器运行期配置。"""
 
     pov_mode: str = "dual_llm"
+    pov_proactivity: str = DEFAULT_POV_PROACTIVITY
     default_rule_system: RuleSystem = RuleSystem.DND5E_LITE
     default_target_umo: str = ""
     max_party_size: int = 5
     use_astrbot_persona: bool = True
     adapt_persona_to_scenario: bool = True
     enable_replay_mutator: bool = True
-    whisper_collect_seconds: int = 35
-    idle_auto_advance_seconds: int = 120
+    whisper_collect_seconds: int = 90
+    idle_auto_advance_seconds: int = 180
     max_consecutive_auto_turns: int = 3
     enable_workday_auto_advance: bool = True
     workday_auto_advance_time: str = "10:00"

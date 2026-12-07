@@ -1,6 +1,6 @@
 # astrbot_plugin_whisper_trpg（Whisper 实况跑团）
 
-> 当前版本：`v0.3.19`
+> 当前版本：`v0.3.20`
 
 一款以 **Bot 为第一视角主角（POV）**、**独立主持人 LLM（CoC 称 KP / D&D 称 DM / 通用称 GM）主持世界**、**指定群聊群友作为「脑内低语」集体指挥冒险** 的 AstrBot 跑团插件。
 
@@ -21,8 +21,8 @@
   - 每回合新场景出现后，由 **Bot 主视角（POV LLM）** 亲自给出即时心理吐槽与 **3 个预设行动选项**（`1 / 2 / 3`）。
   - 群友既可以通过 `/w 1~3` 挑选预设行动，也可以通过 `/w <自定义内容>` 随时自由干预（默认仅响应 `/w`、`/低语`、`/行动`，**`@Bot` 始终保留给 AstrBot 主聊天零冲突**）。
   - **双阶段倒计时 + 自动休眠熔断**：
-    - 若在 `idle_auto_advance_seconds`（默认 120 秒）内无人干预，主角将由 POV LLM 自行从预设行动中拍板推进，真正实现「实况连播」；
-    - 一旦有群友发声，立刻切入 `whisper_collect_seconds`（默认 35 秒）短收集窗口，让其他群友补充或唱反调；
+    - 若在 `idle_auto_advance_seconds`（默认 180 秒）内无人干预，主角将由 POV LLM 自行从预设行动中拍板推进，真正实现「实况连播」；
+    - 一旦有群友发声，立刻切入 `whisper_collect_seconds`（默认 90 秒）收集窗口，让其他群友补充或唱反调；
     - 内置 `max_consecutive_auto_turns`（默认 3 回合）熔断保护，达到上限后自动切入 **`PAUSED` 休眠存档**，防止半夜空转且不占坑日常聊天，随时发 `/w <指令>` 或 `/trpg 继续` 即刻唤醒续跑。
     - **工作日 10:00 定时单次推进**：若已绑定群聊存在进行中且处于暂停状态（`PAUSED`）的跑团，每个工作日（周一至周五）上午 `10:00`（默认 `Asia/Shanghai` 时区，可在配置调整）自动触发一次主角自主推进，推完后保持休眠暂停，随时发 `/w` 或 `/trpg 继续` 即可接力互动。
 - **群友车卡入队当随行队友 NPC（v0.2）**
@@ -101,8 +101,8 @@
 - `use_forward_message`：是否将所有跑团消息打包为需点开的多分段合并转发聊天记录（默认 `true`，防刷屏）。
 - `default_rule_system` / `default_target_umo`：默认规则体系（`dnd5e_lite` / `coc7_lite` / `freeform`）与可选默认绑定群聊标识。
 - `max_party_size` / `max_reroll_count` / `max_archived_characters`：单团全局总人数硬上限（默认 `5` 人）、随机车卡最大重投次数（默认 `3` 次，`0` 为禁止重投）及每群归档角色卡自动保留上限（默认 `30` 张）。
-- `whisper_collect_seconds` / `max_whispers_per_turn`：首条低语后的收集倒计时（默认 35 秒）与单回合最多收集低语条数（默认 12 条）。
-- `idle_auto_advance_seconds` / `max_consecutive_auto_turns`：无人干预时主视角 LLM 自动推进超时（默认 120 秒，`0` 关闭）与连续自动推进休眠熔断上限（默认 3 回合，`0` 不限制）。
+- `whisper_collect_seconds` / `max_whispers_per_turn`：首条低语后的收集倒计时（默认 90 秒）与单回合最多收集低语条数（默认 12 条）。
+- `idle_auto_advance_seconds` / `max_consecutive_auto_turns`：无人干预时主视角 LLM 自动推进超时（默认 180 秒，`0` 关闭）与连续自动推进休眠熔断上限（默认 3 回合，`0` 不限制）。
 - `enable_workday_auto_advance` / `workday_auto_advance_time` / `workday_auto_advance_timezone`：控制暂停中跑团的工作日定时单次推进（默认开启，每个工作日 `10:00`，时区 `Asia/Shanghai`）。
 - `whisper_capture_mode` / `suppress_default_chat`：低语触发方式（`strict_command` / `prefix_enabled` / `command_and_at`）及命中跑团低语时是否拦截默认聊天回复（默认 `true`）。
 - `summary_interval_turns` / `recent_turns_window`：滚动剧情摘要触发间隔（默认 5 回合）与近期原文记忆保留窗口（默认 6 回合）。
