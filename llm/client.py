@@ -7,6 +7,8 @@ from typing import Any
 
 from ..core.models import CharacterSheet
 from .backend import (
+    DEFAULT_POV_PROACTIVITY,
+    POV_PROACTIVITY_LEVELS,
     SCENARIO_MUTATOR_POOL,
     AstrBotLlmBackend,
     DmAdjudicationResult,
@@ -20,6 +22,8 @@ from .backend import (
     format_llm_error,
     is_safety_error,
     is_safety_refusal_text,
+    normalize_pov_proactivity,
+    pick_pov_mood_seed,
     pick_random_mutator,
     strip_thinking_blocks,
 )
@@ -33,10 +37,12 @@ except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时�
 
 __all__ = [
     "AstrBotLlmBackend",
+    "DEFAULT_POV_PROACTIVITY",
     "DmAdjudicationResult",
     "DmResolutionResult",
     "LlmBackend",
     "LlmSafetyBlockedError",
+    "POV_PROACTIVITY_LEVELS",
     "PovDecisionResult",
     "PovSceneProposal",
     "SCENARIO_MUTATOR_POOL",
@@ -46,6 +52,8 @@ __all__ = [
     "format_llm_error",
     "is_safety_error",
     "is_safety_refusal_text",
+    "normalize_pov_proactivity",
+    "pick_pov_mood_seed",
     "pick_random_mutator",
     "strip_thinking_blocks",
 ]
@@ -54,12 +62,23 @@ __all__ = [
 class TrpgLlmService(CreationLlmMixin, PlayLlmMixin):
     """封装车卡、第一视角主角决策、DM 裁定与战报生成的业务 LLM 服务。"""
 
-    def __init__(self, backend: LlmBackend, bot_persona_hint: str = "") -> None:
+    def __init__(
+        self,
+        backend: LlmBackend,
+        bot_persona_hint: str = "",
+        pov_proactivity: str = DEFAULT_POV_PROACTIVITY,
+    ) -> None:
         self._backend = backend
         self._bot_persona_hint = (
             bot_persona_hint.strip()
-            or "你是一名被迫卷入未知冒险的吐槽役主角，脑海里总回响着一群吵闹但偶尔靠谱的神秘低语。"
+            or "你是一名身处未知冒险现场、行动力果断的吐槽役主角，脑海里总回响着一群吵闹但偶尔靠谱的神秘低语。"
         )
+        self._pov_proactivity = normalize_pov_proactivity(pov_proactivity)
+
+    @property
+    def pov_proactivity(self) -> str:
+        """当前主角第一视角推进积极度（bold / balanced / cautious）。"""
+        return self._pov_proactivity
 
     async def _complete_text(
         self,

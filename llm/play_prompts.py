@@ -26,7 +26,7 @@ from ..core.rules import (
     gm_short_label,
 )
 from .backend import (
-    _POV_MOOD_SEEDS,
+    DEFAULT_POV_PROACTIVITY,
     DmAdjudicationResult,
     DmResolutionResult,
     PovDecisionResult,
@@ -36,6 +36,8 @@ from .backend import (
     _format_recent_turns_for_prompt,
     clean_fallback_text,
     format_llm_error,
+    normalize_pov_proactivity,
+    pick_pov_mood_seed,
 )
 
 try:
@@ -46,6 +48,160 @@ except ImportError:  # pragma: no cover - 单元测试脱离 AstrBot 运行时�
 
 class PlayLlmMixin:
     """POV 行动预设与整合、DM 裁决与战斗演绎、记忆摘要、战报与零剧透梗概能力。"""
+
+    def _get_pov_proactivity(self) -> str:
+        """读取当前主角推进积极度配置（bold / balanced / cautious）。"""
+        return normalize_pov_proactivity(
+            getattr(self, "_pov_proactivity", DEFAULT_POV_PROACTIVITY)
+        )
+
+    @staticmethod
+    def _is_pov_critical_hp(character: CharacterSheet, campaign: CampaignState) -> bool:
+        """判断主角是否处于濒死或极低血量危急态（此时允许优先自保而非强逼冒进）。"""
+        if campaign.world_state.protag_dying_turns > 0 or character.hp <= 0:
+            return True
+        return character.hp_max > 0 and (character.hp / character.hp_max) <= 0.30
+
+    @staticmethod
+    def _calc_pov_stall_turns(
+        campaign: CampaignState,
+        recent_turns: list[TurnRecord],
+    ) -> int:
+        """统计非战斗探索阶段的连续停滞回合数（兼顾时间未推进与连续无场景/线索/道具突破）。"""
+        ws = campaign.world_state
+        if campaign.turn_count <= 0 or (ws.combat and ws.combat.active):
+            return 0
+        no_progress_streak = 0
+        for turn in reversed(recent_turns):
+            patch = turn.state_patch
+            if patch is None:
+                no_progress_streak += 1
+                continue
+            has_progress = bool(
+                (patch.scene_location or "").strip()
+                or (patch.scene_title or "").strip()
+                or patch.add_clues
+                or patch.add_items
+                or patch.start_combat
+            )
+            if has_progress:
+                break
+            no_progress_streak += 1
+        return max(int(ws.turns_since_time_change or 0), no_progress_streak)
+
+    @staticmethod
+    def _build_pov_story_progress_block(
+        campaign: CampaignState,
+        *,
+        stall_turns: int,
+        in_combat: bool,
+        is_critical_hp: bool,
+        proactivity: str,
+    ) -> str:
+        """为主角构建精简全局进度上下文（前情提要、已掌握线索、重要人物与动态防停滞提醒）。"""
+        ws = campaign.world_state
+        sections: list[str] = []
+        summary = (campaign.story_summary or "").strip()
+        if summary:
+            sections.append(f"【前情提要】\n{summary[:360]}")
+        if ws.clues:
+            sections.append(f"【已掌握线索】{'；'.join(ws.clues[-8:])}")
+        if ws.npcs:
+            npc_brief = "；".join(
+                f"{name}({str(desc).strip()[:36]})"
+                for name, desc in list(ws.npcs.items())[:5]
+                if str(name).strip()
+            )
+            if npc_brief:
+                sections.append(f"【已接触的关键人物】{npc_brief}")
+        if not in_combat and not is_critical_hp:
+            if stall_turns >= 2:
+                sections.append(
+                    f"【节奏推进强提醒】你已在「{ws.scene_title}」连续 {stall_turns} 回合未取得实质突破！"
+                    "本回合严禁再做“继续观察/听动静/保持警戒/原地商量/检查装备”等零推进动作，"
+                    "必须立刻迈出能改写局势的关键一步（直接推门或移步新地点、正面质问或交涉、动手触碰关键机关物件，或按已有线索直奔目标）！"
+                )
+            elif proactivity == "bold" and stall_turns == 1:
+                sections.append(
+                    "【推进节奏提示】上一回合已做过试探，本回合请直接迈出实质一步"
+                    "（推门深入、动手交互、切换地点或当面交涉），避免继续原地观望。"
+                )
+        if not sections:
+            return ""
+        return "\n" + "\n".join(sections) + "\n"
+
+    @staticmethod
+    def _build_pov_proactivity_rules(
+        proactivity: str,
+        *,
+        mode: str,
+        in_combat: bool,
+        is_critical_hp: bool,
+        is_freeform: bool,
+    ) -> str:
+        """按推进积极度与局势状态生成主角行动风格规范。"""
+        if is_critical_hp:
+            return (
+                "【危急自保优先】你当前重伤垂危，请优先寻求急救、掩护撤离或绝境自救，不要无意义送命。\n"
+            )
+        if in_combat:
+            return (
+                "【战斗果断执行】当前处于实战交锋，请围绕集火破局、释放招牌技能、急救队友或战术脱身果断出手，避免犹豫观望。\n"
+            )
+        ability_phrase = (
+            "巧妙动用自己或队友的特质与随身装备破局"
+            if is_freeform
+            else "主动释放自己或队友的职业招牌主动技[含伤害/调查/辅助/控场]破局"
+        )
+        if mode == "proposal":
+            if proactivity == "cautious":
+                return (
+                    "【推进方案要求】3 个方案均需给出具体可执行的推进动作（一步到位，不拆成纯发呆）：\n"
+                    f"- 方案 1：偏稳健但有明确目标的定向调查、核查机关或留好退路后再交互；\n"
+                    f"- 方案 2：更果断的正面突破、直接推门深入、当面交涉或转赴新地点；\n"
+                    f"- 方案 3：{ability_phrase}。\n"
+                    "禁止生成“继续原地观察/原地等待/先再商量一下”这类零推进水回合方案。\n"
+                )
+            if proactivity == "balanced":
+                return (
+                    "【推进方案要求】3 个方案必须全部能实质推动局势，拒绝纯观望水回合：\n"
+                    "- 方案 1：带着明确目标直接交互关键物件、质询人物或切入核心区域；\n"
+                    "- 方案 2：大胆冒险、抢占先机、直接推门深入或果断转赴下一个关键地点；\n"
+                    f"- 方案 3：{ability_phrase}。\n"
+                    "每条方案尽量一步到位（如“推门入内直奔书桌翻查”，不要拆成“先凑近门缝听动静”）。\n"
+                )
+            return (
+                "【果断破局方案要求】3 个方案必须全部是能实质改写局势的强推进动作，严禁出现“继续观察四周/听动静/保持警戒/原地商量”类零推进选项：\n"
+                "- 方案 1：直推主线核心——直接动手触碰/翻查关键物件、推门入内或当面交涉施压；\n"
+                "- 方案 2：大胆破局冒险——主动触发悬念、强行闯关、试探底牌或立刻转赴下一个关键地点；\n"
+                f"- 方案 3：特长协同破局——{ability_phrase}。\n"
+                "每条方案必须一步到位，包含明确位移、交互或决策承诺。\n"
+            )
+        if mode == "autonomous":
+            if proactivity == "cautious":
+                return (
+                    "【稳健推进原则】你可以重视退路与风险排查，但每次出手都必须锁定具体线索、物件、人物或新出口向前推进一步，"
+                    "绝不把同一件事拆成多回合反复观望或原地打转。\n"
+                )
+            if proactivity == "balanced":
+                return (
+                    "【一步到位推进铁律】行动宣言必须一步到位包含实质位移、关键交互或明确决策（如直接推门入内查探或当面交涉），"
+                    "不要把一件事拆成“先靠近→再听听→再犹豫”多个回合；也不要机械总选第 1 个选项。\n"
+                )
+            return (
+                "【果断推进与反微步铁律】你是行动派主角！行动宣言必须一步到位做出能实质改变局势的承诺动作"
+                "（直接推门深入、动手翻查/启动关键物件、当面质问或交涉、迈步转赴新地点或动用特长破局），"
+                "严禁把一件事拆成“先观察→再听动静→再商量”原地磨蹭；不要机械总选第 1 个选项，优先选最能推进主线或最具戏剧张力的方案！\n"
+            )
+        # mode == "synthesize"
+        if proactivity == "cautious":
+            return (
+                "7. 【执行落地】在兼顾稳妥配合的同时，把大家的决定落成明确、可推进局势的行动宣言，避免空泛观望。\n"
+            )
+        return (
+            "7. 【果断执行与反微步】在尊重队友意志与综合决策的前提下，把最终行动落成一步到位、能实质推进局势的清晰行动宣言，"
+            "切勿把大家已拍板的进取动作擅自退缩成“先原地观望一下”。\n"
+        )
 
     async def propose_pov_actions(
         self,
@@ -58,34 +214,40 @@ class PlayLlmMixin:
         companions: list[CharacterSheet] | None = None,
     ) -> PovSceneProposal:
         """由 Bot 第一视角 LLM 面对当前场景生成即时心理反应与 3 个预设行动选项。"""
+        proactivity = self._get_pov_proactivity()
+        in_combat = bool(campaign.world_state.combat and campaign.world_state.combat.active)
+        is_critical_hp = self._is_pov_critical_hp(character, campaign)
+        stall_turns = self._calc_pov_stall_turns(campaign, recent_turns)
         party_note = (
             "如果有随行队友在场，你的预设方案可以巧妙安排队友发挥特长配合（例如让擅长潜行/撬锁/治疗的队友出手或掩护）。\n"
             if companions
             else ""
         )
         is_freeform = campaign.rule_system == RuleSystem.FREEFORM
-        options_style_hint = (
-            "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 巧妙结合自己或队友的特质与随身装备破局）。\n"
-            if is_freeform
-            else "3 个方案建议覆盖不同倾向（例如：稳健调查 / 大胆冒险 / 主动释放自己或队友的职业招牌主动技[含伤害与辅助/治疗/增益/控场]）。\n"
+        proactivity_rules = self._build_pov_proactivity_rules(
+            proactivity,
+            mode="proposal",
+            in_combat=in_combat,
+            is_critical_hp=is_critical_hp,
+            is_freeform=is_freeform,
         )
         gm_short = gm_short_label(campaign.rule_system)
         system_prompt = (
             f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
             f"{gm_short} 刚刚向你描述了最新局势，请你站在自己角色卡的性格、专长、随身物品和当前理智/体力状态下，"
-            "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行的【预设行动方案】作为下一步备选。\n"
+            "先给出一句简短的第一人称感官/心理吐槽，再构思 3 个风格各异、清晰可执行、能实质推进剧情的【预设行动方案】作为下一步备选。\n"
             f"{party_note}"
-            f"{options_style_hint}"
+            f"{proactivity_rules}"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
             '  "reaction": "30~80字第一人称“我”面对当前场景的即时反应或内心吐槽",\n'
-            '  "proposed_actions": ["预设行动1（简短具体）", "预设行动2（简短具体）", "预设行动3（简短具体）"]\n'
+            '  "proposed_actions": ["预设行动1（简短具体、一步到位）", "预设行动2（简短具体、一步到位）", "预设行动3（简短具体、一步到位）"]\n'
             "}"
         )
-        mood_seed = pick_random(_POV_MOOD_SEEDS)
+        mood_seed = pick_pov_mood_seed(proactivity)
         combat_note = ""
-        if campaign.world_state.combat and campaign.world_state.combat.active:
+        if in_combat and campaign.world_state.combat is not None:
             combat_note = f"\n【当前战斗态势（请围绕攻防、集火、急救、防御或撤退拟定战术选项）】\n{format_combat_panel(campaign.world_state.combat)}\n"
         dying_note = ""
         if campaign.world_state.protag_dying_turns > 0 or character.hp <= 0:
@@ -93,14 +255,34 @@ class PlayLlmMixin:
                 f"\n【紧急濒死警报】你已重伤倒地，仅剩 {max(1, campaign.world_state.protag_dying_turns)} 回合抢救窗口！"
                 "请优先构思呼救让队友急救/灌药、掩护撤离或绝境自救方案。\n"
             )
+        progress_block = self._build_pov_story_progress_block(
+            campaign,
+            stall_turns=stall_turns,
+            in_combat=in_combat,
+            is_critical_hp=is_critical_hp,
+            proactivity=proactivity,
+        )
+        dm_hints = [
+            str(x).strip()
+            for x in campaign.world_state.suggested_actions
+            if str(x).strip()
+        ][:3]
+        dm_hints_block = (
+            "\n【当下局势里浮现的直接突破口（请用你的第一视角口吻改写、细化或升级，紧扣核心线索切勿原地打转）】\n"
+            + "\n".join(f"- {hint}" for hint in dm_hints)
+            + "\n"
+            if dm_hints
+            else ""
+        )
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character, include_appearance=False)}\n"
             f"【你的精神与生理状态】{character.mental_state_hint}\n"
             f"【本回合临场心境倾向（仅作细微灵感参考，不要违背核心人格）】{mood_seed}\n"
-            f"{combat_note}{dying_note}\n"
+            f"{combat_note}{dying_note}{progress_block}\n"
             f"【身旁的随行队友】\n{_format_companions_snapshot(companions, include_appearance=False)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
-            f"{scene_narration}\n\n"
+            f"{scene_narration}\n"
+            f"{dm_hints_block}\n"
             f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:], campaign.rule_system)}"
         )
         parsed, _ = await self._complete_json(
@@ -120,13 +302,13 @@ class PlayLlmMixin:
             if actions:
                 return PovSceneProposal(reaction=reaction, proposed_actions=actions)
 
-        fallback_actions = list(campaign.world_state.suggested_actions)[:3] or [
-            "谨慎观察周围环境与潜在线索",
-            "检查随身装备并试探性地向前推进",
-            "先寻找掩体聆听四周动静",
+        fallback_actions = dm_hints or [
+            "直奔眼下最反常的核心物件或线索动手查探",
+            "推门深入或立刻转赴下一个关键区域探索",
+            "结合自身专长与队友配合，正面接触关键目标",
         ]
         return PovSceneProposal(
-            reaction="眼前局势瞬息万变，我先迅速盘算了几个备选办法……",
+            reaction="眼下机会稍纵即逝，我迅速敲定了几个立刻就能动手的破局法子……",
             proposed_actions=fallback_actions,
         )
 
@@ -140,27 +322,61 @@ class PlayLlmMixin:
         companions: list[CharacterSheet] | None = None,
     ) -> PovDecisionResult:
         """无人干预超时后，由 Bot 第一视角 LLM 从当前预设行动中自行择一推进。"""
-        options = campaign.world_state.suggested_actions
+        proactivity = self._get_pov_proactivity()
+        in_combat = bool(campaign.world_state.combat and campaign.world_state.combat.active)
+        is_critical_hp = self._is_pov_critical_hp(character, campaign)
+        stall_turns = self._calc_pov_stall_turns(campaign, recent_turns)
+        options = [str(x).strip() for x in campaign.world_state.suggested_actions if str(x).strip()]
         options_text = (
             "\n".join(f"{idx + 1}. {opt}" for idx, opt in enumerate(options))
-            or "（暂无预设选项，请自行决定一个合理行动）"
+            or "（暂无预设选项，请自行决定一个能实质推进局势的行动）"
         )
         gm_short = gm_short_label(campaign.rule_system)
+        proactivity_rules = self._build_pov_proactivity_rules(
+            proactivity,
+            mode="autonomous",
+            in_combat=in_combat,
+            is_critical_hp=is_critical_hp,
+            is_freeform=campaign.rule_system == RuleSystem.FREEFORM,
+        )
         system_prompt = (
             f"{self._build_pov_persona_prefix(character, include_whisper_hint=False)}\n\n"
             "你现在是一场实况跑团的【第一视角主角本人】。\n"
             "请结合你的角色卡性格、身旁随行队友的能力、当前理智/体力状态和眼前危局，"
-            "**自主从你刚才列出的预设行动中选择最符合你当下判断的一项**（也可以顺手招呼身旁队友配合），果断行动推进剧情！\n"
+            "**自主从你刚才列出的预设行动中选择最符合你当下判断、且最能推动局势的一项**（也可以顺手招呼身旁队友配合，或在必要时直接升级为更干脆的一步到位动作），果断行动推进剧情！\n"
+            f"{proactivity_rules}"
             "注意：内心独白请完全聚焦眼前的场景细节、危机判断与角色自身想法，保持沉浸入戏。\n"
             "严格只输出一个 JSON 对象：\n"
             "- monologue: 50~120字的第一人称“我”内心独白（贴合角色性格，围绕眼前局势说明为什么做出这个决定）\n"
-            f"- action: 1~2句清晰、可执行的具体行动宣言（可含与随行队友的协同分工，将交给 {gm_short} 进行规则裁决与检定）"
+            f"- action: 1~2句清晰、可执行、一步到位的具体行动宣言（可含与随行队友的协同分工，将交给 {gm_short} 进行规则裁决与检定）"
         )
-        mood_seed = pick_random(_POV_MOOD_SEEDS)
+        mood_seed = pick_pov_mood_seed(proactivity)
+        progress_block = self._build_pov_story_progress_block(
+            campaign,
+            stall_turns=stall_turns,
+            in_combat=in_combat,
+            is_critical_hp=is_critical_hp,
+            proactivity=proactivity,
+        )
+        impulse_line = ""
+        if len(options) >= 2 and not in_combat and not is_critical_hp and proactivity != "cautious":
+            # 用真随机抽取临场直觉倾向，打破大模型自主决策时总偏向选项 1 的首位偏置
+            if proactivity == "bold":
+                weight_pool = [str(i) for i in range(len(options))] + [
+                    str(i) for i in range(1, len(options))
+                ]
+            else:
+                weight_pool = [str(i) for i in range(len(options))]
+            pref_idx = int(pick_random(weight_pool))
+            impulse_line = (
+                f"【本回合临场直觉参考（打破惯性用，请结合性格自主拍板）】"
+                f"你直觉上很想直接执行第 {pref_idx + 1} 项「{options[pref_idx]}」来撕开突破口。\n"
+            )
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character, include_appearance=False)}\n"
             f"【你当前的精神与生理状态】{character.mental_state_hint}\n"
-            f"【本回合临场心境倾向】{mood_seed}\n\n"
+            f"【本回合临场心境倾向】{mood_seed}\n"
+            f"{impulse_line}{progress_block}\n"
             f"【身旁的随行队友】\n{_format_companions_snapshot(companions, include_appearance=False)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{campaign.world_state.current_narration}\n\n"
@@ -178,10 +394,17 @@ class PlayLlmMixin:
             action = str(parsed.get("action", "")).strip() or monologue
             return PovDecisionResult(monologue=monologue, action=action)
 
-        picked = options[0] if options else "深吸一口气，顺着眼前的线索谨慎向前探索"
+        if options:
+            picked = (
+                pick_random(options)
+                if proactivity == "bold" and len(options) >= 2 and not is_critical_hp
+                else options[0]
+            )
+        else:
+            picked = "深吸一口气，直奔眼下最关键的线索或门后区域果断推进"
         return PovDecisionResult(
             monologue=clean_fallback_text(
-                raw, "眼下容不得多想，我决定先按最稳妥的念头动手！", max_len=140
+                raw, "光在这干等解决不了问题，我决定立刻动手向前推进！", max_len=140
             ),
             action=picked,
         )
@@ -197,6 +420,10 @@ class PlayLlmMixin:
         companions: list[CharacterSheet] | None = None,
     ) -> PovDecisionResult:
         """Bot 第一视角整合脑内低语与在队群友队友的亲自行动，产出内心独白与小队最终行动宣言。"""
+        proactivity = self._get_pov_proactivity()
+        in_combat = bool(campaign.world_state.combat and campaign.world_state.combat.active)
+        is_critical_hp = self._is_pov_critical_hp(character, campaign)
+        stall_turns = self._calc_pov_stall_turns(campaign, recent_turns)
         companion_inputs = [w for w in whispers if w.is_companion]
         whisper_inputs = [w for w in whispers if not w.is_companion]
         has_whispers = bool(whisper_inputs)
@@ -213,6 +440,13 @@ class PlayLlmMixin:
             if is_freeform
             else "4. 【能力边界防出戏】主角与队友只能施放各自角色卡 abilities 中已解锁的职业技能、随身背包里真实拥有的装备道具，或已知线索中习得的模组法术；若脑内低语起哄要求释放你根本不会的超模技能/跨职业神技，请在内心独白中吐槽自己不会，并改用现有技能、装备或普通动作应对；\n"
         )
+        synth_proactivity_line = self._build_pov_proactivity_rules(
+            proactivity,
+            mode="synthesize",
+            in_combat=in_combat,
+            is_critical_hp=is_critical_hp,
+            is_freeform=is_freeform,
+        )
         gm_short = gm_short_label(campaign.rule_system)
         if has_whispers:
             whisper_lines = "\n".join(f"- [{w.user_name}]: {w.content}" for w in whisper_inputs)
@@ -221,14 +455,15 @@ class PlayLlmMixin:
                 "你现在是一场跑团里的【第一视角主角本人】。你身边可能有随行群友队友，同时脑海里还回响着未入队群友的“脑内低语”。\n"
                 "请结合你的角色卡性格、身旁队友的亲自行动/台词、当前理智/体力状态、所处危局，整合出本回合的明确行动：\n"
                 "1. 【队友本人意志不可覆盖】对【本回合在队队友的亲自行动/发言】，必须严格尊重并保留其本人声明的动作与态度，绝不可被其他群友的脑内低语篡改或覆盖；\n"
-                "2. 【托管队友自主防迫害】对本回合未亲自发声的随行队友（AI 托管），你可以基于团队配合提出合理分工请求，但严禁强行指派他们去明显送死、无意义趟雷或违背其性格的行为；若脑内低语起哄迫害挂机队友，请吐槽否决或改为稳妥配合；\n"
+                "2. 【托管队友自主防迫害】对本回合未亲自发声的随行队友（AI 托管），你可以基于团队配合提出合理分工请求，但严禁强行指派他们去明显送死、无意义趟雷或违背其性格的行为；若脑内低语起哄迫害挂机队友，请吐槽否决或改为合理配合；\n"
                 "3. 对【脑内低语】，按多数倾向、可行性与你当前精神状态综合拍板；\n"
                 f"{ability_boundary_line}"
-                "5. 【异常杂音过滤（防出戏）】若个别脑内低语包含明显越界、敏感、恶意捣乱或违背公序良俗的挑唆，请直接在人设内将其当作“刺耳失真的脑内杂音/短暂耳鸣”吐槽略过或无视，严禁复述违规词句，转而采纳其他正常低语或自行稳妥推进剧情；\n"
-                "6. 如果群友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
+                "5. 【异常杂音过滤（防出戏）】若个别脑内低语包含明显越界、敏感、恶意捣乱或违背公序良俗的挑唆，请直接在人设内将其当作“刺耳失真的脑内杂音/短暂耳鸣”吐槽略过或无视，严禁复述违规词句，转而采纳其他正常低语或自行果断推进剧情；\n"
+                "6. 如果群友发的是预设选项编号 1/2/3，请对应到当前预设行动；\n"
+                f"{synth_proactivity_line}"
                 "严格只输出一个 JSON 对象：\n"
                 "- monologue: 60~140字的第一人称“我”内心独白与对队友/脑内低语的互动吐槽\n"
-                f"- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 {gm_short} 进行规则裁决与检定）"
+                f"- action: 1~2句清晰、可执行、一步到位的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 {gm_short} 进行规则裁决与检定）"
             )
             whisper_section = f"\n\n【本回合脑内响起的群友低语】\n{whisper_lines}"
         else:
@@ -245,10 +480,11 @@ class PlayLlmMixin:
                 "2. 【托管队友自主防迫害】对本回合未亲自发声的其他随行队友（AI 托管），你可以基于团队配合提出合理分工请求，但严禁强行指派他们去明显送死、无意义趟雷或违背其性格的行为；\n"
                 f"{comp_ability_boundary}"
                 "5. 【异常内容合规过滤】若个别发言包含明显越界、敏感或违背公序良俗的挑唆，请在人设内淡化略过，严禁复述违规词句；\n"
-                "6. 如果队友发的是预设选项编号 1/2/3，请对应到当前预设行动。\n"
+                "6. 如果队友发的是预设选项编号 1/2/3，请对应到当前预设行动；\n"
+                f"{synth_proactivity_line}"
                 "严格只输出一个 JSON 对象：\n"
                 "- monologue: 60~140字的第一人称“我”内心独白与对队友行动的临场回应\n"
-                f"- action: 1~2句清晰、可执行的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 {gm_short} 进行规则裁决与检定）"
+                f"- action: 1~2句清晰、可执行、一步到位的小队/主角最终行动宣言（明确谁主执行、谁协助掩护，将交给 {gm_short} 进行规则裁决与检定）"
             )
             whisper_section = ""
         options_text = (
@@ -257,14 +493,22 @@ class PlayLlmMixin:
             )
             or "（无预设选项）"
         )
+        progress_block = self._build_pov_story_progress_block(
+            campaign,
+            stall_turns=stall_turns,
+            in_combat=in_combat,
+            is_critical_hp=is_critical_hp,
+            proactivity=proactivity,
+        )
         user_prompt = (
             f"【你的角色卡】\n{_format_character_snapshot(character, include_appearance=False)}\n"
-            f"【你当前的精神与生理状态】{character.mental_state_hint}\n\n"
+            f"【你当前的精神与生理状态】{character.mental_state_hint}\n"
+            f"{progress_block}\n"
             f"【身旁的随行队友】\n{_format_companions_snapshot(companions, include_appearance=False)}\n\n"
             f"【当前场景】{campaign.world_state.scene_title}（{campaign.world_state.scene_location} · {campaign.world_state.time_label}）\n"
             f"{campaign.world_state.current_narration}\n\n"
             f"【参考预设行动】\n{options_text}\n\n"
-            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:])}\n\n"
+            f"【近期记忆】\n{_format_recent_turns_for_prompt(recent_turns[-3:], campaign.rule_system)}\n\n"
             f"【本回合在队队友的亲自行动/发言】\n{comp_lines}"
             f"{whisper_section}"
         )

@@ -2630,6 +2630,222 @@ async def test_workday_scheduler_background_trigger_and_error_keeps_paused(tmp_p
         assert orch._workday_schedule_task is None
 
 
+@pytest.mark.asyncio
+async def test_pov_proactivity_progress_context_and_anti_stall() -> None:
+    """验证主角推进积极度配置、前情/线索上下文注入、DM突破口透传与停滞强纠偏机制。"""
+    from astrbot_plugin_whisper_trpg.core.models import (
+        CampaignState,
+        CharacterSheet,
+        StatePatch,
+        TurnRecord,
+        WhisperMessage,
+        WorldState,
+    )
+    from astrbot_plugin_whisper_trpg.llm import (
+        DEFAULT_POV_PROACTIVITY,
+        normalize_pov_proactivity,
+        pick_pov_mood_seed,
+    )
+    from astrbot_plugin_whisper_trpg.llm.backend import (
+        _POV_MOOD_SEEDS_BALANCED,
+        _POV_MOOD_SEEDS_BOLD,
+        _POV_MOOD_SEEDS_CAUTIOUS,
+    )
+
+    assert normalize_pov_proactivity("BOLD") == "bold"
+    assert normalize_pov_proactivity("balanced") == "balanced"
+    assert normalize_pov_proactivity("cautious") == "cautious"
+    assert normalize_pov_proactivity("unknown_mode") == DEFAULT_POV_PROACTIVITY
+    assert pick_pov_mood_seed("bold") in _POV_MOOD_SEEDS_BOLD
+    assert pick_pov_mood_seed("balanced") in _POV_MOOD_SEEDS_BALANCED
+    assert pick_pov_mood_seed("cautious") in _POV_MOOD_SEEDS_CAUTIOUS
+
+    backend = FakeLlmBackend(
+        responses=[
+            json.dumps(
+                {
+                    "reaction": "别再在门外耗着了，我直接拧开把手推门！",
+                    "proposed_actions": [
+                        "推开礼拜堂大门直奔祭坛检查裂纹",
+                        "绕去钟楼铁梯抢占高处视野",
+                        "当面质问守门神父钥匙下落",
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "monologue": "线索已经指向祭坛了，再犹豫就错过时机，直接推门进去！",
+                    "action": "推开礼拜堂正门并径直走向祭坛查看符文裂纹",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "monologue": "先留好撤退走廊，再顺着门锁痕迹撬开侧门查探。",
+                    "action": "检查门框暗销后直接撬开侧门进入储藏室",
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "reaction": "伤太重了，得先稳住伤势活下来！",
+                    "proposed_actions": ["呼救队友急救", "掩护后撤包扎", "喝下疗伤药水"],
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "monologue": "队友已经准备掩护，我也别磨蹭了，一步到位冲进去查个明白。",
+                    "action": "在伊尔薇架箭掩护下直接推开密室石门并直奔书桌搜查账本",
+                },
+                ensure_ascii=False,
+            ),
+        ]
+    )
+    bold_service = TrpgLlmService(backend, pov_proactivity="bold")
+    cautious_service = TrpgLlmService(backend, pov_proactivity="cautious")
+    assert bold_service.pov_proactivity == "bold"
+    assert cautious_service.pov_proactivity == "cautious"
+
+    character = CharacterSheet(
+        group_umo="g_proact",
+        name="阿澈",
+        occupation="秘境游侠",
+        rule_system=RuleSystem.DND5E_LITE,
+        hp=24,
+        hp_max=24,
+        persona_name="阿澈",
+        persona_prompt="行动利落，不喜欢拖泥带水。",
+    )
+    stalled_turns = [
+        TurnRecord(
+            campaign_id=1,
+            turn_no=1,
+            bot_decision="在门口仔细聆听内部动静",
+            dm_narration="门内隐约传来低沉回响。",
+            state_patch=StatePatch(),
+        ),
+        TurnRecord(
+            campaign_id=1,
+            turn_no=2,
+            bot_decision="继续在廊柱后观察大门锁孔",
+            dm_narration="锁孔生锈但并未上栓。",
+            state_patch=StatePatch(),
+        ),
+    ]
+    campaign = CampaignState(
+        group_umo="g_proact",
+        title="钟楼迷雾",
+        rule_system=RuleSystem.DND5E_LITE,
+        turn_count=2,
+        story_summary="小队奉命追查失踪的星象仪，线索指向午夜钟楼礼拜堂。",
+        world_state=WorldState(
+            scene_title="礼拜堂外廊",
+            scene_location="旧钟楼一层",
+            time_label="午夜前十分钟",
+            turns_since_time_change=2,
+            current_narration="礼拜堂木门虚掩，缝隙透出冷蓝微光，祭坛方向传来金属摩擦声。",
+            clues=["星象仪被藏在礼拜堂祭坛暗格", "守门神父隐瞒了地窖钥匙"],
+            npcs={"守门神父": "神色慌张，一直挡在侧门附近"},
+            suggested_actions=[
+                "直接推开虚掩木门直奔祭坛",
+                "当面逼问守门神父交出地窖钥匙",
+                "顺着侧翼木梯直上钟楼二层",
+            ],
+        ),
+    )
+
+    # 1. bold 模式 propose_pov_actions：透传前情、线索、人物、DM突破口与连续停滞强提醒
+    await bold_service.propose_pov_actions(
+        umo="g_proact",
+        character=character,
+        campaign=campaign,
+        scene_narration=campaign.world_state.current_narration,
+        recent_turns=stalled_turns,
+    )
+    prop_call = backend.calls[0]
+    assert "【果断破局方案要求】" in prop_call["system_prompt"]
+    assert "【前情提要】" in prop_call["user_prompt"]
+    assert "星象仪被藏在礼拜堂祭坛暗格" in prop_call["user_prompt"]
+    assert "守门神父" in prop_call["user_prompt"]
+    assert "【当下局势里浮现的直接突破口" in prop_call["user_prompt"]
+    assert "直接推开虚掩木门直奔祭坛" in prop_call["user_prompt"]
+    assert "【节奏推进强提醒】" in prop_call["user_prompt"]
+    assert "低语" not in prop_call["system_prompt"]
+    assert "群友" not in prop_call["system_prompt"]
+
+    # 2. bold 模式 choose_autonomous_pov_action：反微步铁律 + 打破首位偏置直觉参考 + 零元信息泄露
+    await bold_service.choose_autonomous_pov_action(
+        umo="g_proact",
+        character=character,
+        campaign=campaign,
+        recent_turns=stalled_turns,
+    )
+    auto_bold_call = backend.calls[1]
+    auto_bold_all = auto_bold_call["system_prompt"] + "\n" + auto_bold_call["user_prompt"]
+    assert "【果断推进与反微步铁律】" in auto_bold_call["system_prompt"]
+    assert "【本回合临场直觉参考" in auto_bold_call["user_prompt"]
+    assert "【节奏推进强提醒】" in auto_bold_call["user_prompt"]
+    for forbidden in ("低语", "寂静", "没人", "无人干预"):
+        assert forbidden not in auto_bold_all
+
+    # 3. cautious 模式 choose_autonomous_pov_action：切换为稳健推进原则且不注入激进直觉参考
+    await cautious_service.choose_autonomous_pov_action(
+        umo="g_proact",
+        character=character,
+        campaign=campaign,
+        recent_turns=stalled_turns,
+    )
+    auto_cautious_call = backend.calls[2]
+    assert "【稳健推进原则】" in auto_cautious_call["system_prompt"]
+    assert "【本回合临场直觉参考" not in auto_cautious_call["user_prompt"]
+
+    # 4. 极低血量危急态：切换为危急自保优先，不强逼停滞冒进
+    low_hp_char = CharacterSheet(
+        group_umo="g_proact",
+        name="阿澈",
+        occupation="秘境游侠",
+        rule_system=RuleSystem.DND5E_LITE,
+        hp=4,
+        hp_max=24,
+    )
+    await bold_service.propose_pov_actions(
+        umo="g_proact",
+        character=low_hp_char,
+        campaign=campaign,
+        scene_narration=campaign.world_state.current_narration,
+        recent_turns=stalled_turns,
+    )
+    critical_call = backend.calls[3]
+    assert "【危急自保优先】" in critical_call["system_prompt"]
+    assert "【节奏推进强提醒】" not in critical_call["user_prompt"]
+
+    # 5. synthesize_bot_pov_action：同样注入前情、线索、停滞提醒与果断执行指令
+    await bold_service.synthesize_bot_pov_action(
+        umo="g_proact",
+        character=character,
+        campaign=campaign,
+        whispers=[
+            WhisperMessage(
+                user_id="u2",
+                user_name="玩家A",
+                content="我架箭掩护你，直接推门进去！",
+                is_companion=True,
+                character_name="伊尔薇",
+            )
+        ],
+        recent_turns=stalled_turns,
+    )
+    synth_call = backend.calls[4]
+    synth_all = synth_call["system_prompt"] + "\n" + synth_call["user_prompt"]
+    assert "【果断执行与反微步】" in synth_call["system_prompt"]
+    assert "【前情提要】" in synth_call["user_prompt"]
+    assert "【节奏推进强提醒】" in synth_call["user_prompt"]
+    assert "低语" not in synth_all
+
+
+
 
 
 

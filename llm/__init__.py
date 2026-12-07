@@ -1,6 +1,8 @@
 """LLM 后端适配与分领域 Prompt 服务。"""
 
 from .backend import (
+    DEFAULT_POV_PROACTIVITY,
+    POV_PROACTIVITY_LEVELS,
     SCENARIO_MUTATOR_POOL,
     AstrBotLlmBackend,
     DmAdjudicationResult,
@@ -14,6 +16,8 @@ from .backend import (
     format_llm_error,
     is_safety_error,
     is_safety_refusal_text,
+    normalize_pov_proactivity,
+    pick_pov_mood_seed,
     pick_random_mutator,
     strip_thinking_blocks,
 )
@@ -21,10 +25,12 @@ from .client import TrpgLlmService
 
 __all__ = [
     "AstrBotLlmBackend",
+    "DEFAULT_POV_PROACTIVITY",
     "DmAdjudicationResult",
     "DmResolutionResult",
     "LlmBackend",
     "LlmSafetyBlockedError",
+    "POV_PROACTIVITY_LEVELS",
     "PovDecisionResult",
     "PovSceneProposal",
     "SCENARIO_MUTATOR_POOL",
@@ -34,6 +40,8 @@ __all__ = [
     "format_llm_error",
     "is_safety_error",
     "is_safety_refusal_text",
+    "normalize_pov_proactivity",
+    "pick_pov_mood_seed",
     "pick_random_mutator",
     "strip_thinking_blocks",
 ]

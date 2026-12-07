@@ -1,6 +1,6 @@
 # astrbot_plugin_whisper_trpg（Whisper 实况跑团）
 
-> 当前版本：`v0.3.20`
+> 当前版本：`v0.3.21`
 
 一款以 **Bot 为第一视角主角（POV）**、**独立主持人 LLM（CoC 称 KP / D&D 称 DM / 通用称 GM）主持世界**、**指定群聊群友作为「脑内低语」集体指挥冒险** 的 AstrBot 跑团插件。
 
@@ -94,6 +94,7 @@
 - `adapt_persona_to_scenario`：开团时是否保留核心人格与天生体貌，并按本局职业特征与模组世界观重新设计主角的专属职业服饰与入场背景。
 - `dm_provider_id` / `pov_provider_id` / `llm_timeout_seconds`：分别下拉选择主持人（KP/DM）与 Bot 主角使用的 LLM Provider（留空则复用当前默认模型）及单次 LLM 调用超时（默认 180 秒）。
 - `pov_mode`：`dual_llm`（默认双引擎沉浸）或 `dm_only`（单主持省 Token）。
+- `pov_proactivity`：Bot 主角推进积极度，支持 `bold`（默认，果断破局、拒绝原地反复观望）、`balanced`（均衡推进，停滞自动提速）与 `cautious`（谨慎求生，适合高危克苏鲁团但仍避免原地空转）。
 - `enable_replay_mutator`：多周目自动启用逻辑自洽扭曲词缀（默认 `true`，仅在当前周目持久化生效）。
 - `enable_gpt_image` / `image_provider_ids` / `image_request_timeout_seconds`：启用 GPT 异步生图、下拉选择 AstrBot 生图 Provider（支持顺序回退）及单次生图超时（默认 120 秒）。
 - `image_style_preset` / `image_style_custom_prompt` / `image_style_reference_path`：立绘与场景 CG 统一画风预设（默认 `granblue_painterly` 并自动启用内置碧蓝幻想画风锚点图，可选 `classic_ln` / `cel_anime` / `dark_gothic` / `custom`，填 `off` 可关闭内置锚点图或指定自定义锚点图路径）。

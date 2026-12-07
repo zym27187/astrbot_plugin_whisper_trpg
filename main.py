@@ -15,7 +15,13 @@ from .core.models import RuleSystem
 from .core.rules import parse_rule_system
 from .core.scenarios import ScenarioRepository
 from .core.storage import TrpgStorage
-from .llm import AstrBotLlmBackend, TrpgLlmService, format_llm_error
+from .llm import (
+    DEFAULT_POV_PROACTIVITY,
+    AstrBotLlmBackend,
+    TrpgLlmService,
+    format_llm_error,
+    normalize_pov_proactivity,
+)
 from .orchestrator import (
     ForwardSegment,
     OrchestratorConfig,
@@ -43,7 +49,7 @@ from .render.image_gen import (
     "astrbot_plugin_whisper_trpg",
     "zym27187",
     "以 Bot 为第一视角主角、独立主持人 LLM（CoC 称 KP / D&D 称 DM）主持、群友既可脑内低语又可车卡入队当队友 NPC 的沉浸式 TRPG 跑团插件",
-    "0.3.20",
+    "0.3.21",
     "https://github.com/zym27187/astrbot_plugin_whisper_trpg",
 )
 class WhisperTrpgPlugin(Star):
@@ -80,9 +86,13 @@ class WhisperTrpgPlugin(Star):
             pov_provider_id=str(config.get("pov_provider_id", "") or ""),
             timeout_seconds=int(config.get("llm_timeout_seconds", 180) or 180),
         )
+        pov_proactivity = normalize_pov_proactivity(
+            str(config.get("pov_proactivity", DEFAULT_POV_PROACTIVITY) or DEFAULT_POV_PROACTIVITY)
+        )
         llm_service = TrpgLlmService(
             backend=backend,
             bot_persona_hint=str(config.get("bot_persona_hint", "") or ""),
+            pov_proactivity=pov_proactivity,
         )
         raw_idle = config.get("idle_auto_advance_seconds", 180)
         raw_auto_limit = config.get("max_consecutive_auto_turns", 3)
@@ -90,6 +100,7 @@ class WhisperTrpgPlugin(Star):
         raw_reroll = config.get("max_reroll_count", 3)
         orch_cfg = OrchestratorConfig(
             pov_mode=str(config.get("pov_mode", "dual_llm") or "dual_llm"),
+            pov_proactivity=pov_proactivity,
             default_rule_system=parse_rule_system(
                 str(config.get("default_rule_system", RuleSystem.DND5E_LITE.value)),
                 default=RuleSystem.DND5E_LITE,

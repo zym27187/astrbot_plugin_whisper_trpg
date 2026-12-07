@@ -582,13 +582,57 @@ SCENARIO_MUTATOR_POOL: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
-_POV_MOOD_SEEDS: tuple[str, ...] = (
-    "此刻格外警觉，习惯先审视环境里的异常细节",
-    "此刻好奇心占了上风，隐约想试探最反常的那个线索",
-    "此刻有点想耍帅/亲自动手证明实力，不甘心只躲在后面",
-    "此刻偏向稳扎稳打，更看重退路、补给与队友掩护",
-    "此刻直觉敏锐且略带吐槽欲，对表面看起来太顺利的东西充满怀疑",
+POV_PROACTIVITY_LEVELS: tuple[str, ...] = ("bold", "balanced", "cautious")
+DEFAULT_POV_PROACTIVITY: str = "bold"
+
+
+def normalize_pov_proactivity(raw: str | None) -> str:
+    """规范化主角推进积极度配置（bold / balanced / cautious），非法值回退默认值。"""
+    cleaned = str(raw or "").strip().lower()
+    if cleaned in POV_PROACTIVITY_LEVELS:
+        return cleaned
+    return DEFAULT_POV_PROACTIVITY
+
+
+_POV_MOOD_SEEDS_BOLD: tuple[str, ...] = (
+    "此刻按捺不住好奇，想直接上前触碰或揭开眼前最反常的谜团",
+    "此刻干劲十足，讨厌在原地干耗，决定先踏出关键一步抢占先机",
+    "此刻直觉催促尽快动手，趁局势还没恶化前把核心线索或突破口撬开",
+    "此刻很想亲自动手证明实力，敢于在队友掩护下正面推进或直接交涉施压",
+    "此刻懒得再原地绕弯子，打算直奔核心目标、推门入内或转赴下一个关键地点",
+    "此刻灵感乍现，想立刻动用自己的专长、技能或随身装备来一波干脆利落的破局",
+    "此刻信奉兵贵神速，宁可先试错探出底牌，也不愿停在原地浪费宝贵时间",
 )
+
+_POV_MOOD_SEEDS_BALANCED: tuple[str, ...] = (
+    "此刻好奇心占了上风，想主动试探眼前最反常的线索并推动局势",
+    "此刻思路清晰，打算带着明确目标迅速切入核心区域，不原地拖延",
+    "此刻有点想亲自动手证明实力，乐于与队友默契配合打出关键突破",
+    "此刻虽保持警惕，但决定边行动边验证，而不是干站着观望",
+    "此刻直觉敏锐且略带吐槽欲，想当面戳破疑点或直接找关键人物套话",
+    "此刻务实果断，想利用特长与装备高效解决眼前阻碍并转向下一阶段",
+)
+
+_POV_MOOD_SEEDS_CAUTIOUS: tuple[str, ...] = (
+    "此刻格外警觉，但仍决定带着明确目的排查关键物件或试探一条新出路",
+    "此刻偏向稳扎稳打，习惯先让队友掩护、留好退路，再果断推进一步",
+    "此刻对表面太顺利的东西充满怀疑，想用专业手段查明暗藏机关并推进调查",
+    "此刻步步为营，倾向于用智取、交涉或侧面迂回的方式打破当前僵局",
+    "此刻冷静克制，优先利用已有线索锁定最稳妥的新线索点或下一处地点",
+)
+
+# 向后兼容别名（默认指向主动破局心境池）
+_POV_MOOD_SEEDS: tuple[str, ...] = _POV_MOOD_SEEDS_BOLD
+
+
+def pick_pov_mood_seed(proactivity: str = DEFAULT_POV_PROACTIVITY) -> str:
+    """按主角推进积极度真随机抽取一条临场心境倾向种子。"""
+    level = normalize_pov_proactivity(proactivity)
+    if level == "cautious":
+        return pick_random(_POV_MOOD_SEEDS_CAUTIOUS)
+    if level == "balanced":
+        return pick_random(_POV_MOOD_SEEDS_BALANCED)
+    return pick_random(_POV_MOOD_SEEDS_BOLD)
 
 
 def pick_random_mutator() -> tuple[str, str, str]:
